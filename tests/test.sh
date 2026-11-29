@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
-for f in manager.sh install.sh bootstrap.sh ui.sh locale.sh status.sh; do bash -n "$f"; done
+for f in manager.sh install.sh bootstrap.sh ui.sh locale.sh status.sh monitor-control.sh; do bash -n "$f"; done
 for cmd in help version; do bash manager.sh "$cmd" >/dev/null; done
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 cat > "$D/test.csv" <<'CSV'
@@ -210,3 +210,13 @@ status_en=$(RFS_LANG=en bash status.sh)
 grep -q 'SERVER LOAD' <<< "$status_en"
 grep -q 'SERVER INFORMATION' <<< "$status_en"
 printf 'P11_STATUS_DASHBOARD: PASS\n'
+
+# W4.4A: JSON CLI + HTTP contract. No systemd or host configuration changes.
+bash -n monitor-control.sh
+python3 -B tests/test_monitor.py
+bash manager.sh status --json > "$D/status.json"
+python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["schemaVersion"]==1 and "metrics.system" in d["capabilities"]' "$D/status.json"
+if command -v systemd-analyze >/dev/null; then
+  systemd-analyze verify "$PWD/routerforge-monitor.service"
+fi
+printf 'W44_RFS_MONITOR: PASS\n'

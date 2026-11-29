@@ -68,3 +68,9 @@ Network scanning requires explicit authorization from the network owner/provider
 SSH and UFW are never changed automatically by an RFS update. ICMP DROP rules can harm path MTU discovery. Upstream external installers can modify services and firewall rules and require explicit confirmation.
 
 GitHub HTTPS and the selected branch are currently the update trust root; a commit SHA is not an independent digital signature.
+
+## Monitoring API (dev)
+
+`rfs status --json` returns local numerical RouterForge v1 metrics; the existing human-readable status remains unchanged. `rfs monitor status` is read-only. Explicit `sudo rfs monitor enable` starts and enables the service and prints a random token on first activation. `sudo rfs monitor disable` stops and disables it; `sudo rfs monitor token rotate` revokes the previous token and prints a replacement without starting an inactive service. Never share the token in URLs or logs. If activation/rotation fails after writing the digest, resolve the error and explicitly rotate again.
+
+Installation/self-update does not enable or restart the API. Python 3 standard library, systemd DynamicUser, loopback only (`127.0.0.1:18765`). Remote access requires a separately configured trusted HTTPS reverse proxy. SSH, UFW, other services and firewall are unchanged. Only a SHA256 digest is stored (root:0600, systemd LoadCredential). `GET /api/v1/health` is minimal and public on loopback; `/api/v1/capabilities` and `/api/v1/status` require Bearer authentication. CPU/load/memory/swap/root filesystem/network bytes and byte rates/uptime/system fields follow shared metrics v1 (RouterForge commit `a40f15c83068def49a715a42d7b4be06366d7d9b`, schema blob `0386920b92f64803f708007d2053444fd1000f9f`). Unknown fields are null, service/config/SSH details are not exposed. Consumers bind observation identities separately.

@@ -96,4 +96,7 @@ rfs_server_status(){
  printf ' UFW: %s\n' "$fw"
  printf '\n=== RESULT ===\nGATE: PASS / READ ONLY\nSTATE: UNTOUCHED\nSECURITY: UNTOUCHED\n'
 }
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then rfs_server_status; fi
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+ if [[ "${1:-}" == --json && $# == 1 ]]; then python3 -B "$(dirname -- "${BASH_SOURCE[0]}")/monitor.py" status;
+ elif [[ $# == 0 ]]; then rfs_server_status; else exit 2; fi
+fi

@@ -27,10 +27,31 @@ port_listeners(){ ss -H -ltnp 2>/dev/null | grep -E ':(22|222|2202)([[:space:]]|
 status(){
  # P11: load-first read-only VPS dashboard, no package/service mutations.
  local dashboard="$RFS_SELF_DIR/status.sh"
+ if [[ "${1:-}" == --json && $# == 1 ]]; then
+   local script="$RFS_SELF_DIR/monitor.py"
+   [[ ! -r "$APP_DIR/monitor.py" ]] || script="$APP_DIR/monitor.py"
+   python3 -B "$script" status
+   return
+ fi
+ [[ $# == 0 ]] || { die "status [--json]"; return 2; }
  [[ -r "$APP_DIR/status.sh" ]] && dashboard="$APP_DIR/status.sh"
  [[ -r "$dashboard" ]] || { die 'status.sh missing'; return 1; }
  source "$dashboard"
  rfs_server_status
+}
+monitor(){
+ local script="$RFS_SELF_DIR/monitor-control.sh"
+ [[ ! -r "$APP_DIR/monitor-control.sh" ]] || script="$APP_DIR/monitor-control.sh"
+ bash "$script" "$@"
+}
+monitor_menu(){
+ monitor status || true
+ printf '%s\n' "$(rfs_t '1 — включить / 2 — выключить / 3 — сменить токен / 0 — назад')"
+ local choice
+ read -r choice || return 0
+ case "$choice" in
+  1) monitor enable;; 2) monitor disable;; 3) monitor token rotate;; 0) return 0;; *) return 2;;
+ esac
 }
 updates(){ root || return 1; ubuntu || return 1; rfs_heading 'PRECHECK / APT'; confirm 'Выполнить apt update + upgrade без вопросов?' || { info 'CANCELLED'; return; }; export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l; apt-get update && apt-get -y -o Dpkg::Options::=--force-confold upgrade; rfs_heading RESULT; info 'APT: PASS'; }
 ssh_prepare(){
@@ -572,20 +593,20 @@ help_text(){
  if [[ "$RFS_LANG" == en ]]; then
   cat <<'TXT'
 RouterForge Server
-Usage: rfs [menu|status|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
 TXT
  else
   cat <<'TXT'
 RouterForge Server
-Использование: rfs [menu|status|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
 TXT
  fi
 }
 main(){
  case "${1:-menu}" in
- menu) menu;; status) status;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
+ menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
  scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
  check-update) rfs_check_update;; language) rfs_language_menu;; lang) [[ "${2:-}" == ru || "${2:-}" == en ]] || return 2; [[ "$EUID" == 0 ]] || return 1; local tmp; tmp=$(mktemp "$APP_DIR/.language.XXXXXX"); printf "%s\n" "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$APP_DIR/language";; version|--version) echo "$VERSION";; help|--help|-h) help_text;; *) help_text; return 2;;
  esac
