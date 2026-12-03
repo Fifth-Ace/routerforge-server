@@ -233,9 +233,17 @@ printf 'W46A_PROXY_PREVIEW: PASS\n'
 
 # W4.6B: real aliases, installed-file contract and managed transaction tests.
 python3 -B tests/test_managed_proxy.py
-mkdir -p "$D/alias-bin"
-ln -s "$PWD/manager.sh" "$D/alias-bin/rfs"
-ln -s "$PWD/manager.sh" "$D/alias-bin/vps-manager"
+# Emulate the install.sh modes without installing anything on the host.
+# Git stores manager.sh as 100644; the installer makes its private copy 0755.
+mkdir -p "$D/alias-bin" "$D/installed-rfs"
+install -m 0755 manager.sh "$D/installed-rfs/manager.sh"
+for f in proxy.py managed_proxy.py locale.sh ui.sh; do
+  install -m 0644 "$f" "$D/installed-rfs/$f"
+done
+[[ -x "$D/installed-rfs/manager.sh" ]]
+cmp -s manager.sh "$D/installed-rfs/manager.sh"
+ln -s "$D/installed-rfs/manager.sh" "$D/alias-bin/rfs"
+ln -s "$D/installed-rfs/manager.sh" "$D/alias-bin/vps-manager"
 for alias in rfs vps-manager; do
   "$D/alias-bin/$alias" proxy preview --name fixture --domain fixture.example --upstream-host 127.0.0.1 --upstream-port 2233 --json > "$D/$alias-preview.json"
   python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["mode"]=="preview_only" and not d["applied"]' "$D/$alias-preview.json"
