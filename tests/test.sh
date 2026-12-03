@@ -227,6 +227,19 @@ RFS_LANG=en bash manager.sh help | grep -q 'proxy inventory/preview/validate-pre
 RFS_LANG=en bash manager.sh proxy preview --name fixture --domain fixture.example --upstream-host 127.0.0.1 --upstream-port 2233 --json > "$D/proxy-preview.json"
 python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["mode"]=="preview_only" and not d["applied"] and "proxy_pass http://127.0.0.1:2233;" in d["config"]' "$D/proxy-preview.json"
 grep -Fq '"$source_dir/proxy.py" "$stage/proxy.py"' install.sh
-grep -Fq 'for name in monitor.py proxy.py routerforge-monitor.service; do' bootstrap.sh
+grep -Fq 'for name in monitor.py proxy.py managed_proxy.py routerforge-monitor.service; do' bootstrap.sh
 grep -q '19) proxy_menu' ui.sh
 printf 'W46A_PROXY_PREVIEW: PASS\n'
+
+# W4.6B: real aliases, installed-file contract and managed transaction tests.
+python3 -B tests/test_managed_proxy.py
+mkdir -p "$D/alias-bin"
+ln -s "$PWD/manager.sh" "$D/alias-bin/rfs"
+ln -s "$PWD/manager.sh" "$D/alias-bin/vps-manager"
+for alias in rfs vps-manager; do
+  "$D/alias-bin/$alias" proxy preview --name fixture --domain fixture.example --upstream-host 127.0.0.1 --upstream-port 2233 --json > "$D/$alias-preview.json"
+  python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["mode"]=="preview_only" and not d["applied"]' "$D/$alias-preview.json"
+  "$D/alias-bin/$alias" proxy managed --help | grep -q 'recover'
+done
+grep -Fq '"$source_dir/managed_proxy.py" "$stage/managed_proxy.py"' install.sh
+printf 'W46B_MANAGED_PROXY_AND_INSTALLED_ALIASES: PASS\n'

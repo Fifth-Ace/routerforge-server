@@ -188,5 +188,5 @@ rfs_language_menu(){
 }
 
 RFS_EN['API мониторинга']='Monitoring API'
-RFS_EN['Reverse Proxy Manager (предпросмотр)']='Reverse Proxy Manager (preview)'
+RFS_EN['Reverse Proxy Manager']='Reverse Proxy Manager'
 RFS_EN['1 — включить / 2 — выключить / 3 — сменить токен / 0 — назад']='1 — enable / 2 — disable / 3 — rotate token / 0 — back'

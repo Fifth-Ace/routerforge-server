@@ -78,3 +78,7 @@ Installation/self-update does not enable or restart the API. Python 3 standard l
 ## Reverse Proxy Manager (dev, W4.6A)
 
 Menu 19: Nginx inventory, TCP listeners, certificate status and a preview wizard. `rfs proxy inventory --json`, `rfs proxy wizard`, `rfs proxy preview --help`, `rfs proxy validate-preview --help`. No apply, reload or certificate issuance in this delivery. Caddy/HAProxy detection only. [Contract and limitations](docs/W46A-reverse-proxy.md).
+
+### W4.6B — Managed Nginx profiles (dev)
+
+`rfs proxy managed --help`, `rfs proxy managed list`: owned profiles, plan/diff, explicit apply, full Nginx validation, HTTP verification and rollback. Initial scope: exclusive loopback port and loopback upstream; existing vhosts are never imported. Reload uses the entire current disk configuration. [Contract, examples and limitations](docs/W46B-managed-proxy.md).

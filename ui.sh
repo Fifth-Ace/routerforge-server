@@ -70,7 +70,7 @@ rfs_draw_menu(){
  rfs_option 13 'RKN Guard (Flecksis)'
  rfs_option 14 'MTProxyL (Liafanx)'
  rfs_title 'ROUTERFORGE SERVER'
- rfs_option 19 'Reverse Proxy Manager (предпросмотр)'
+ rfs_option 19 'Reverse Proxy Manager'
  rfs_option 18 'API мониторинга'; rfs_option 10 'Обновить RFS'; rfs_option 15 'Проверить обновления RFS'
  rfs_title 'НАСТРОЙКИ'
  rfs_option 17 'Язык / Language'

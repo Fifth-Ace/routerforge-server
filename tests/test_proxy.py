@@ -93,6 +93,20 @@ location ~ "^/a{2}$" { proxy_pass http://$backend; }
         self.assertFalse(d['effectiveConfigConfirmed'])
         self.assertEqual(len(proxy.assess_candidate(args(),d)['observedNameOverlaps']),1)
 
+    def test_public_cert_only(self):
+        if os.name!='posix' or not shutil.which('openssl'):self.skipTest('Linux openssl unavailable')
+        from unittest.mock import patch
+        cert=self.base/'fullchain.pem';key=self.base/'privkey.pem'
+        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=demo.example','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True,timeout=20)
+        with patch.object(proxy,'CERT_ROOTS',(self.base,)):
+            entry={'path':str(cert)};proxy.cert_status(entry);self.assertEqual(entry['status'],'not_expired');self.assertIn('notAfter',entry['details'])
+            entry={'path':str(key)};proxy.cert_status(entry);self.assertEqual(entry['status'],'PUBLIC_CERTIFICATE_PEM_REQUIRED')
+            cert.write_bytes(cert.read_bytes()+key.read_bytes());entry={'path':str(cert)};proxy.cert_status(entry);self.assertEqual(entry['status'],'PUBLIC_CERTIFICATE_PEM_REQUIRED')
+        self.assertIn(Path('/root/cert'),proxy.CERT_ROOTS)
+    def test_safe_regex_route(self):
+        self.write('nginx.conf','http { server { location ~ ^/api/(foo|bar)$ { proxy_pass http://127.0.0.1:1234; } location @fallback { proxy_pass http://127.0.0.1:1234; } location ~ "^/secret/[0-9]+$" { proxy_pass http://127.0.0.1:1234; } } }')
+        routes=proxy.Inventory(self.base).scan()['servers'][0]['routes'];self.assertEqual(routes[0]['path'],'^/api/(foo|bar)$');self.assertEqual(routes[1]['path'],'@fallback');self.assertEqual(routes[2]['path'],'[dynamic or unsupported]')
+
     def test_partial_external_cycle_missing(self):
         self.write('nginx.conf','http { include ../outside.conf; include sites/a.conf; include missing.conf; }')
         self.write('sites/a.conf','include sites/a.conf;')

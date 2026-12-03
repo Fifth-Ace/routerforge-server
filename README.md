@@ -106,3 +106,7 @@ rfs language           # Переключение языка
 ## Reverse Proxy Manager (dev, W4.6A)
 
 Меню 19: инвентаризация Nginx, TCP-портов и сертификатов, мастер предпросмотра. `rfs proxy inventory --json`, `rfs proxy wizard`, `rfs proxy preview --help`, `rfs proxy validate-preview --help`. Применение, reload и выпуск сертификатов отсутствуют в этой поставке. Caddy/HAProxy — только обнаружение. [Контракт и ограничения](docs/W46A-reverse-proxy.md).
+
+### W4.6B — Управляемые профили Nginx (dev)
+
+`rfs proxy managed --help`, `rfs proxy managed list`: собственные профили, план и diff, явный apply, полная проверка Nginx, проверка HTTP и rollback. Начальный контур — выделенный loopback-порт, локальный upstream; действующие виртуальные хосты не импортируются. Reload использует всю текущую конфигурацию на диске. [Контракт, примеры и ограничения](docs/W46B-managed-proxy.md).

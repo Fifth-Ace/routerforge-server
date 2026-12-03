@@ -45,7 +45,9 @@ monitor(){
  bash "$script" "$@"
 }
 proxy(){
- local script="$RFS_SELF_DIR/proxy.py"
+ local entry script
+ entry=$(readlink -f -- "${BASH_SOURCE[0]}") || { die 'Cannot resolve RFS entrypoint'; return 1; }
+ script="$(dirname -- "$entry")/proxy.py"
  [[ -f "$script" && ! -L "$script" ]] || { die 'proxy.py missing'; return 1; }
  command -v python3 >/dev/null || { die 'python3 missing'; return 1; }
  if [[ $# == 0 ]]; then set -- inventory; fi
@@ -53,13 +55,13 @@ proxy(){
 }
 proxy_menu(){
  if [[ "$RFS_LANG" == en ]]; then
-   printf '%s\n' 'Reverse Proxy Manager / preview only' '1) Inventory (read only)' '2) Nginx configuration preview' '0) Back'
+   printf '%s\n' 'Reverse Proxy Manager' '1) Inventory (read only)' '2) Nginx configuration preview' '3) Managed profiles' '4) Managed profile wizard' '5) Managed configuration commands' '0) Back'
  else
-   printf '%s\n' 'Reverse Proxy Manager / без применения' '1) Инвентаризация (только чтение)' '2) Мастер конфигурации Nginx' '0) Назад'
+   printf '%s\n' 'Reverse Proxy Manager' '1) Инвентаризация (только чтение)' '2) Мастер конфигурации Nginx' '3) Управляемые профили' '4) Мастер управляемого профиля' '5) Команды управления конфигурацией' '0) Назад'
  fi
  local choice
  read -r choice || return 0
- case "$choice" in 1) proxy inventory;; 2) proxy wizard;; 0|'') return 0;; *) return 2;; esac
+ case "$choice" in 1) proxy inventory;; 2) proxy wizard;; 3) proxy managed list;; 4) proxy managed wizard;; 5) proxy managed --help;; 0|'') return 0;; *) return 2;; esac
 }
 monitor_menu(){
  monitor status || true
@@ -610,13 +612,13 @@ help_text(){
  if [[ "$RFS_LANG" == en ]]; then
   cat <<'TXT'
 RouterForge Server
-Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard/managed|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
 TXT
  else
   cat <<'TXT'
 RouterForge Server
-Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard/managed|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
 TXT
  fi

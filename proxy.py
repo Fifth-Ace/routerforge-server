@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 MAX_FILES = 128
 MAX_BYTES = 2 * 1024 * 1024
 MAX_NODES = 20000
+CERT_ROOTS = (Path('/etc/ssl'), Path('/etc/nginx'), Path('/etc/letsencrypt'), Path('/root/cert'))
 
 
 class Invalid(ValueError):
@@ -235,7 +236,8 @@ class Inventory:
                         except Invalid: certs.append({'path':'[dynamic or unsupported]'})
                     elif directive=='location' and n.children is not None:
                         path=args[-1] if args else ''
-                        routes.append({'path':path if safe_route(path) else '[dynamic or unsupported]','modifier':args[0] if len(args)==2 and args[0] in ('=','^~','~','~*') else '', 'upstreams':[endpoint(x.words[1]) for x in n.children if x.words[0]=='proxy_pass' and len(x.words)==2]})
+                        visible=safe_route(path) or bool(re.fullmatch(r'@[A-Za-z0-9_-]{1,80}',path)) or (len(args)==2 and args[0] in ('~','~*') and bool(re.fullmatch(r'\^?/[A-Za-z0-9._~/*+?()|^$-]{0,199}',path)))
+                        routes.append({'path':path if visible else '[dynamic or unsupported]','modifier':args[0] if len(args)==2 and args[0] in ('=','^~','~','~*') else '', 'upstreams':[endpoint(x.words[1]) for x in n.children if x.words[0]=='proxy_pass' and len(x.words)==2]})
                     elif directive=='proxy_pass' and block.words==['stream'] and len(args)==1:
                         routes.append({'path':'TCP/UDP','upstreams':[clean(args[0]) if re.fullmatch(r'[A-Za-z0-9.:[\]_-]{1,253}',args[0]) else '[dynamic or unsupported]']})
                 if len(servers)>=256:
@@ -254,24 +256,38 @@ def command(argv,timeout=8):
 
 
 def cert_status(entry):
-    # Only public certificate files in conventional roots; never read key directives.
+    # Inspect only public PEM certificate chains; never pass arbitrary paths to openssl.
     try:
         p=Path(entry['path']).resolve(strict=True)
-        roots=[Path('/etc/ssl'),Path('/etc/nginx'),Path('/etc/letsencrypt')]
-        need(any(r in p.parents for r in roots) and p.is_file(),'CERT_PATH_UNSUPPORTED')
-        need(p.stat().st_size<=1024*1024,'CERT_SIZE_LIMIT')
-        openssl=shutil.which('openssl')
-        need(openssl,'OPENSSL_UNAVAILABLE')
-        result=command([openssl,'x509','-in',str(p),'-noout','-startdate','-enddate','-fingerprint','-sha256'])
+        need(any(r in p.parents for r in CERT_ROOTS),'CERT_PATH_UNSUPPORTED')
+        fd=os.open(str(p),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:
+            st=os.fstat(f.fileno())
+            need(stat.S_ISREG(st.st_mode) and st.st_size<=1024*1024,'CERT_SIZE_OR_TYPE_UNSUPPORTED')
+            data=f.read(1024*1024+1)
+        need(len(data)<=1024*1024,'CERT_SIZE_LIMIT')
+        inside=False;count=0;has_body=False
+        for line in data.splitlines():
+            line=line.strip()
+            if not line:continue
+            if line==b'-----BEGIN CERTIFICATE-----' and not inside:inside=True;has_body=False
+            elif line==b'-----END CERTIFICATE-----' and inside and has_body:inside=False;count+=1
+            elif inside and re.fullmatch(rb'[A-Za-z0-9+/=]+',line):has_body=True
+            else:raise Invalid('PUBLIC_CERTIFICATE_PEM_REQUIRED')
+        need(count>0 and not inside,'PUBLIC_CERTIFICATE_PEM_REQUIRED')
+        openssl=shutil.which('openssl');need(openssl,'OPENSSL_UNAVAILABLE')
+        def check(*args):
+            try:return subprocess.run([openssl,'x509','-noout',*args],input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=8)
+            except (OSError,subprocess.TimeoutExpired):return None
+        result=check('-startdate','-enddate','-fingerprint','-sha256')
         need(result is not None and result.returncode==0,'CERT_PARSE_FAILED')
         values={}
-        for line in result.stdout.splitlines():
+        for line in result.stdout.decode('ascii',errors='replace').splitlines():
             key,sep,value=line.partition('=')
-            if sep and key in ('notBefore','notAfter','sha256 Fingerprint','SHA256 Fingerprint'):
-                values[key]=clean(value)
-        check=command([openssl,'x509','-in',str(p),'-noout','-checkend','0'])
-        entry.update({'status':'not_expired' if check and check.returncode==0 else 'expired_or_unknown','details':values,'chainVerified':False})
-    except (OSError,Invalid,RuntimeError) as e:
+            if sep and key in ('notBefore','notAfter','sha256 Fingerprint','SHA256 Fingerprint'):values[key]=clean(value)
+        expiry=check('-checkend','0')
+        entry.update({'status':'not_expired' if expiry and expiry.returncode==0 else 'expired_or_unknown','details':values,'chainVerified':False})
+    except (OSError,Invalid,RuntimeError,AttributeError) as e:
         entry['status']=str(e) if isinstance(e,Invalid) else 'unavailable'
 
 
@@ -405,7 +421,11 @@ def wizard():
 
 
 def main(argv=None):
-    p=argparse.ArgumentParser(description='RFS reverse proxy / read-only inventory and preview (no apply)')
+    if argv is None: argv=sys.argv[1:]
+    if argv and argv[0]=='managed':
+        import managed_proxy
+        return managed_proxy.main(argv[1:])
+    p=argparse.ArgumentParser(description='RFS reverse proxy / inventory, preview, managed profiles (managed --help)')
     sub=p.add_subparsers(dest='action',required=True)
     inv=sub.add_parser('inventory');inv.add_argument('--json',action='store_true')
     for name in ('preview','validate-preview'): preview_args(sub.add_parser(name))
@@ -427,7 +447,7 @@ def main(argv=None):
                     print('    '+('Source' if en else 'Файл')+': '+s['source'])
                     print('    '+('Listen' if en else 'Слушает')+': '+(', '.join(x['address']+(' TLS' if x['tls'] else '')+(' default' if x['default'] else '') for x in s['listen']) or '—'))
                     for route in s['routes']:
-                        print('    '+route['path']+' → '+(', '.join(route['upstreams']) or '—'))
+                        print('    '+(route['modifier']+' ' if route.get('modifier') else '')+route['path']+' → '+(', '.join(route['upstreams']) or '—'))
                     for cert in s['certificates']:
                         print('    TLS: '+cert['path']+' / '+cert.get('status','unknown')+' / '+cert.get('details',{}).get('notAfter','—'))
                 for warning in d['nginx']['warnings']: print('WARNING: '+json.dumps(warning,ensure_ascii=False))
