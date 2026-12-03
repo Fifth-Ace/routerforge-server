@@ -8,10 +8,10 @@ for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor-control.sh
   [[ -f "$source_dir/$name" && ! -L "$source_dir/$name" ]] || { echo "FAIL: missing $name" >&2; exit 1; }
   bash -n "$source_dir/$name"
 done
-for name in monitor.py routerforge-monitor.service; do
+for name in monitor.py proxy.py routerforge-monitor.service; do
   [[ -f "$source_dir/$name" && ! -L "$source_dir/$name" ]] || { echo "FAIL: missing $name" >&2; exit 1; }
 done
-python3 -B -c 'import ast,sys; ast.parse(open(sys.argv[1],encoding="utf-8").read())' "$source_dir/monitor.py"
+python3 -B -c 'import ast,sys; [ast.parse(open(p,encoding="utf-8").read()) for p in sys.argv[1:]]' "$source_dir/monitor.py" "$source_dir/proxy.py"
 app=/opt/routerforge-server
 install -d -m 0755 "$app" /usr/local/bin
 # Store complete files before touching any live path.
@@ -23,6 +23,7 @@ install -m 0644 "$source_dir/ui.sh" "$stage/ui.sh"
 install -m 0644 "$source_dir/locale.sh" "$stage/locale.sh"
 install -m 0644 "$source_dir/status.sh" "$stage/status.sh"
 install -m 0644 "$source_dir/monitor.py" "$stage/monitor.py"
+install -m 0644 "$source_dir/proxy.py" "$stage/proxy.py"
 install -m 0644 "$source_dir/routerforge-monitor.service" "$stage/routerforge-monitor.service"
 install -m 0644 "$source_dir/monitor-control.sh" "$stage/monitor-control.sh"
 revision=${RFS_SOURCE_SHA:-local}
@@ -35,7 +36,7 @@ case "$channel" in dev|main|local) ;; *) echo 'FAIL: invalid channel' >&2; exit 
 printf '%s\n' "$revision" > "$stage/revision"
 printf '%s\n' "$channel" > "$stage/channel"
 # Existing scanner binaries, reports and user configuration remain unchanged.
-for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py routerforge-monitor.service monitor-control.sh revision channel; do
+for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py proxy.py routerforge-monitor.service monitor-control.sh revision channel; do
   mv -f -- "$stage/$name" "$app/$name"
 done
 # Language selection on first install only; read from controlling TTY even with curl | bash.

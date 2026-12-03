@@ -220,3 +220,13 @@ if command -v systemd-analyze >/dev/null; then
   systemd-analyze verify "$PWD/routerforge-monitor.service"
 fi
 printf 'W44_RFS_MONITOR: PASS\n'
+
+# W4.6A: CLI, installation contract and read-only reverse proxy preview.
+python3 -B tests/test_proxy.py
+RFS_LANG=en bash manager.sh help | grep -q 'proxy inventory/preview/validate-preview/wizard'
+RFS_LANG=en bash manager.sh proxy preview --name fixture --domain fixture.example --upstream-host 127.0.0.1 --upstream-port 2233 --json > "$D/proxy-preview.json"
+python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["mode"]=="preview_only" and not d["applied"] and "proxy_pass http://127.0.0.1:2233;" in d["config"]' "$D/proxy-preview.json"
+grep -Fq '"$source_dir/proxy.py" "$stage/proxy.py"' install.sh
+grep -Fq 'for name in monitor.py proxy.py routerforge-monitor.service; do' bootstrap.sh
+grep -q '19) proxy_menu' ui.sh
+printf 'W46A_PROXY_PREVIEW: PASS\n'

@@ -44,6 +44,23 @@ monitor(){
  [[ ! -r "$APP_DIR/monitor-control.sh" ]] || script="$APP_DIR/monitor-control.sh"
  bash "$script" "$@"
 }
+proxy(){
+ local script="$RFS_SELF_DIR/proxy.py"
+ [[ -f "$script" && ! -L "$script" ]] || { die 'proxy.py missing'; return 1; }
+ command -v python3 >/dev/null || { die 'python3 missing'; return 1; }
+ if [[ $# == 0 ]]; then set -- inventory; fi
+ python3 -B "$script" "$@"
+}
+proxy_menu(){
+ if [[ "$RFS_LANG" == en ]]; then
+   printf '%s\n' 'Reverse Proxy Manager / preview only' '1) Inventory (read only)' '2) Nginx configuration preview' '0) Back'
+ else
+   printf '%s\n' 'Reverse Proxy Manager / без применения' '1) Инвентаризация (только чтение)' '2) Мастер конфигурации Nginx' '0) Назад'
+ fi
+ local choice
+ read -r choice || return 0
+ case "$choice" in 1) proxy inventory;; 2) proxy wizard;; 0|'') return 0;; *) return 2;; esac
+}
 monitor_menu(){
  monitor status || true
  printf '%s\n' "$(rfs_t '1 — включить / 2 — выключить / 3 — сменить токен / 0 — назад')"
@@ -593,20 +610,20 @@ help_text(){
  if [[ "$RFS_LANG" == en ]]; then
   cat <<'TXT'
 RouterForge Server
-Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
 TXT
  else
   cat <<'TXT'
 RouterForge Server
-Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
 TXT
  fi
 }
 main(){
  case "${1:-menu}" in
- menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
+ menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; proxy) shift; proxy "$@";; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
  scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
  check-update) rfs_check_update;; language) rfs_language_menu;; lang) [[ "${2:-}" == ru || "${2:-}" == en ]] || return 2; [[ "$EUID" == 0 ]] || return 1; local tmp; tmp=$(mktemp "$APP_DIR/.language.XXXXXX"); printf "%s\n" "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$APP_DIR/language";; version|--version) echo "$VERSION";; help|--help|-h) help_text;; *) help_text; return 2;;
  esac

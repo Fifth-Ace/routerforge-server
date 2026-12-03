@@ -70,6 +70,7 @@ rfs_draw_menu(){
  rfs_option 13 'RKN Guard (Flecksis)'
  rfs_option 14 'MTProxyL (Liafanx)'
  rfs_title 'ROUTERFORGE SERVER'
+ rfs_option 19 'Reverse Proxy Manager (предпросмотр)'
  rfs_option 18 'API мониторинга'; rfs_option 10 'Обновить RFS'; rfs_option 15 'Проверить обновления RFS'
  rfs_title 'НАСТРОЙКИ'
  rfs_option 17 'Язык / Language'
@@ -172,6 +173,7 @@ rfs_menu(){
     15) rfs_update_refresh 1; rfs_update_display;;
     17) rfs_language_menu || true;;
     18) monitor_menu || true;;
+    19) proxy_menu || true;;
     11) rfs_install_third_party 3x-ui || true;;
     12) rfs_install_third_party lucx-ui || true;;
     13) rfs_install_third_party rkn-guard || true;;
