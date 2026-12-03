@@ -51,7 +51,7 @@ for name in install.sh manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor
   [[ -f "$tmp/source/$name" && ! -L "$tmp/source/$name" ]] || { echo "FAIL: $name missing" >&2; exit 1; }
   bash -n "$tmp/source/$name"
 done
-for name in monitor.py proxy.py managed_proxy.py routerforge-monitor.service; do
+for name in monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py routerforge-monitor.service; do
   [[ -f "$tmp/source/$name" && ! -L "$tmp/source/$name" ]] || { echo "FAIL: $name missing" >&2; exit 1; }
 done
 printf 'GATE: PASS / PINNED COMMIT + BASH SYNTAX\n'

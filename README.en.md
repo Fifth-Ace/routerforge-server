@@ -82,3 +82,5 @@ Menu 19: Nginx inventory, TCP listeners, certificate status and a preview wizard
 ### W4.6B — Managed Nginx profiles (dev)
 
 `rfs proxy managed --help`, `rfs proxy managed list`: owned profiles, plan/diff, explicit apply, full Nginx validation, HTTP verification and rollback. Initial scope: exclusive loopback port and loopback upstream; existing vhosts are never imported. Reload uses the entire current disk configuration. [Contract, examples and limitations](docs/W46B-managed-proxy.md).
+
+W4.6C+D — HTTPS, SNI, routes and trusted SSH control: [contract and boundaries](docs/W46CD-public-proxy.md).

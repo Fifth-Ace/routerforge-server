@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 import proxy
+import public_proxy as public
 
 MAX_CONFIG=2*1024*1024
 HEADER='X-RouterForge-Revision'
@@ -48,6 +49,7 @@ def is_ip(s):
 
 def revision(record): return sha(encoded(record))
 def render(record):
+    if public.is_v2(record):return public.render(record,revision(record))
     if not record or not record['enabled']: return None
     a=SimpleNamespace(**record['spec']); config=proxy.preview(a)
     config=config.replace('# RouterForge Server preview only: ', '# RouterForge managed profile: ',1)
@@ -150,6 +152,12 @@ class Nginx:
             if n.words[0]=='listen' and len(n.words)>1:
                 port=listen_port(n.words[1]);
                 if port is not None: ports.add(port)
+        # Implicit HTTP server listen is port 80 (or 8000 for unprivileged).
+        # Reserve both conservatively; never assume a free port from ss alone.
+        for block in nodes:
+            if block.words==['http'] and block.children is not None:
+                for server in block.children:
+                    if server.source!=str(target) and server.words==['server'] and server.children is not None and not any(x.words[0]=='listen' for x in server.children):ports.update((80,8000))
         hashes.pop(str(target),None)
         return {'identity':identity,'otherFiles':hashes,'ports':sorted(ports),'targetLoaded':str(target) in files,'dumpDigest':sha(result.stdout.encode())}
     def listeners(self,port):
@@ -165,6 +173,7 @@ class Nginx:
         need(self.identity()==identity,'NGINX_MASTER_CHANGED')
         os.kill(identity[0],signal.SIGHUP)
     def verify(self,record,port,strict=True):
+        if public.is_v2(record):return self.verify_public(record,strict)
         # Only local listener and exact revision are verified. No redirects followed.
         end=time.monotonic()+15;matches=0
         while time.monotonic()<end:
@@ -181,6 +190,15 @@ class Nginx:
                 finally:c.close()
             matches=matches+1 if ok else 0
             if matches>=3:return
+            time.sleep(.25)
+        raise Invalid('LIVE_REVISION_OR_HEALTH_NOT_CONFIRMED')
+    def verify_public(self,record,strict=True):
+        ports=public.ports(record);s=record['spec'];active=record['enabled'];end=time.monotonic()+25;matches=0
+        while time.monotonic()<end:
+            ok=all(self.listeners(p)==([public.listen_addr(s['bind'],p)] if active else []) for p in ports)
+            if ok and active:ok=public.verify_once(record,revision(record),strict,getattr(self,'test_tls_context',None))
+            matches=matches+1 if ok else 0
+            if matches>=2:return
             time.sleep(.25)
         raise Invalid('LIVE_REVISION_OR_HEALTH_NOT_CONFIRMED')
 
@@ -213,24 +231,33 @@ class Manager:
         old=self.owned(name);conf,meta=self.paths(name)
         if action=='upsert':
             need(new is not None and new['spec']['name']==name,'INVALID_PROFILE')
-            if old:need(old['spec']['listen']==new['spec']['listen'],'MANAGED_PORT_CHANGE_UNSUPPORTED')
+            if public.is_v2(new) and old is None:need(sum(1 for _ in self.root.glob('*.profile.json'))<64,'PROFILE_LIMIT')
+            if old:
+                need(public.is_v2(old)==public.is_v2(new),'MANAGED_SCHEMA_CHANGE_UNSUPPORTED')
+                need(public.ports(old)==public.ports(new) and old['spec']['bind']==new['spec']['bind'] and old['spec']['listen']==new['spec']['listen'],'MANAGED_LISTENER_CHANGE_UNSUPPORTED')
+                if public.is_v2(old):need(bool(old['spec']['hosts'][0]['certificate'])==bool(new['spec']['hosts'][0]['certificate']),'MANAGED_PROTOCOL_CHANGE_UNSUPPORTED')
         else:
             need(old is not None,'PROFILE_NOT_FOUND')
             new={**old,'enabled':False} if action=='disable' else None
         need(old!=new,'NO_CHANGE')
-        port=(new or old)['spec']['listen'];snapshot=self.nginx.snapshot(conf)
-        need(port not in snapshot['ports'],'CONFIGURED_PORT_CONFLICT')
+        current=new or old;port=current['spec']['listen'];ports=public.ports(current);snapshot=self.nginx.snapshot(conf)
+        need(not set(ports)&set(snapshot['ports']),'CONFIGURED_PORT_CONFLICT')
         need(snapshot['targetLoaded']==bool(render(old)),'MANAGED_INCLUDE_NOT_EFFECTIVE')
-        active=bool(render(old));listeners=self.nginx.listeners(port)
-        need(listeners==(['127.0.0.1:'+str(port)] if active else []),'LIVE_PORT_CONFLICT_OR_DRIFT')
+        active=bool(render(old))
+        for p in ports:
+            listeners=self.nginx.listeners(p)
+            need(listeners==([public.listen_addr(current['spec']['bind'],p)] if active else []),'LIVE_PORT_CONFLICT_OR_DRIFT')
         if active:self.nginx.verify(old,port,strict=False)
         candidate=render(new)
+        materials=public.materials(old,new)
         if candidate:need(proxy.validate_candidate(candidate.decode())['state']=='pass','CANDIDATE_VALIDATION_FAILED')
         data={'name':name,'action':action,'old':old,'new':new,'baseline':snapshot,'port':port}
+        if public.is_v2(current):data.update(ports=ports,materials=materials)
         return {**data,'token':sha(encoded(data)),'diff':''.join(difflib.unified_diff((render(old) or b'').decode().splitlines(True),(candidate or b'').decode().splitlines(True),fromfile='before',tofile='after'))}
     def check_context(self,j,target):
         now=self.nginx.snapshot(target);before=j['baseline']
         need(now['identity']==before['identity'] and now['otherFiles']==before['otherFiles'],'UNRELATED_CONFIG_OR_MASTER_DRIFT')
+        if 'materials' in j:need(public.materials(j['old'],j['new'])==j['materials'],'TLS_MATERIAL_DRIFT')
         return now
     def rollback(self,j):
         conf,meta=self.paths(j['name']);old,new=j['old'],j['new']
@@ -243,8 +270,14 @@ class Manager:
         now=self.check_context(j,conf);need(now['targetLoaded']==bool(render(old)),'ROLLBACK_INCLUDE_MISMATCH')
         if j.get('reloadAttempted'):
             self.nginx.reload(now['identity'])
-        self.nginx.verify(old,j['port'],strict=False)
+        self.verify_target(old,j,strict=False)
         replace_file(self.journal,None,0o600,read_file(self.journal,private=True),True)
+    def verify_target(self,record,j,strict=True):
+        if record is None and 'ports' in j:
+            # For absence after removing a multi-listener profile use the same
+            # v2 verification path, with the original profile disabled.
+            record={**(j['old'] or j['new']),'enabled':False}
+        self.nginx.verify(record,j['port'],strict=strict)
     def apply(self,action,name,new,token):
         with self.lock():
             j=self.plan(action,name,new);need(j['token']==token,'STALE_PLAN_TOKEN')
@@ -259,7 +292,7 @@ class Manager:
                     previous=encoded(j);j['reloadAttempted']=True
                     replace_file(self.journal,encoded(j),0o600,previous,True)
                     self.nginx.reload(now['identity'])
-                self.nginx.verify(new,j['port'])
+                self.verify_target(new,j)
                 final=self.check_context(j,conf)
                 need(final['targetLoaded']==bool(render(new)) and read_file(conf)==render(new),'POST_RELOAD_CONFIG_DRIFT')
                 replace_file(meta,encoded(new) if new else None,0o600,encoded(old) if old else None,True)
@@ -291,7 +324,8 @@ def main(argv):
     a=p.parse_args(argv)
     try:
         need(os.name=='posix' and os.geteuid()==0,'ROOT_LINUX_REQUIRED');m=Manager()
-        if a.operation=='recover':m.recover();print('STATE: PASS / RECOVERY CONFIRMED');return 0
+        if a.operation=='recover':
+            journal=decoded(read_file(m.journal,private=True));need(not journal or 'ports' not in journal,'V2_RECOVERY_USE_RPC');m.recover();print('STATE: PASS / RECOVERY CONFIRMED');return 0
         interactive=a.operation=='wizard'
         if interactive:
             en=os.getenv('RFS_LANG')=='en'
@@ -311,7 +345,7 @@ def main(argv):
             if m.root.exists():
                 trusted_directory(m.root,True)
                 for f in sorted(m.root.glob('*.profile.json')):
-                    n=f.name[:-13];r=m.owned(n);print(n, 'enabled' if r['enabled'] else 'disabled',r['spec']['domain'],r['spec']['listen'])
+                    n=f.name[:-13];r=m.owned(n);domains=','.join(h['domain'] for h in r['spec']['hosts']) if public.is_v2(r) else r['spec']['domain'];print(n, 'enabled' if r['enabled'] else 'disabled',domains,r['spec']['listen'])
                 if read_file(m.journal,private=True):print('RECOVERY_REQUIRED')
             print('CONFIG / SERVICES: UNTOUCHED');return 0
         name=profile_name(a.name);new=None
@@ -325,6 +359,7 @@ def main(argv):
             if ask('Для применения и полной перезагрузки конфигурации введите APPLY','Type APPLY to apply and reload the entire disk configuration')!='APPLY':print('CANCELLED');return 0
             a.token=j['token']
         def interrupted(signum,frame): raise KeyboardInterrupt()
+        need(not public.is_v2(m.owned(name)),'V2_APPLY_USE_RPC')
         previous=signal.signal(signal.SIGTERM,interrupted)
         try:m.apply(a.action,name,new,a.token)
         finally:signal.signal(signal.SIGTERM,previous)

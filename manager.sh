@@ -612,13 +612,13 @@ help_text(){
  if [[ "$RFS_LANG" == en ]]; then
   cat <<'TXT'
 RouterForge Server
-Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard/managed|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
 TXT
  else
   cat <<'TXT'
 RouterForge Server
-Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard/managed|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
 TXT
  fi

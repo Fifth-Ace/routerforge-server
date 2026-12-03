@@ -422,6 +422,9 @@ def wizard():
 
 def main(argv=None):
     if argv is None: argv=sys.argv[1:]
+    if argv and argv[0]=='rpc':
+        import proxy_rpc
+        return proxy_rpc.main(argv[1:])
     if argv and argv[0]=='managed':
         import managed_proxy
         return managed_proxy.main(argv[1:])

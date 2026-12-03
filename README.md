@@ -110,3 +110,5 @@ rfs language           # Переключение языка
 ### W4.6B — Управляемые профили Nginx (dev)
 
 `rfs proxy managed --help`, `rfs proxy managed list`: собственные профили, план и diff, явный apply, полная проверка Nginx, проверка HTTP и rollback. Начальный контур — выделенный loopback-порт, локальный upstream; действующие виртуальные хосты не импортируются. Reload использует всю текущую конфигурацию на диске. [Контракт, примеры и ограничения](docs/W46B-managed-proxy.md).
+
+W4.6C+D — HTTPS, SNI, маршруты и управление через доверенный SSH: [контракт и ограничения](docs/W46CD-public-proxy.md).
