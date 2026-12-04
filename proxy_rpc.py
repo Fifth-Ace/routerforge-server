@@ -12,6 +12,7 @@ from pathlib import Path
 import managed_proxy as mp
 import public_proxy as public
 import proxy
+import software_inventory
 
 MAX_REQUEST=32*1024
 MAX_RESPONSE=256*1024
@@ -48,10 +49,13 @@ def list_profiles(m):
 
 def handle(req,m=None):
     public.keys(req,('op',),('action','name','profile','token','confirm','ackFullReload','ackPublicListener'))
-    op=req['op'];need(op in ('inventory','list','plan','apply','recover'),'UNSUPPORTED_RPC_OPERATION')
+    op=req['op'];need(op in ('inventory','list','plan','apply','recover','software-inventory'),'UNSUPPORTED_RPC_OPERATION')
     if op=='inventory':
         public.keys(req,('op',));return {'inventory':proxy.inventory()}
-    need(os.name=='posix' and os.geteuid()==0,'ROOT_LINUX_REQUIRED');m=m or mp.Manager()
+    need(os.name=='posix' and os.geteuid()==0,'ROOT_LINUX_REQUIRED')
+    if op=='software-inventory':
+        public.keys(req,('op',));return {'inventory':software_inventory.scan()}
+    m=m or mp.Manager()
     if op=='list':public.keys(req,('op',));return list_profiles(m)
     if op=='recover':
         public.keys(req,('op','confirm','ackFullReload','ackPublicListener'))

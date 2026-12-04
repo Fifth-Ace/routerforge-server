@@ -227,7 +227,7 @@ RFS_LANG=en bash manager.sh help | grep -q 'proxy inventory/preview/validate-pre
 RFS_LANG=en bash manager.sh proxy preview --name fixture --domain fixture.example --upstream-host 127.0.0.1 --upstream-port 2233 --json > "$D/proxy-preview.json"
 python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["mode"]=="preview_only" and not d["applied"] and "proxy_pass http://127.0.0.1:2233;" in d["config"]' "$D/proxy-preview.json"
 grep -Fq '"$source_dir/proxy.py" "$stage/proxy.py"' install.sh
-grep -Fq 'for name in monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py routerforge-monitor.service; do' bootstrap.sh
+grep -Fq 'for name in monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service; do' bootstrap.sh
 grep -q '19) proxy_menu' ui.sh
 printf 'W46A_PROXY_PREVIEW: PASS\n'
 
@@ -237,7 +237,7 @@ python3 -B tests/test_managed_proxy.py
 # Git stores manager.sh as 100644; the installer makes its private copy 0755.
 mkdir -p "$D/alias-bin" "$D/installed-rfs"
 install -m 0755 manager.sh "$D/installed-rfs/manager.sh"
-for f in proxy.py managed_proxy.py public_proxy.py proxy_rpc.py locale.sh ui.sh; do
+for f in proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py locale.sh ui.sh; do
   install -m 0644 "$f" "$D/installed-rfs/$f"
 done
 [[ -x "$D/installed-rfs/manager.sh" ]]
@@ -261,3 +261,4 @@ for alias in rfs vps-manager; do
   python3 -B -c 'import json,sys; assert not json.load(open(sys.argv[1]))["ok"]' "$D/$alias-denied.json"
 done
 printf 'W46CD_PROXY_RPC: PASS\n'
+python3 -B tests/test_software_inventory.py
