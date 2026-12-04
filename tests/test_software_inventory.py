@@ -237,4 +237,38 @@ class UpdateTests(unittest.TestCase):
             for req in ({'op':'software-update-plan','name':'foreign'},{'op':'software-update-status','command':'id'},{'op':'software-update-start','token':'c'*64,'confirm':False},{'op':'software-update-start','token':'c'*64,'confirm':True,'name':'foreign'}):self.assertFalse(json.loads(r.response(req))['ok'])
             start.assert_not_called();self.assertTrue(json.loads(r.response({'op':'software-update-plan'}))['ok']);self.assertTrue(json.loads(r.response({'op':'software-update-status'}))['ok']);self.assertTrue(json.loads(r.response({'op':'software-update-start','token':'c'*64,'confirm':True}))['ok']);start.assert_called_once_with('c'*64,True)
 
+    def test_recorded_phase_timeline_and_verified_backup(self):
+        d=self.queued();result=s.update_transaction(self.plan,d,self.state,self.app,self.fetch,lambda *a:None)
+        self.assertEqual(result['verification'],'target_verified')
+        self.assertTrue(result['backupPrepared'])
+        self.assertEqual([x['phase'] for x in result['timeline']],['queued','download','backup','activating','verify','applied'])
+        self.assertTrue(all(x['recordedSeconds'] is not None and x['recordedSeconds']>=0 for x in result['timeline']))
+        self.assertEqual(s.update_history(self.state),[result])
+        self.assertNotIn('planToken',result)
+    def test_archive_legacy_and_resume_history(self):
+        d=self.queued();d.pop('events');d.update(phase='applied',updatedAt=125)
+        s.update_json(self.state/'state.json',d)
+        old=s.update_status(self.state);self.assertEqual(old['timeline'],[]);self.assertEqual(old['recordedSeconds'],5);self.assertIsNone(old['backupPrepared'])
+        self.assertEqual(old['verification'],'target_verified')
+        plan=dict(self.plan,token='d'*64,target='e'*40)
+        new=s.update_prepare_job(plan,self.state,self.app,launch=lambda a:None)
+        self.assertNotEqual(old['id'],new['id'])
+        self.assertEqual(s.update_history(self.state),[new,old])
+        self.assertEqual(s.update_history(self.state),[new,old])
+        self.assertNotIn('planToken',s.update_history(self.state)[1])
+        self.assertTrue((self.state/('job-'+old['id'])/'result.json').is_file())
+    def test_archive_drift_blocks_new_job(self):
+        d=self.queued();d.update(phase='failed',updatedAt=125);s.update_json(self.state/'state.json',d)
+        s.update_archive_previous(self.state,d)
+        p=self.state/('job-'+d['id'])/'result.json';s.update_json(p,dict(d,error='unexpected'))
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_HISTORY_DRIFT'):
+            s.update_prepare_job(dict(self.plan,token='d'*64),self.state,self.app,launch=lambda a:self.fail('launched'))
+        self.assertEqual(s.update_state(self.state),d)
+    def test_interrupted_status_is_read_only(self):
+        from unittest.mock import patch
+        d=self.queued();raw=(self.state/'state.json').read_bytes()
+        with patch.object(s.time,'time',return_value=200),patch.object(s,'update_unit_inactive',return_value=True):
+            v=s.update_status(self.state);self.assertEqual(v['phase'],'recovery_required');self.assertEqual(v['verification'],'unconfirmed');self.assertEqual(v['recordedSeconds'],0);self.assertEqual(s.update_history(self.state),[v])
+        self.assertEqual((self.state/'state.json').read_bytes(),raw)
+
 if __name__=='__main__':unittest.main()

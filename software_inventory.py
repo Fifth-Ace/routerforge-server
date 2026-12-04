@@ -194,12 +194,14 @@ def scan(call=None,online=False):
             warnings.append('software_operation_state_unavailable')
             if nginx:
                 for service in nginx['services']:service['actions']=[]
-    update=None;update_available=False
+    update=None;update_available=False;history=[]
     if call is None and os.name=='posix' and os.geteuid()==0:
         try:update=update_status();update_available=os.path.isfile('/usr/bin/systemd-run') and os.path.isdir('/run/systemd/system')
         except (ValueError,OSError):warnings.append('software_update_state_unavailable')
+        try:history=update_history(current=update)
+        except (ValueError,OSError):history=None;warnings.append('software_update_history_unavailable')
     ordered=sorted(rows.values(),key=lambda x:({'application':0,'container':1,'service':2}.get(x['kind'],3),x['name'].lower()))
-    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation,'updateEngineVersion':1,'updateAvailable':update_available,'rfsUpdate':update}
+    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation,'updateEngineVersion':1,'updateAvailable':update_available,'rfsUpdate':update,'rfsUpdateHistory':history}
 
 
 # W4.7SM. Read-only inspection and one explicitly supported service adapter.
@@ -405,12 +407,75 @@ def update_state(root=UPDATE_ROOT):
     update_dir(root)
     p=root/'state.json'
     if not p.exists() and not p.is_symlink():return None
-    d=json.loads(update_read(p,65536));require(isinstance(d,dict) and UPDATE_ID.fullmatch(d.get('id','')) and d.get('phase') in UPDATE_PHASES and UPDATE_SHA.fullmatch(d.get('base','')) and UPDATE_SHA.fullmatch(d.get('target','')),'UPDATE_STATE_INVALID')
+    return update_validate_state(json.loads(update_read(p,65536)))
+
+def update_validate_state(d):
+    require(isinstance(d,dict) and isinstance(d.get('id'),str) and UPDATE_ID.fullmatch(d['id']) and d.get('phase') in UPDATE_PHASES and isinstance(d.get('base'),str) and UPDATE_SHA.fullmatch(d['base']) and isinstance(d.get('target'),str) and UPDATE_SHA.fullmatch(d['target']),'UPDATE_STATE_INVALID')
     return d
+
+def update_time(value):
+    import math
+    return value if type(value) in (int,float) and 0<=value<253402300800 and math.isfinite(value) else None
 
 def update_public(d):
     if d is None:return None
-    return {k:d.get(k) for k in ('id','phase','base','target','changed','startedAt','updatedAt','error')}
+    result={k:d.get(k) for k in ('id','phase','base','target','changed','startedAt','updatedAt','error')}
+    # Legacy workers did not record individual phase transitions. Never invent them.
+    start,end=update_time(d.get('startedAt')),update_time(d.get('updatedAt'))
+    result['recordedSeconds']=round(end-start,3) if start is not None and end is not None and end>=start else None
+    events=d.get('events',[]);timeline=[]
+    if isinstance(events,list) and len(events)<=16:
+        for item in events:
+            if not isinstance(item,dict) or item.get('phase') not in UPDATE_PHASES or update_time(item.get('at')) is None:
+                timeline=[];break
+            timeline.append({'phase':item['phase'],'at':item['at']})
+    for i,item in enumerate(timeline):
+        until=timeline[i+1]['at'] if i+1<len(timeline) else end
+        item['recordedSeconds']=round(until-item['at'],3) if until is not None and until>=item['at'] else None
+    result['timeline']=timeline
+    result['verification']={'applied':'target_verified','rolled_back':'base_verified','failed':'not_applied','recovery_required':'unconfirmed'}.get(d['phase'],'pending')
+    result['backupPrepared']=True if d.get('backupPrepared') is True else None
+    return result
+
+def update_phase(root,d,name,error=None):
+    require(name in UPDATE_PHASES,'UPDATE_PHASE_INVALID')
+    now=time.time();events=d.get('events',[])
+    require(isinstance(events,list) and len(events)<16,'UPDATE_TIMELINE_LIMIT')
+    d.update(phase=name,error=error,updatedAt=now,events=[*events,{'phase':name,'at':now}])
+    update_json(root/'state.json',d)
+
+def update_archive_previous(root,d):
+    if d is None:return
+    update_validate_state(d)
+    require(d['phase'] in UPDATE_TERMINAL,'UPDATE_RECOVERY_OR_JOB_PENDING')
+    job=root/('job-'+d['id']);update_dir(job)
+    p=job/'result.json'
+    if p.exists() or p.is_symlink():
+        require(json.loads(update_read(p,65536))==d,'UPDATE_HISTORY_DRIFT')
+    else:update_json(p,d)
+
+UPDATE_STATUS_UNSET=object()
+
+def update_history(root=UPDATE_ROOT,current=UPDATE_STATUS_UNSET):
+    # Snapshots are written only under the existing update lock, immediately
+    # before replacing the current job. Reads never create directories/files.
+    if current is UPDATE_STATUS_UNSET:current=update_status(root)
+    if not root.exists() and not root.is_symlink():return []
+    update_dir(root)
+    jobs=[p for p in root.iterdir() if p.name.startswith('job-')]
+    require(len(jobs)<=16,'UPDATE_HISTORY_LIMIT')
+    result=[]
+    for job in jobs:
+        ident=job.name[4:];require(UPDATE_ID.fullmatch(ident),'UPDATE_HISTORY_INVALID')
+        if current and current['id']==ident:continue
+        update_dir(job);p=job/'result.json'
+        if not p.exists() and not p.is_symlink():continue
+        d=update_validate_state(json.loads(update_read(p,65536)))
+        require(d['id']==ident and d['phase'] in UPDATE_TERMINAL,'UPDATE_HISTORY_INVALID')
+        result.append(update_public(d))
+    if current:result.append(current)
+    return sorted(result,key=lambda d:(update_time(d.get('startedAt')) or 0,d['id']),reverse=True)
+
 
 def update_unit_inactive(ident):
     require(UPDATE_ID.fullmatch(ident),'UPDATE_JOB_MISMATCH')
@@ -517,10 +582,12 @@ def update_prepare_job(plan,root=UPDATE_ROOT,app=UPDATE_APP,launch=None):
     update_allowed(root)
     last=update_state(root);require(not last or last.get('planToken')!=plan['token'],'UPDATE_TOKEN_ALREADY_USED')
     require(len([p for p in root.iterdir() if p.name.startswith('job-')])<16,'UPDATE_HISTORY_LIMIT')
+    update_archive_previous(root,last)
     ident=uuid.uuid4().hex;job=root/('job-'+ident);job.mkdir(mode=0o700);update_dir(job)
     update_json(job/'plan.json',plan)
     update_write(job/'worker.py',update_read(app/'software_inventory.py'),0o600)
-    d={'id':ident,'phase':'queued','base':plan['base'],'target':plan['target'],'changed':plan['changed'],'startedAt':time.time(),'updatedAt':time.time(),'error':None,'planToken':plan['token']}
+    now=time.time()
+    d={'id':ident,'phase':'queued','base':plan['base'],'target':plan['target'],'changed':plan['changed'],'startedAt':now,'updatedAt':now,'error':None,'planToken':plan['token'],'events':[{'phase':'queued','at':now}]}
     update_json(root/'state.json',d)
     # Once queued, an ambiguous launch is never retried. The worker may already
     # be running. Preserve state and let the caller inspect/recover.
@@ -576,7 +643,7 @@ def update_restore(app,job,plan):
 def update_transaction(plan,d,root=UPDATE_ROOT,app=UPDATE_APP,fetch=update_fetch,verify=update_verify_rpc):
     job=root/('job-'+d['id']);update_dir(job)
     def phase(name,error=None):
-        d.update(phase=name,error=error,updatedAt=time.time());update_json(root/'state.json',d)
+        update_phase(root,d,name,error)
     started=False
     try:
         update_verify_installed(app,plan['old'],plan['base'])
@@ -587,6 +654,9 @@ def update_transaction(plan,d,root=UPDATE_ROOT,app=UPDATE_APP,fetch=update_fetch
         phase('backup');backup=job/'backup';backup.mkdir(mode=0o700)
         for f in (*plan['changed'],'revision'):update_write(backup/f,update_read(app/f))
         update_verify_installed(app,plan['old'],plan['base'])
+        for f in plan['changed']:require(update_blob(update_read(backup/f))==plan['old'][f],'UPDATE_BACKUP_DRIFT')
+        require(update_read(backup/'revision',128)==(plan['base']+'\n').encode(),'UPDATE_BACKUP_DRIFT')
+        d['backupPrepared']=True
         phase('activating');started=True
         for f in plan['changed']:
             b=update_read(staged/f);require(update_blob(b)==plan['new'][f] and update_blob(update_read(app/f))==plan['old'][f],'UPDATE_EXTERNAL_DRIFT')
@@ -625,7 +695,7 @@ def update_worker(ident,recover=False):
                 if recover:
                     if (job/'backup'/'revision').is_file():update_restore(app,job,plan)
                     else:update_verify_installed(app,plan['old'],plan['base'])
-                    update_verify_rpc(app,plan['base']);d.update(phase='rolled_back',updatedAt=time.time(),error='UPDATE_OPERATOR_RECOVERY');update_json(root/'state.json',d)
+                    update_verify_rpc(app,plan['base']);update_phase(root,d,'rolled_back','UPDATE_OPERATOR_RECOVERY')
                 else:
                     # Confirm pinned target is still the accepted forward head before writing.
                     fresh=update_plan(app)
@@ -633,7 +703,7 @@ def update_worker(ident,recover=False):
                     update_transaction(plan,d,root,app)
         except BaseException as e:
             if not recover and d['phase']=='queued':
-                d.update(phase='failed',updatedAt=time.time(),error=str(e) if isinstance(e,SoftwareError) and re.fullmatch(r'UPDATE_[A-Z_]{1,80}',str(e)) else 'UPDATE_PRECHECK_FAILED');update_json(root/'state.json',d)
+                update_phase(root,d,'failed',str(e) if isinstance(e,SoftwareError) and re.fullmatch(r'UPDATE_[A-Z_]{1,80}',str(e)) else 'UPDATE_PRECHECK_FAILED')
             else:raise
     return 0 if (recover and d['phase']=='rolled_back') or d['phase']=='applied' else 1
 
