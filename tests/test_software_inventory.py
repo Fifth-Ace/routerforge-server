@@ -271,4 +271,122 @@ class UpdateTests(unittest.TestCase):
             v=s.update_status(self.state);self.assertEqual(v['phase'],'recovery_required');self.assertEqual(v['verification'],'unconfirmed');self.assertEqual(v['recordedSeconds'],0);self.assertEqual(s.update_history(self.state),[v])
         self.assertEqual((self.state/'state.json').read_bytes(),raw)
 
+class PackageContractTests(unittest.TestCase):
+    def mock(self,tool,args,deadline):
+        if tool=='dpkg-query':
+            if '${Architecture}' in args[1]:return 'nginx\t1.2\tamd64\tinstalled\n',0
+            return 'nginx\t1.2\tinstalled\n',0
+        if tool=='dpkg':return ('nginx\tinstall\n' if args[0]=='--get-selections' else ''),0
+        if tool=='apt-cache':return 'nginx:\n Candidate: 1.3\n',0
+        if tool=='apt-get':return 'Inst nginx [1.2] (1.3 Ubuntu)\nConf nginx (1.3 Ubuntu)\n',0
+        if tool=='systemctl':return 'LoadState=loaded\nActiveState=active\nSubState=running\nJob=0\n',0
+        raise AssertionError((tool,args))
+    def test_exact_package_plan_and_no_implicit_dependencies(self):
+        p=s.package_plan('nginx',self.mock,clock=lambda:120)
+        self.assertEqual(p['installed'],'1.2');self.assertEqual(p['candidate'],'1.3');self.assertEqual(p['architecture'],'amd64');self.assertTrue(p['disruptive']);self.assertFalse(p['rollbackAutomatic']);self.assertEqual(len(p['token']),64)
+        self.assertNotEqual(p['token'],s.package_plan('nginx',self.mock,clock=lambda:600)['token'])
+        for name in ('openssh-server','docker.io','nginx;id','fail2ban'):
+            with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_UNSUPPORTED'):s.package_plan(name,self.mock)
+        with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_MULTI_CHANGE_UNSUPPORTED'):
+            s.package_plan('nginx',lambda tool,args,deadline:('Inst nginx [1.2] (1.3 Ubuntu)\nInst dependency (2.0)\n',0) if tool=='apt-get' else self.mock(tool,args,deadline))
+        with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_HELD_OR_NOT_SELECTED'):
+            s.package_plan('nginx',lambda tool,args,deadline:('nginx\thold\n',0) if tool=='dpkg' and args[0]=='--get-selections' else self.mock(tool,args,deadline))
+        with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_DPKG_NOT_CLEAN'):
+            s.package_plan('nginx',lambda tool,args,deadline:('broken\n',0) if tool=='dpkg' and args==['--audit'] else self.mock(tool,args,deadline))
+        with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_SERVICE_UNSTABLE'):
+            s.package_plan('nginx',lambda tool,args,deadline:('LoadState=loaded\nActiveState=activating\n',0) if tool=='systemctl' else self.mock(tool,args,deadline))
+    def test_adapter_provenance(self):
+        r={'name':'MTProxyL','packages':[],'containers':[{'name':'mtproxyl','image':'mtproxyl-telemt:3.5','state':'running'}]}
+        def mock(tool,args,deadline):
+            self.assertEqual(tool,'docker')
+            if args[0]=='inspect':return 'sha256:'+'a'*64,0
+            self.assertEqual(args[-1],'sha256:'+'a'*64);return '3.5.17\t'+'b'*40,0
+        import time
+        p=s.adapter_metadata(r,mock,time.monotonic()+5,True)
+        self.assertEqual(p['method'],'docker');self.assertEqual(p['components'][0]['source'],'oci_label');self.assertEqual(p['components'][0]['version'],'3.5.17');self.assertEqual(p['components'][0]['imageId'],'sha256:'+'a'*64)
+        self.assertEqual(s.adapter_metadata(r,mock,0,False)['components'],[])
+    @unittest.skipUnless(sys.platform.startswith('linux'),'Linux RPC root contract')
+    def test_package_rpc_guards(self):
+        import proxy_rpc as r,json
+        from unittest.mock import patch
+        with patch.object(r.os,'geteuid',return_value=0),patch.object(s,'update_allowed'),patch.object(s,'package_plan',return_value={'name':'nginx'}) as plan,patch.object(s,'package_start',return_value={'phase':'queued'}) as start,patch.object(s,'package_reconcile',return_value={'phase':'acknowledged'}) as reconcile,patch.object(s,'package_status',return_value=None):
+            for req in ({'op':'software-package-plan','name':'nginx','command':'id'},{'op':'software-package-status','name':'nginx'},{'op':'software-package-start','name':'nginx','token':'c'*64,'confirm':False},{'op':'software-package-start','name':'nginx','token':'c'*64,'confirm':True,'profile':{}},{'op':'software-package-reconcile','confirm':False,'command':'id'}):self.assertFalse(json.loads(r.response(req))['ok'])
+            plan.assert_not_called();start.assert_not_called();reconcile.assert_not_called()
+            self.assertTrue(json.loads(r.response({'op':'software-package-plan','name':'nginx'}))['ok']);plan.assert_called_once_with('nginx')
+            self.assertTrue(json.loads(r.response({'op':'software-package-start','name':'nginx','token':'c'*64,'confirm':True}))['ok']);start.assert_called_once_with('nginx','c'*64,True)
+            self.assertTrue(json.loads(r.response({'op':'software-package-status'}))['ok'])
+
+@unittest.skipUnless(sys.platform.startswith('linux') and __import__('os').geteuid()==0,'Linux root filesystem fixture')
+class PackageTransactionTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp=tempfile.TemporaryDirectory(prefix='rfs-package-fixture-',dir='/var/lib')
+        self.root=Path(self.tmp.name);self.app=self.root/'app';self.app.mkdir();(self.app/'software_inventory.py').write_bytes(b'# worker fixture\n')
+        self.plan=s.package_plan('nginx',PackageContractTests().mock,clock=lambda:120);self.calls=[]
+    def tearDown(self):self.tmp.cleanup()
+    def queued(self):
+        from unittest.mock import patch
+        with patch.object(s,'update_bootstrap_lockdir'),patch.object(s.os.path,'isfile',return_value=True),patch.object(s.os.path,'isdir',return_value=True):
+            d=s.package_start('nginx',self.plan['token'],True,self.root,self.app,lambda name:self.plan,lambda args:self.calls.append(args))
+        self.assertEqual(d['phase'],'queued');self.assertNotIn('planToken',d);self.assertEqual(self.calls[-1][-2],'--rfs-package-worker');self.assertEqual(self.calls[-1][-1],d['id'])
+        return s.package_state(self.root)
+    def download(self,name,arch,version,directory):
+        directory.mkdir(mode=0o700);p=directory/'fixture.deb';p.write_bytes(version.encode());return p
+    def backup(self,name,job):
+        (job/'config').mkdir(mode=0o700);(job/'config'/'manifest.json').write_text('[]')
+    def test_package_success_and_backup(self):
+        d=self.queued();installed=[]
+        def install(p):
+            self.assertEqual(s.package_state(self.root)['phase'],'installing');self.assertTrue(s.package_state(self.root)['backupPrepared']);installed.append(p.read_bytes())
+        result=s.package_transaction(self.plan,d,self.root,self.download,self.backup,lambda name:self.plan,lambda plan,expected:expected,install)
+        self.assertEqual(result['phase'],'applied');self.assertEqual(installed,[b'1.3']);self.assertEqual(result['observedVersion'],'1.3');self.assertTrue(result['backupPrepared']);self.assertEqual((self.root/'apt'/('job-'+d['id'])/'old'/'fixture.deb').read_bytes(),b'1.2')
+        self.assertTrue((self.root/'apt'/('job-'+d['id'])/'archives.json').is_file());self.assertNotIn('planToken',result)
+    def test_package_failed_backup_no_install(self):
+        d=self.queued()
+        result=s.package_transaction(self.plan,d,self.root,self.download,lambda *a:(_ for _ in ()).throw(s.SoftwareError('PACKAGE_BACKUP_INVALID')),lambda name:self.plan,lambda *a:self.fail('verify'),lambda p:self.fail('install'))
+        self.assertEqual(result['phase'],'failed');self.assertFalse(result['backupPrepared'])
+    def test_package_verify_failure_requires_reconciliation(self):
+        d=self.queued();calls=[]
+        result=s.package_transaction(self.plan,d,self.root,self.download,self.backup,lambda name:self.plan,lambda *a:(_ for _ in ()).throw(s.SoftwareError('PACKAGE_VERSION_VERIFY_FAILED')),lambda p:calls.append(p))
+        self.assertEqual(len(calls),1);self.assertEqual(result['phase'],'recovery_required')
+        with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_JOB_OR_RECOVERY_PENDING'):s.update_allowed(self.root)
+    def test_package_stale_plan_and_replay(self):
+        d=self.queued()
+        with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_JOB_OR_RECOVERY_PENDING'):s.update_allowed(self.root)
+        result=s.package_transaction(self.plan,d,self.root,self.download,self.backup,lambda name:dict(self.plan,candidate='1.4'),lambda *a:self.fail('verify'),lambda p:self.fail('install'))
+        self.assertEqual(result['phase'],'failed');self.assertEqual(result['error'],'PACKAGE_PLAN_STALE')
+        from unittest.mock import patch
+        with patch.object(s,'update_bootstrap_lockdir'),patch.object(s.os.path,'isfile',return_value=True),patch.object(s.os.path,'isdir',return_value=True):
+            with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_TOKEN_ALREADY_USED'):s.package_start('nginx',self.plan['token'],True,self.root,self.app,lambda name:self.plan,lambda args:self.fail('launch'))
+    def test_package_interrupted_status_is_read_only(self):
+        from unittest.mock import patch
+        d=self.queued();d['updatedAt']=1;s.update_json(self.root/'apt'/'state.json',d);old=(self.root/'apt'/'state.json').read_bytes()
+        with patch.object(s,'package_unit_inactive',return_value=True):self.assertEqual(s.package_status(self.root)['phase'],'recovery_required')
+        self.assertEqual((self.root/'apt'/'state.json').read_bytes(),old)
+    def test_real_dpkg_private_root_fixture(self):
+        import shutil,subprocess
+        if not shutil.which('dpkg-deb') or not shutil.which('dpkg'):self.skipTest('dpkg tools unavailable')
+        private=self.root/'dpkg-root';(private/'var/lib/dpkg').mkdir(parents=True);(private/'var/lib/dpkg/status').write_text('');(private/'var/lib/dpkg/available').write_text('')
+        def make(version,directory):
+            directory.mkdir(mode=0o700);build=directory/'build';(build/'DEBIAN').mkdir(parents=True);(build/'usr/share/rf-fixture').mkdir(parents=True)
+            (build/'DEBIAN/control').write_text('Package: rf-fixture\nVersion: '+version+'\nArchitecture: all\nMaintainer: Test <test@example.invalid>\nDescription: isolated test fixture\n')
+            (build/'usr/share/rf-fixture/version').write_text(version);deb=directory/'fixture.deb'
+            subprocess.run(['dpkg-deb','--build',str(build),str(deb)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=15,check=True);shutil.rmtree(build);return deb
+        def install(deb):subprocess.run(['dpkg','--root='+str(private),'--refuse-downgrade','--force-confold','--install',str(deb)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=15,check=True)
+        install(make('1.2',self.root/'initial'))
+        d=self.queued()
+        def verify(plan,expected):
+            observed=subprocess.check_output(['dpkg-query','--admindir='+str(private/'var/lib/dpkg'),'-W','-f=${Version}','rf-fixture'],text=True,timeout=5);self.assertEqual(observed,expected);self.assertEqual((private/'usr/share/rf-fixture/version').read_text(),expected);return observed
+        result=s.package_transaction(self.plan,d,self.root,lambda name,arch,version,directory:make(version,directory),self.backup,lambda name:self.plan,verify,install)
+        self.assertEqual(result['phase'],'applied');self.assertEqual(result['observedVersion'],'1.3')
+    def test_binary_metadata_without_execution(self):
+        import time
+        def field(b):
+            assert len(b)<128;return bytes([len(b)])+b
+        path=self.root/'binary';body=b'path\tgithub.com/MHSanaei/3x-ui\nmod\tgithub.com/MHSanaei/3x-ui\tv1.2.3\n'
+        path.write_bytes(b'\xff Go buildinf:'+bytes([8,2])+b'\0'*16+field(b'go1.22.1')+field(body))
+        m=s.go_binary_metadata(path,time.monotonic()+2);self.assertEqual(m['module'],'github.com/MHSanaei/3x-ui');self.assertEqual(m['version'],'v1.2.3')
+        path.chmod(0o666)
+        with self.assertRaisesRegex(s.SoftwareError,'ADAPTER_BINARY_UNTRUSTED'):s.go_binary_metadata(path,time.monotonic()+2)
+
 if __name__=='__main__':unittest.main()

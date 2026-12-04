@@ -49,7 +49,7 @@ def list_profiles(m):
 
 def handle(req,m=None):
     public.keys(req,('op',),('action','name','profile','token','confirm','ackFullReload','ackPublicListener'))
-    op=req['op'];need(op in ('inventory','list','plan','apply','recover','software-inventory','software-check-updates','software-journal','software-apt-plan','software-service-plan','software-service-apply','software-service-reconcile','software-update-plan','software-update-start','software-update-status'),'UNSUPPORTED_RPC_OPERATION')
+    op=req['op'];need(op in ('inventory','list','plan','apply','recover','software-inventory','software-check-updates','software-journal','software-apt-plan','software-service-plan','software-service-apply','software-service-reconcile','software-update-plan','software-update-start','software-update-status','software-package-plan','software-package-start','software-package-status','software-package-reconcile'),'UNSUPPORTED_RPC_OPERATION')
     if op=='inventory':
         public.keys(req,('op',));return {'inventory':proxy.inventory()}
     need(os.name=='posix' and os.geteuid()==0,'ROOT_LINUX_REQUIRED')
@@ -65,7 +65,9 @@ def handle(req,m=None):
                 public.keys(req,('op','name','action'));return {'servicePlan':software_inventory.service_plan(public.text(req['name'],120),public.text(req['action'],12))}
             if op=='software-service-apply':
                 public.keys(req,('op','name','action','token','confirm'));need(req['confirm'] is True,'SOFTWARE_CONFIRMATION_REQUIRED')
+                software_inventory.package_allowed()
                 return {'operation':software_inventory.service_apply(public.text(req['name'],120),public.text(req['action'],12),public.text(req['token'],64),m)}
+            software_inventory.package_allowed()
             public.keys(req,('op','name','confirm'));return {'operation':software_inventory.service_reconcile(public.text(req['name'],120),req['confirm'],m)}
         except software_inventory.SoftwareError as e:raise Invalid(str(e)) from None
     if op in ('software-update-plan','software-update-start','software-update-status'):
@@ -76,6 +78,17 @@ def handle(req,m=None):
                 public.keys(req,('op',));software_inventory.update_allowed();return {'updatePlan':software_inventory.update_plan_public(software_inventory.update_plan())}
             public.keys(req,('op','token','confirm'));need(req['confirm'] is True,'UPDATE_CONFIRMATION_REQUIRED')
             return {'update':software_inventory.update_start(public.text(req['token'],64),req['confirm'])}
+        except software_inventory.SoftwareError as e:raise Invalid(str(e)) from None
+    if op in ('software-package-plan','software-package-start','software-package-status','software-package-reconcile'):
+        try:
+            if op=='software-package-status':
+                public.keys(req,('op',));return {'packageJob':software_inventory.package_status()}
+            if op=='software-package-plan':
+                public.keys(req,('op','name'));software_inventory.update_allowed();return {'packagePlan':software_inventory.package_plan(public.text(req['name'],120))}
+            if op=='software-package-reconcile':
+                public.keys(req,('op','confirm'));return {'packageJob':software_inventory.package_reconcile(req['confirm'])}
+            public.keys(req,('op','name','token','confirm'));need(req['confirm'] is True,'PACKAGE_CONFIRMATION_REQUIRED')
+            return {'packageJob':software_inventory.package_start(public.text(req['name'],120),public.text(req['token'],64),req['confirm'])}
         except software_inventory.SoftwareError as e:raise Invalid(str(e)) from None
     m=m or mp.Manager()
     if op=='list':public.keys(req,('op',));return list_profiles(m)

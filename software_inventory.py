@@ -200,8 +200,16 @@ def scan(call=None,online=False):
         except (ValueError,OSError):warnings.append('software_update_state_unavailable')
         try:history=update_history(current=update)
         except (ValueError,OSError):history=None;warnings.append('software_update_history_unavailable')
+    pkg_job=None;pkg_available=False
+    if call is None and os.name=='posix' and os.geteuid()==0:
+        try:pkg_job=package_status();pkg_available=update_available and os.path.isfile('/usr/bin/apt-get') and os.path.isfile('/usr/bin/dpkg-deb')
+        except (ValueError,OSError):warnings.append('software_package_state_unavailable')
+    adapter_deadline=min(deadline,time.monotonic()+3)
+    for r in rows.values():
+        if r['kind']=='application':r['adapter']=adapter_metadata(r,call or run,adapter_deadline,probe=call is None)
+        for p in r['packages']:p['installSupported']=pkg_available and p['name'] in PACKAGE_UNITS and p['update']=='available_cache'
     ordered=sorted(rows.values(),key=lambda x:({'application':0,'container':1,'service':2}.get(x['kind'],3),x['name'].lower()))
-    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation,'updateEngineVersion':1,'updateAvailable':update_available,'rfsUpdate':update,'rfsUpdateHistory':history}
+    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation,'updateEngineVersion':1,'updateAvailable':update_available,'rfsUpdate':update,'rfsUpdateHistory':history,'packageEngineVersion':1,'packageAvailable':pkg_available,'packageJob':pkg_job}
 
 
 # W4.7SM. Read-only inspection and one explicitly supported service adapter.
@@ -576,6 +584,7 @@ def update_plan_public(plan):
 def update_allowed(root=UPDATE_ROOT):
     d=update_state(root)
     require(d is None or d['phase'] in UPDATE_TERMINAL,'UPDATE_RECOVERY_OR_JOB_PENDING')
+    package_allowed(root)
 
 def update_prepare_job(plan,root=UPDATE_ROOT,app=UPDATE_APP,launch=None):
     import uuid
@@ -707,7 +716,286 @@ def update_worker(ident,recover=False):
             else:raise
     return 0 if (recover and d['phase']=='rolled_back') or d['phase']=='applied' else 1
 
+# W4.7SA — final bounded package adapter. APT resolves and authenticates archives;
+# dpkg installs exactly one selected package, never resolves extra dependencies.
+# Package scripts are not reversible: recovery is explicit, never automatic.
+PACKAGE_UNITS={'nginx':'nginx.service','nginx-common':'nginx.service','nginx-core':'nginx.service','nginx-full':'nginx.service','caddy':'caddy.service','haproxy':'haproxy.service'}
+PACKAGE_TERMINAL=('applied','failed','acknowledged')
+PACKAGE_PHASES=('queued','download','backup','installing','verify','applied','failed','recovery_required','acknowledged')
+PACKAGE_ACTIVE=('queued','download','backup','installing','verify')
+BIN['dpkg-deb']='/usr/bin/dpkg-deb'
+
+
+def package_root(root=UPDATE_ROOT):return root/'apt'
+
+
+def package_state(root=UPDATE_ROOT):
+    p=package_root(root)
+    if not p.exists() and not p.is_symlink():return None
+    update_dir(p)
+    f=p/'state.json'
+    if not f.exists() and not f.is_symlink():return None
+    d=json.loads(update_read(f,65536))
+    require(isinstance(d,dict) and UPDATE_ID.fullmatch(d.get('id','')) and d.get('name') in PACKAGE_UNITS and d.get('phase') in PACKAGE_PHASES and VERSION.fullmatch(d.get('installed','')) and VERSION.fullmatch(d.get('candidate','')),'PACKAGE_STATE_INVALID')
+    return d
+
+
+def package_unit_inactive(ident):
+    require(UPDATE_ID.fullmatch(ident),'PACKAGE_JOB_INVALID')
+    text,rc=run('systemctl',['--no-pager','show','--property=LoadState','--property=ActiveState','routerforge-package-update-'+ident+'.service'],time.monotonic()+5)
+    p=dict(line.split('=',1) for line in (text or '').splitlines() if '=' in line)
+    return (rc==0 and p.get('ActiveState') in ('inactive','failed')) or (rc in (0,1) and p.get('LoadState')=='not-found' and p.get('ActiveState')=='inactive')
+
+
+def package_public(d):
+    if d is None:return None
+    return {k:d.get(k) for k in ('id','name','installed','candidate','phase','startedAt','updatedAt','error','backupPrepared','observedVersion')}
+
+
+def package_status(root=UPDATE_ROOT):
+    d=package_state(root)
+    if d and d['phase'] in PACKAGE_ACTIVE and time.time()-d.get('updatedAt',0)>30 and package_unit_inactive(d['id']):
+        d=dict(d,phase='recovery_required',error='PACKAGE_WORKER_INTERRUPTED')
+    return package_public(d)
+
+
+def package_allowed(root=UPDATE_ROOT):
+    d=package_state(root)
+    require(d is None or d['phase'] in PACKAGE_TERMINAL,'PACKAGE_JOB_OR_RECOVERY_PENDING')
+
+
+def package_installed(name,call=run,deadline=None):
+    require(name in PACKAGE_UNITS,'PACKAGE_UNSUPPORTED')
+    text=command_result(call,'dpkg-query',['-W','-f=${Package}\t${Version}\t${Architecture}\t${db:Status-Status}\n',name],deadline or time.monotonic()+5,'PACKAGE_NOT_INSTALLED')
+    f=text.strip().split('\t');require(len(f)==4 and f[0]==name and VERSION.fullmatch(f[1]) and re.fullmatch('[a-z0-9][a-z0-9-]{0,31}',f[2]) and f[3]=='installed','PACKAGE_NOT_INSTALLED')
+    return f[1],f[2]
+
+
+def package_audit(call=run):
+    text=command_result(call,'dpkg',['--audit'],time.monotonic()+5,'PACKAGE_DPKG_AUDIT_FAILED')
+    require(not text.strip(),'PACKAGE_DPKG_NOT_CLEAN')
+
+
+def package_service(name,call=run):
+    text=command_result(call,'systemctl',['--no-pager','show','--property=LoadState','--property=ActiveState','--property=SubState','--property=Job',PACKAGE_UNITS[name]],time.monotonic()+5,'PACKAGE_SERVICE_UNKNOWN')
+    p=dict(line.split('=',1) for line in text.splitlines() if '=' in line)
+    require(p.get('LoadState')=='loaded' and p.get('ActiveState') in ('active','inactive') and p.get('Job','0') in ('','0') and (p['ActiveState']!='active' or p.get('SubState')=='running'),'PACKAGE_SERVICE_UNSTABLE')
+    return p['ActiveState']
+
+
+def package_plan(name,call=run,clock=time.time):
+    import hashlib
+    require(name in PACKAGE_UNITS,'PACKAGE_UNSUPPORTED')
+    package_audit(call)
+    version,arch=package_installed(name,call)
+    selections=command_result(call,'dpkg',['--get-selections',name],time.monotonic()+5,'PACKAGE_SELECTION_UNKNOWN').strip().split()
+    require(len(selections)==2 and selections[0] in (name,name+':'+arch) and selections[1]=='install','PACKAGE_HELD_OR_NOT_SELECTED')
+    p=apt_plan(name,call)
+    require(p['installed']==version and all(x['package'] in (name,name+':'+arch) for x in p['changes']) and sum(x['operation']=='Inst' for x in p['changes'])==1,'PACKAGE_MULTI_CHANGE_UNSUPPORTED')
+    body={'name':name,'installed':version,'candidate':p['candidate'],'architecture':arch,'changes':p['changes'],'service':PACKAGE_UNITS[name],'serviceState':package_service(name,call),'expiresAt':(int(clock())//600+1)*600,'disruptive':True,'rollbackAutomatic':False}
+    body['token']=hashlib.sha256(json.dumps(body,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    return body
+
+
+def package_start(name,token,confirm,root=UPDATE_ROOT,app=UPDATE_APP,planner=package_plan,launch=None):
+    import uuid
+    require(name in PACKAGE_UNITS and confirm is True and type(token) is str and UPDATE_TOKEN.fullmatch(token),'PACKAGE_CONFIRMATION_REQUIRED')
+    require(os.path.isfile('/usr/bin/systemd-run') and os.path.isdir('/run/systemd/system'),'UPDATE_SYSTEMD_REQUIRED')
+    update_bootstrap_lockdir(create=True);update_root(root)
+    with update_lock_file(root/'lock'):
+        update_allowed(root);package_allowed(root)
+        plan=planner(name);require(plan['token']==token,'PACKAGE_PLAN_STALE')
+        p=package_root(root);p.mkdir(mode=0o700,exist_ok=True);update_dir(p)
+        last=package_state(root);require(not last or last.get('planToken')!=token,'PACKAGE_TOKEN_ALREADY_USED')
+        require(len(list(p.glob('job-*')))<16,'PACKAGE_HISTORY_LIMIT')
+        ident=uuid.uuid4().hex;job=p/('job-'+ident);job.mkdir(mode=0o700);update_dir(job)
+        update_json(job/'plan.json',plan);update_write(job/'worker.py',update_read(app/'software_inventory.py'),0o600)
+        now=time.time();d={'id':ident,'name':name,'installed':plan['installed'],'candidate':plan['candidate'],'phase':'queued','startedAt':now,'updatedAt':now,'error':None,'planToken':token,'backupPrepared':False,'observedVersion':None}
+        update_json(p/'state.json',d)
+        cmd=['/usr/bin/systemd-run','--quiet','--no-block','--unit=routerforge-package-update-'+ident,'--property=Type=exec','--property=RuntimeMaxSec=900','--property=TimeoutStopSec=15','--property=WorkingDirectory=/','/usr/bin/python3','-B',str(job/'worker.py'),'--rfs-package-worker',ident]
+        try:
+            if launch:launch(cmd)
+            else:subprocess.run(cmd,check=True,timeout=12,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
+        except (OSError,subprocess.SubprocessError):raise SoftwareError('PACKAGE_LAUNCH_OUTCOME_UNKNOWN') from None
+        return package_public(d)
+
+
+def package_download(name,arch,version,directory):
+    # apt-get download verifies archive hashes against the configured APT indices.
+    # The directory is private and empty; never execute downloaded scripts here.
+    directory.mkdir(mode=0o700);update_dir(directory)
+    args=['/usr/bin/apt-get','-o','APT::Get::AllowUnauthenticated=false','-o','Acquire::AllowInsecureRepositories=false','-o','Acquire::AllowDowngradeToInsecureRepositories=false','download',name+(':'+arch if arch!='all' else '')+'='+version]
+    try:subprocess.run(args,cwd=directory,stdin=subprocess.DEVNULL,timeout=150,check=True,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C','DEBIAN_FRONTEND':'noninteractive'})
+    except (OSError,subprocess.SubprocessError):raise SoftwareError('PACKAGE_ARCHIVE_UNAVAILABLE') from None
+    items=list(directory.iterdir());require(len(items)==1 and items[0].suffix=='.deb','PACKAGE_ARCHIVE_MISMATCH')
+    f=items[0];s=f.lstat();require(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1 and not s.st_mode&0o022 and 0<s.st_size<=256*1024*1024,'PACKAGE_ARCHIVE_UNSAFE')
+    for key,expected in (('Package',name),('Version',version),('Architecture',arch)):
+        value=command_result(run,'dpkg-deb',['-f',str(f),key],time.monotonic()+5,'PACKAGE_ARCHIVE_INVALID').strip()
+        require(value==expected,'PACKAGE_ARCHIVE_MISMATCH')
+    return f
+
+
+def package_archive_digest(path):
+    import hashlib
+    h=hashlib.sha256();fd=os.open(str(path),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno());require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1 and not st.st_mode&0o022 and 0<st.st_size<=256*1024*1024,'PACKAGE_ARCHIVE_UNSAFE')
+        for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
+    return h.hexdigest()
+
+def package_backup_config(name,job,call=run):
+    # Only dpkg-declared conffiles, bounded and root-private; no app databases.
+    text=command_result(call,'dpkg-query',['-W','-f=${Conffiles}',name],time.monotonic()+5,'PACKAGE_CONFFILES_UNKNOWN')
+    directory=job/'config';directory.mkdir(mode=0o700);manifest=[];total=0
+    for line in text.splitlines():
+        if not line.strip():continue
+        m=re.fullmatch(r'\s+(/etc/[^\r\n]+?)\s+([a-f0-9]{32})(?:\s+obsolete)?\s*',line)
+        require(m is not None and len(manifest)<128,'PACKAGE_CONFFILE_UNSUPPORTED')
+        p=Path(m[1]);require(p.is_absolute() and '..' not in p.parts and '.' not in p.parts,'PACKAGE_CONFFILE_UNSUPPORTED')
+        if not p.exists() and not p.is_symlink():manifest.append({'path':str(p),'missing':True});continue
+        update_dir(p.parent,False);b=update_read(p,2*1024*1024);total+=len(b);require(total<=16*1024*1024,'PACKAGE_BACKUP_LIMIT')
+        f=str(len(manifest))+'.bin';update_write(directory/f,b);manifest.append({'path':str(p),'file':f,'mode':stat.S_IMODE(p.stat().st_mode),'blob':update_blob(b)})
+    update_json(directory/'manifest.json',manifest)
+    for item in manifest:
+        if not item.get('missing'):require(update_blob(update_read(directory/item['file'],2*1024*1024))==item['blob'],'PACKAGE_BACKUP_INVALID')
+
+
+def package_verify(plan,expected,call=run):
+    package_audit(call);version,arch=package_installed(plan['name'],call)
+    require(version==expected and arch==plan['architecture'],'PACKAGE_VERSION_VERIFY_FAILED')
+    require(package_service(plan['name'],call)==plan['serviceState'],'PACKAGE_SERVICE_VERIFY_FAILED')
+    if plan['name'].startswith('nginx'):command_result(call,'nginx',['-t','-q'],time.monotonic()+5,'PACKAGE_NGINX_CONFIG_FAILED')
+    return version
+
+
+def package_transaction(plan,d,root=UPDATE_ROOT,download=package_download,backup_config=package_backup_config,planner=package_plan,verify=package_verify,install=None):
+    p=package_root(root);job=p/('job-'+d['id']);update_dir(job)
+    def phase(value,error=None):
+        d.update(phase=value,error=error,updatedAt=time.time());update_json(p/'state.json',d)
+    applied=False
+    try:
+        fresh=planner(plan['name']);keys=('name','installed','candidate','architecture','changes','service','serviceState')
+        require(all(fresh[k]==plan[k] for k in keys),'PACKAGE_PLAN_STALE')
+        phase('download')
+        if install is None:
+            import shutil
+            require(shutil.disk_usage(job).free>=768*1024*1024,'PACKAGE_FREE_SPACE_LOW')
+        old=download(plan['name'],plan['architecture'],plan['installed'],job/'old')
+        new=download(plan['name'],plan['architecture'],plan['candidate'],job/'new')
+        archives={'old':package_archive_digest(old),'new':package_archive_digest(new)}
+        update_json(job/'archives.json',archives)
+        phase('backup');backup_config(plan['name'],job)
+        # Recheck the plan immediately before invoking dpkg; it installs exactly
+        # the authenticated single archive, no other package resolution.
+        fresh=planner(plan['name']);require(all(fresh[k]==plan[k] for k in keys),'PACKAGE_PLAN_STALE')
+        require(package_archive_digest(old)==archives['old'] and package_archive_digest(new)==archives['new'],'PACKAGE_ARCHIVE_DRIFT')
+        if install is None:package_verify(plan,plan['installed'])
+        d['backupPrepared']=True;phase('installing');applied=True
+        if install:install(new)
+        else:subprocess.run(['/usr/bin/dpkg','--refuse-downgrade','--force-confold','--install',str(new)],stdin=subprocess.DEVNULL,timeout=600,check=True,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C','DEBIAN_FRONTEND':'noninteractive','NEEDRESTART_MODE':'l'})
+        phase('verify');d['observedVersion']=verify(plan,plan['candidate']);phase('applied')
+    except BaseException as e:
+        code=str(e) if isinstance(e,SoftwareError) and re.fullmatch(r'PACKAGE_[A-Z_]{1,80}',str(e)) else 'PACKAGE_EXECUTION_FAILED'
+        phase('recovery_required' if applied else 'failed',code)
+    return package_public(d)
+
+
+def package_worker(ident):
+    import sys
+    require(os.name=='posix' and os.geteuid()==0 and UPDATE_ID.fullmatch(ident),'PACKAGE_JOB_INVALID')
+    root=UPDATE_ROOT;p=package_root(root);update_dir(p);job=p/('job-'+ident);update_dir(job)
+    with update_lock_file(root/'lock'):
+        d=package_state(root);require(d and d['id']==ident and d['phase']=='queued','PACKAGE_JOB_MISMATCH')
+        plan=json.loads(update_read(job/'plan.json',65536));require(plan['name']==d['name'] and plan['installed']==d['installed'] and plan['candidate']==d['candidate'],'PACKAGE_PLAN_INVALID')
+        sys.path.insert(0,str(UPDATE_APP));import managed_proxy as mp
+        try:
+            with update_lock_file(update_bootstrap_lockdir()/'bootstrap.lock'),mp.Manager().lock():
+                require(mp.read_file(mp.Manager().journal,private=True) is None,'PACKAGE_PROXY_RECOVERY_REQUIRED')
+                last=last_operation();require(not last or last.get('state') not in ('pending','outcome_unknown','verification_failed'),'PACKAGE_SERVICE_RECONCILIATION_REQUIRED')
+                previous=update_state(root);require(previous is None or previous['phase'] in UPDATE_TERMINAL,'PACKAGE_RFS_JOB_PENDING')
+                package_transaction(plan,d,root)
+        except BaseException as e:
+            if d['phase']!='queued':raise
+            d.update(phase='failed',updatedAt=time.time(),error=str(e) if isinstance(e,SoftwareError) and re.fullmatch(r'PACKAGE_[A-Z_]{1,80}',str(e)) else 'PACKAGE_PRECHECK_FAILED');update_json(p/'state.json',d)
+    return 0 if d['phase']=='applied' else 1
+
+
+def package_reconcile(confirm,root=UPDATE_ROOT):
+    import managed_proxy as mp
+    require(confirm is True,'PACKAGE_CONFIRMATION_REQUIRED')
+    with update_lock_file(root/'lock'),update_lock_file(update_bootstrap_lockdir()/'bootstrap.lock'),mp.Manager().lock():
+        d=package_state(root);p=package_root(root);require(d is not None and package_status(root)['phase']=='recovery_required' and package_unit_inactive(d['id']),'PACKAGE_RECOVERY_NOT_READY')
+        plan=json.loads(update_read(p/('job-'+d['id'])/'plan.json',65536));version,_=package_installed(d['name']);require(version in (d['installed'],d['candidate']),'PACKAGE_UNEXPECTED_VERSION')
+        package_verify(plan,version);d.update(phase='acknowledged',updatedAt=time.time(),observedVersion=version,error=None);update_json(p/'state.json',d);return package_public(d)
+
+
+def go_binary_metadata(path,deadline):
+    # Native Go 1.18+ inline build-info reader. No execution of the application.
+    # Module/version/revision are claims embedded by its builder, not signatures.
+    magic=b'\xff Go buildinf:'
+    fd=os.open(str(path),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno());require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022 and 0<st.st_size<=128*1024*1024,'ADAPTER_BINARY_UNTRUSTED')
+        tail=b'';offset=0
+        while time.monotonic()<deadline and offset<st.st_size:
+            block=f.read(1024*1024)
+            if not block:break
+            data=tail+block;at=data.find(magic)
+            while at>=0:
+                pos=offset-len(tail)+at
+                if pos%16==0:
+                    f.seek(pos);b=f.read(64*1024)
+                    if len(b)>=32 and b[15]&2:
+                        def field(i):
+                            length=0
+                            for shift in range(0,35,7):
+                                require(i<len(b),'ADAPTER_METADATA_INVALID');v=b[i];i+=1;length|=(v&127)<<shift
+                                if not v&128:break
+                            else:raise SoftwareError('ADAPTER_METADATA_INVALID')
+                            require(length<=len(b)-i,'ADAPTER_METADATA_INVALID');return b[i:i+length],i+length
+                        try:
+                            _,i=field(32);raw,_=field(i);text=raw.decode('utf-8','replace')
+                            # The Go linker wraps the module info with 16-byte sentinels.
+                            lines=text.splitlines();mod=next((x.split('\t') for x in lines if x.startswith('mod\t')),None)
+                            if mod and len(mod)>=3 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./~+\-]{0,159}',mod[1]):
+                                rev=next((x.split('=',1)[1] for x in lines if x.startswith('build\tvcs.revision=') and '=' in x),None)
+                                return {'module':mod[1],'version':mod[2] if VERSION.fullmatch(mod[2]) else None,'revision':rev if rev and re.fullmatch('[a-f0-9]{7,64}',rev) else None}
+                        except (SoftwareError,ValueError):pass
+                    f.seek(offset+len(block))
+                at=data.find(magic,at+1)
+            offset+=len(block);tail=data[-31:]
+    return None
+
+
+def adapter_metadata(row,call=run,deadline=None,probe=False):
+    # Provenance only; image labels are not proof of an official upstream.
+    info={'method':'apt' if row['packages'] else 'docker' if row['containers'] else 'rfs' if row.get('revision') else 'unconfirmed','versionSource':'dpkg' if row['packages'] else 'revision' if row.get('revision') else 'image_tag' if row['containers'] else 'unknown','components':[]}
+    paths={'3x-ui':'/usr/local/x-ui/x-ui','LucX-UI':'/usr/local/lucx-ui/lucx-ui'}
+    if probe and row['name'] in paths:
+        try:
+            meta=go_binary_metadata(Path(paths[row['name']]),deadline)
+            if meta:
+                info['components'].append({'name':row['name'],'source':'go_build_metadata',**meta});info['method']='binary';info['versionSource']='go_build_metadata'
+        except (OSError,ValueError):pass
+    if probe:
+        for c in row['containers'][:3]:
+            if time.monotonic()>=deadline:break
+            text,rc=call('docker',['inspect','--type=container','--format','{{.Image}}',c['name']],deadline)
+            image=(text or '').strip()
+            if rc==0 and re.fullmatch('sha256:[a-f0-9]{64}',image):
+                item={'name':c['name'],'version':None,'source':'docker_image_id','imageId':image}
+                if time.monotonic()<deadline:
+                    labels,lrc=call('docker',['image','inspect','--format','{{index .Config.Labels \"org.opencontainers.image.version\"}}\t{{index .Config.Labels \"org.opencontainers.image.revision\"}}',image],deadline)
+                    f=(labels or '').rstrip('\r\n').split('\t')
+                    if lrc==0 and len(f)==2:
+                        if VERSION.fullmatch(f[0]):item['version']=f[0];item['source']='oci_label'
+                        if re.fullmatch('[a-f0-9]{7,64}',f[1]):item['revision']=f[1]
+                info['components'].append(item)
+    return info
+
 if __name__=='__main__':
+    import sys
+    if len(sys.argv)==3 and sys.argv[1]=='--rfs-package-worker':sys.exit(package_worker(sys.argv[2]))
     import sys
     if len(sys.argv)==3 and sys.argv[1] in ('--rfs-update-worker','--rfs-update-recover'):
         sys.exit(update_worker(sys.argv[2],recover=sys.argv[1]=='--rfs-update-recover'))
