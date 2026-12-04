@@ -15,6 +15,35 @@ class SoftwareTests(unittest.TestCase):
         self.assertEqual(r['3x-ui']['services'][0]['state'],'active');self.assertEqual(r['3x-ui']['services'][0]['enablement'],'enabled')
         self.assertEqual(r['Nginx']['packages'][0]['update'],'available_cache');self.assertIn('unknown.service',r);self.assertIn('Container: demo',r)
         self.assertFalse(d['mutationsSupported'])
+    def test_grouped_components_and_substates(self):
+        def mock(tool,args,deadline):
+            if tool=='systemctl':
+                if 'list-units' in args:return 'mtproxyl.service loaded active running\nmtproxyl-zapret2.service loaded active exited\nlucx-country-reapply.service loaded failed failed\nunknown.service loaded active exited\n',0
+                return 'unknown.service enabled enabled\nawg-quick@.service disabled enabled\n',0
+            if tool=='docker':return 'mtproxyl\tmtproxyl-telemt:3.5.17-66708d2\trunning\nmtproxymax\tmtproxymax-telemt:3.5.6-3693d1e\texited\namnezia-awg2\tamnezia-awg2\texited\nother\tmtproxyl-telemt:bad\trunning\n',0
+            return '',0
+        r={x['name']:x for x in s.scan(mock)['rows']}
+        self.assertEqual(len(r['MTProxyL']['services']),2)
+        self.assertEqual(r['MTProxyL']['containers'][0]['image'],'mtproxyl-telemt:3.5.17-66708d2')
+        self.assertEqual(r['MTProxyMax']['containers'][0]['state'],'exited')
+        self.assertEqual(r['AmneziaWG']['services'],[])
+        self.assertIn('Container: other',r);self.assertNotIn('Container: mtproxyl',r)
+        self.assertEqual(r['unknown.service']['services'][0]['substate'],'exited')
+        self.assertEqual(r['unknown.service']['services'][0]['enablement'],'enabled')
+        self.assertFalse(r['LucX-UI']['identityConfirmed'])
+    def test_explicit_release_lookup(self):
+        import json
+        v={'revision':'a'*40,'channel':'dev'};calls=[]
+        def mock(tool,args,deadline):
+            calls.append(args[-1]);self.assertEqual(tool,'curl');self.assertIn('-q',args);self.assertNotIn('--location',args)
+            if '/git/ref/heads/dev' in args[-1]:return json.dumps({'object':{'type':'commit','sha':'b'*40}}),0
+            return json.dumps({'status':'ahead','behind_by':0,'ahead_by':1}),0
+        d=s.check_rfs_release(v,mock);self.assertEqual(d['state'],'available');self.assertEqual(d['candidate'],'b'*40);self.assertEqual(len(calls),2)
+        self.assertEqual(s.check_rfs_release({'revision':'a'*40,'channel':'other'},mock)['state'],'unknown');self.assertEqual(len(calls),2)
+        self.assertEqual(s.check_rfs_release(v,lambda *a:(None,'timeout'))['state'],'unknown')
+        self.assertEqual(s.check_rfs_release(v,lambda *a:(json.dumps({'object':{'type':'commit','sha':'a'*40}}),0))['state'],'current')
+        def diverged(tool,args,deadline):return (json.dumps({'object':{'type':'commit','sha':'b'*40}}) if '/git/ref/' in args[-1] else json.dumps({'status':'diverged','behind_by':1,'ahead_by':1})),0
+        self.assertEqual(s.check_rfs_release(v,diverged)['state'],'different')
     def test_unavailable(self):
         d=s.scan(lambda *a:(None,'timeout'));self.assertTrue(d['warnings']);self.assertFalse(d['mutationsSupported'])
     def test_bound(self):
@@ -29,7 +58,7 @@ class SoftwareTests(unittest.TestCase):
         import proxy_rpc as r,json
         from unittest.mock import patch
         with patch.object(r.os,'geteuid',return_value=0),patch.object(r.software_inventory,'scan',return_value={'schemaVersion':1,'mode':'read_only'}):
-            for req,expected in [({'op':'software-inventory'},True),({'op':'software-inventory','command':'id'},False),({'op':'software-inventory','confirm':True},False),({'op':'exec'},False)]:
+            for req,expected in [({'op':'software-inventory'},True),({'op':'software-check-updates'},True),({'op':'software-check-updates','command':'id'},False),({'op':'software-check-updates','confirm':True},False),({'op':'software-inventory','command':'id'},False),({'op':'software-inventory','confirm':True},False),({'op':'exec'},False)]:
                 self.assertEqual(json.loads(r.response(req))['ok'],expected)
         with patch.object(r.os,'geteuid',return_value=1000):
             self.assertEqual(json.loads(r.response({'op':'software-inventory'}))['error'],'ROOT_LINUX_REQUIRED')
