@@ -207,9 +207,9 @@ def scan(call=None,online=False):
     adapter_deadline=min(deadline,time.monotonic()+3)
     for r in rows.values():
         if r['kind']=='application':r['adapter']=adapter_metadata(r,call or run,adapter_deadline,probe=call is None)
-        for p in r['packages']:p['installSupported']=pkg_available and p['name'] in PACKAGE_UNITS and p['update']=='available_cache'
+        for p in r['packages']:p['installSupported']=PACKAGE_INSTALL_ENABLED and pkg_available and p['name'] in PACKAGE_UNITS and p['update']=='available_cache'
     ordered=sorted(rows.values(),key=lambda x:({'application':0,'container':1,'service':2}.get(x['kind'],3),x['name'].lower()))
-    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation,'updateEngineVersion':1,'updateAvailable':update_available,'rfsUpdate':update,'rfsUpdateHistory':history,'packageEngineVersion':1,'packageAvailable':pkg_available,'packageJob':pkg_job}
+    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation,'updateEngineVersion':1,'updateAvailable':update_available,'rfsUpdate':update,'rfsUpdateHistory':history,'packageEngineVersion':1,'packageInstallEnabled':PACKAGE_INSTALL_ENABLED,'packageAvailable':pkg_available,'packageJob':pkg_job}
 
 
 # W4.7SM. Read-only inspection and one explicitly supported service adapter.
@@ -502,7 +502,7 @@ def update_status(root=UPDATE_ROOT):
             d=dict(d,phase='recovery_required',error='UPDATE_WORKER_INTERRUPTED')
     return update_public(d)
 
-def update_lock_file(path):
+def update_lock_file(path,wait=0):
     import fcntl
     from contextlib import contextmanager
     @contextmanager
@@ -510,8 +510,12 @@ def update_lock_file(path):
         fd=os.open(str(path),os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
         try:
             s=os.fstat(fd);require(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1 and not s.st_mode&0o022,'UPDATE_UNSAFE_LOCK')
-            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:raise SoftwareError('UPDATE_LOCK_BUSY') from None
+            deadline=time.monotonic()+wait
+            while True:
+                try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);break
+                except BlockingIOError:
+                    if time.monotonic()>=deadline:raise SoftwareError('UPDATE_LOCK_BUSY') from None
+                    time.sleep(.05)
             yield
         finally:os.close(fd)
     return locked()
@@ -619,8 +623,14 @@ def update_start(token,confirm,root=UPDATE_ROOT,app=UPDATE_APP):
     require(os.path.isfile('/usr/bin/systemd-run') and os.path.isdir('/run/systemd/system'),'UPDATE_SYSTEMD_REQUIRED')
     update_bootstrap_lockdir(create=True)
     update_root(root)
-    with update_lock_file(root/'lock'):
-        update_allowed(root);plan=update_plan(app)
+    import managed_proxy as mp
+    # Publish queued state under the same lock used by proxy and service actions.
+    # Lock order: update -> bootstrap -> proxy; workers wait briefly for launch handoff.
+    m=mp.Manager()
+    with update_lock_file(root/'lock'),update_lock_file(update_bootstrap_lockdir()/'bootstrap.lock'),m.lock():
+        update_allowed(root);require(mp.read_file(m.journal,private=True) is None,'UPDATE_PROXY_RECOVERY_REQUIRED')
+        last=last_operation(m);require(not last or last.get('state') not in ('pending','outcome_unknown','verification_failed'),'UPDATE_SERVICE_RECONCILIATION_REQUIRED')
+        plan=update_plan(app)
         require(plan['token']==token,'UPDATE_PLAN_STALE')
         return update_prepare_job(plan,root,app)
 
@@ -687,7 +697,7 @@ def update_worker(ident,recover=False):
     import sys
     require(os.name=='posix' and os.geteuid()==0 and UPDATE_ID.fullmatch(ident),'UPDATE_WORKER_INVALID')
     root=UPDATE_ROOT;app=UPDATE_APP;update_dir(root);job=root/('job-'+ident);update_dir(job)
-    with update_lock_file(root/'lock'):
+    with update_lock_file(root/'lock',wait=20 if not recover else 0):
         d=update_state(root);require(d is not None and d['id']==ident and d['phase'] not in UPDATE_TERMINAL,'UPDATE_JOB_MISMATCH')
         plan=json.loads(update_read(job/'plan.json',65536));require(plan['base']==d['base'] and plan['target']==d['target'] and plan['changed']==d['changed'] and all(f in UPDATE_FILES for f in plan['changed']),'UPDATE_PLAN_INVALID')
         if recover:
@@ -706,6 +716,8 @@ def update_worker(ident,recover=False):
                     else:update_verify_installed(app,plan['old'],plan['base'])
                     update_verify_rpc(app,plan['base']);update_phase(root,d,'rolled_back','UPDATE_OPERATOR_RECOVERY')
                 else:
+                    # Also reject legacy/uncertain package jobs in the preserved worker.
+                    package_allowed(root)
                     # Confirm pinned target is still the accepted forward head before writing.
                     fresh=update_plan(app)
                     require(all(fresh[k]==plan[k] for k in ('base','target','changed','old','new','ciRunId')),'UPDATE_PLAN_STALE')
@@ -719,6 +731,9 @@ def update_worker(ident,recover=False):
 # W4.7SA — final bounded package adapter. APT resolves and authenticates archives;
 # dpkg installs exactly one selected package, never resolves extra dependencies.
 # Package scripts are not reversible: recovery is explicit, never automatic.
+# W4.8-S: actual package mutation is not accepted on a live disposable host.
+# No environment override or remote flag. Plans/status/reconciliation stay usable.
+PACKAGE_INSTALL_ENABLED=False
 PACKAGE_UNITS={'nginx':'nginx.service','nginx-common':'nginx.service','nginx-core':'nginx.service','nginx-full':'nginx.service','caddy':'caddy.service','haproxy':'haproxy.service'}
 PACKAGE_TERMINAL=('applied','failed','acknowledged')
 PACKAGE_PHASES=('queued','download','backup','installing','verify','applied','failed','recovery_required','acknowledged')
@@ -800,6 +815,7 @@ def package_plan(name,call=run,clock=time.time):
 def package_start(name,token,confirm,root=UPDATE_ROOT,app=UPDATE_APP,planner=package_plan,launch=None):
     import uuid
     require(name in PACKAGE_UNITS and confirm is True and type(token) is str and UPDATE_TOKEN.fullmatch(token),'PACKAGE_CONFIRMATION_REQUIRED')
+    require(PACKAGE_INSTALL_ENABLED,'PACKAGE_INSTALL_DISABLED_PREBETA')
     require(os.path.isfile('/usr/bin/systemd-run') and os.path.isdir('/run/systemd/system'),'UPDATE_SYSTEMD_REQUIRED')
     update_bootstrap_lockdir(create=True);update_root(root)
     with update_lock_file(root/'lock'):
@@ -878,6 +894,7 @@ def package_transaction(plan,d,root=UPDATE_ROOT,download=package_download,backup
         require(all(fresh[k]==plan[k] for k in keys),'PACKAGE_PLAN_STALE')
         phase('download')
         if install is None:
+            require(PACKAGE_INSTALL_ENABLED,'PACKAGE_INSTALL_DISABLED_PREBETA')
             import shutil
             require(shutil.disk_usage(job).free>=768*1024*1024,'PACKAGE_FREE_SPACE_LOW')
         old=download(plan['name'],plan['architecture'],plan['installed'],job/'old')
@@ -913,6 +930,7 @@ def package_worker(ident):
                 require(mp.read_file(mp.Manager().journal,private=True) is None,'PACKAGE_PROXY_RECOVERY_REQUIRED')
                 last=last_operation();require(not last or last.get('state') not in ('pending','outcome_unknown','verification_failed'),'PACKAGE_SERVICE_RECONCILIATION_REQUIRED')
                 previous=update_state(root);require(previous is None or previous['phase'] in UPDATE_TERMINAL,'PACKAGE_RFS_JOB_PENDING')
+                require(PACKAGE_INSTALL_ENABLED,'PACKAGE_INSTALL_DISABLED_PREBETA')
                 package_transaction(plan,d,root)
         except BaseException as e:
             if d['phase']!='queued':raise

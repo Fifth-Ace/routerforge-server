@@ -278,8 +278,20 @@ class Manager:
             # v2 verification path, with the original profile disabled.
             record={**(j['old'] or j['new']),'enabled':False}
         self.nginx.verify(record,j['port'],strict=strict)
+    def require_mutation_ready(self):
+        # Called under the managed proxy lock, including the direct CLI path.
+        # Custom fixture roots never read production state.
+        if self.root!=Path('/var/lib/routerforge-server/proxy-managed'):return
+        import software_inventory as software
+        try:
+            software.update_allowed()
+            last=software.last_operation(self)
+            software.require(not last or last.get('state') not in ('pending','outcome_unknown','verification_failed'),'SOFTWARE_RECONCILIATION_REQUIRED')
+        except (ValueError,OSError) as exc:
+            raise Invalid(str(exc) if isinstance(exc,software.SoftwareError) else 'SOFTWARE_STATE_UNAVAILABLE') from None
     def apply(self,action,name,new,token):
         with self.lock():
+            self.require_mutation_ready()
             j=self.plan(action,name,new);need(j['token']==token,'STALE_PLAN_TOKEN')
             conf,meta=self.paths(name);old,new=j['old'],j['new'];j.pop('diff');j['reloadAttempted']=False
             # Durable rollback journal, written before any Nginx mutation.

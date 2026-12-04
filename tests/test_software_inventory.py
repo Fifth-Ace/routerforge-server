@@ -326,7 +326,7 @@ class PackageTransactionTests(unittest.TestCase):
     def tearDown(self):self.tmp.cleanup()
     def queued(self):
         from unittest.mock import patch
-        with patch.object(s,'update_bootstrap_lockdir'),patch.object(s.os.path,'isfile',return_value=True),patch.object(s.os.path,'isdir',return_value=True):
+        with patch.object(s,'PACKAGE_INSTALL_ENABLED',True),patch.object(s,'update_bootstrap_lockdir'),patch.object(s.os.path,'isfile',return_value=True),patch.object(s.os.path,'isdir',return_value=True):
             d=s.package_start('nginx',self.plan['token'],True,self.root,self.app,lambda name:self.plan,lambda args:self.calls.append(args))
         self.assertEqual(d['phase'],'queued');self.assertNotIn('planToken',d);self.assertEqual(self.calls[-1][-2],'--rfs-package-worker');self.assertEqual(self.calls[-1][-1],d['id'])
         return s.package_state(self.root)
@@ -356,7 +356,7 @@ class PackageTransactionTests(unittest.TestCase):
         result=s.package_transaction(self.plan,d,self.root,self.download,self.backup,lambda name:dict(self.plan,candidate='1.4'),lambda *a:self.fail('verify'),lambda p:self.fail('install'))
         self.assertEqual(result['phase'],'failed');self.assertEqual(result['error'],'PACKAGE_PLAN_STALE')
         from unittest.mock import patch
-        with patch.object(s,'update_bootstrap_lockdir'),patch.object(s.os.path,'isfile',return_value=True),patch.object(s.os.path,'isdir',return_value=True):
+        with patch.object(s,'PACKAGE_INSTALL_ENABLED',True),patch.object(s,'update_bootstrap_lockdir'),patch.object(s.os.path,'isfile',return_value=True),patch.object(s.os.path,'isdir',return_value=True):
             with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_TOKEN_ALREADY_USED'):s.package_start('nginx',self.plan['token'],True,self.root,self.app,lambda name:self.plan,lambda args:self.fail('launch'))
     def test_package_interrupted_status_is_read_only(self):
         from unittest.mock import patch
@@ -388,5 +388,40 @@ class PackageTransactionTests(unittest.TestCase):
         m=s.go_binary_metadata(path,time.monotonic()+2);self.assertEqual(m['module'],'github.com/MHSanaei/3x-ui');self.assertEqual(m['version'],'v1.2.3')
         path.chmod(0o666)
         with self.assertRaisesRegex(s.SoftwareError,'ADAPTER_BINARY_UNTRUSTED'):s.go_binary_metadata(path,time.monotonic()+2)
+
+class PreBetaSafetyTests(unittest.TestCase):
+    def test_package_mutation_disabled(self):
+        from unittest.mock import patch
+        with patch.object(s,'update_root') as root:
+            with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_INSTALL_DISABLED_PREBETA'):
+                s.package_start('nginx','a'*64,True)
+            root.assert_not_called()
+    def test_queued_rfs_blocks_proxy_cli_before_plan(self):
+        import managed_proxy as mp
+        from unittest.mock import patch
+        from contextlib import nullcontext
+        m=mp.Manager()
+        with patch.object(m,'lock',return_value=nullcontext()),patch.object(s,'update_allowed',side_effect=s.SoftwareError('UPDATE_RECOVERY_OR_JOB_PENDING')),patch.object(m,'plan') as plan:
+            with self.assertRaisesRegex(mp.Invalid,'UPDATE_RECOVERY_OR_JOB_PENDING'):
+                m.apply('remove','fixture',None,'a'*64)
+            plan.assert_not_called()
+    def test_unresolved_service_blocks_proxy(self):
+        import managed_proxy as mp
+        from unittest.mock import patch
+        m=mp.Manager()
+        with patch.object(s,'update_allowed'),patch.object(s,'last_operation',return_value={'state':'outcome_unknown'}):
+            with self.assertRaisesRegex(mp.Invalid,'SOFTWARE_RECONCILIATION_REQUIRED'):m.require_mutation_ready()
+    def test_terminal_jobs_allow_normal_gate(self):
+        import managed_proxy as mp
+        from unittest.mock import patch
+        m=mp.Manager()
+        with patch.object(s,'update_state',return_value={'phase':'applied'}),patch.object(s,'package_state',return_value={'phase':'acknowledged'}),patch.object(s,'last_operation',return_value={'state':'acknowledged'}):m.require_mutation_ready()
+    def test_update_queue_checks_package_under_lock(self):
+        import managed_proxy as mp
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        with patch.object(s.os.path,'isfile',return_value=True),patch.object(s.os.path,'isdir',return_value=True),patch.object(s,'update_bootstrap_lockdir',return_value=Path('/fixture')),patch.object(s,'update_root'),patch.object(s,'update_lock_file',return_value=nullcontext()),patch.object(mp.Manager,'lock',return_value=nullcontext()),patch.object(s,'update_state',return_value=None),patch.object(s,'package_state',return_value={'phase':'recovery_required'}),patch.object(s,'update_prepare_job') as launch:
+            with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_JOB_OR_RECOVERY_PENDING'):s.update_start('a'*64,True)
+            launch.assert_not_called()
 
 if __name__=='__main__':unittest.main()
