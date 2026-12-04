@@ -133,4 +133,108 @@ class ManagementTests(unittest.TestCase):
             self.assertTrue(json.loads(r.response({'op':'software-journal','name':'x-ui.service'}))['ok']);j.assert_called_once_with('x-ui.service')
             self.assertTrue(json.loads(r.response({'op':'software-service-apply','name':'nginx.service','action':'restart','token':'a'*64,'confirm':True}))['ok']);apply.assert_called_once()
 
+
+class UpdateContractTests(unittest.TestCase):
+    def test_layout_and_scope_portable(self):
+        tree={k:('blob','100644','a'*40) for k in (*s.UPDATE_RUNTIME,'install.sh')}
+        newer=dict(tree);newer['proxy_rpc.py']=('blob','100644','b'*40);newer['docs/notes.md']=('blob','100644','c'*40)
+        changed,old,new=s.update_layout(tree,newer);self.assertEqual(changed,['proxy_rpc.py']);self.assertEqual(old['proxy_rpc.py'],'a'*40);self.assertEqual(new['proxy_rpc.py'],'b'*40)
+        for name,value in [('monitor.py',('blob','100644','b'*40)),('install.sh',('blob','100644','b'*40)),('new.py',('blob','100644','b'*40)),('proxy_rpc.py',('blob','120000','b'*40))]:
+            bad=dict(newer);bad[name]=value
+            with self.assertRaisesRegex(s.SoftwareError,'UPDATE_MANUAL_INSTALL_REQUIRED'):s.update_layout(tree,bad)
+    def test_plan_and_status_contract_portable(self):
+        from unittest.mock import patch
+        v={'revision':'a'*40,'channel':'dev'};base='a'*40;target='b'*40
+        tree={'truncated':False,'tree':[{'path':k,'type':'blob','mode':'100644','sha':'c'*40} for k in (*s.UPDATE_RUNTIME,'install.sh')]}
+        def fetch(path):
+            if path=='git/ref/heads/dev':return {'object':{'type':'commit','sha':target}}
+            if path.startswith('compare/'):return {'status':'ahead','behind_by':0,'ahead_by':1}
+            if path.startswith('actions/'):return {'workflow_runs':[{'id':42,'head_sha':target,'head_branch':'dev','event':'push','workflow_id':426009990,'status':'completed','conclusion':'success'}]}
+            return tree
+        with patch.object(s,'local_rfs_version',return_value=v),patch.object(s,'update_verify_installed'):
+            p=s.update_plan(Path('/fixture'),fetch,clock=lambda:120);self.assertEqual(p['changed'],[]);self.assertNotEqual(p['token'],s.update_plan(Path('/fixture'),fetch,clock=lambda:600)['token']);self.assertNotIn('old',s.update_plan_public(p))
+        with patch.object(s,'run',return_value=('LoadState=not-found\nActiveState=inactive\n',1)):
+            self.assertTrue(s.update_unit_inactive('a'*32))
+        with patch.object(s,'run',return_value=('LoadState=loaded\nActiveState=activating\n',0)):
+            self.assertFalse(s.update_unit_inactive('a'*32))
+
+@unittest.skipUnless(sys.platform.startswith('linux') and __import__('os').geteuid()==0,'Linux root filesystem fixture')
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile,os
+        # /tmp may be writable by other users, deliberately rejected by RFS.
+        self.tmp=tempfile.TemporaryDirectory(prefix='rfs-update-fixture-',dir='/var/lib')
+        self.root=Path(self.tmp.name);self.app=self.root/'app';self.app.mkdir();self.state=self.root/'state';self.state.mkdir(mode=0o700)
+        self.base='a'*40;self.target='b'*40
+        self.old={f:b'# old fixture\n' for f in s.UPDATE_RUNTIME}
+        self.new=dict(self.old);self.new['software_inventory.py']=b'# new fixture\n';self.new['proxy_rpc.py']=b'# new rpc fixture\n'
+        for f,b in self.old.items():(self.app/f).write_bytes(b)
+        (self.app/'revision').write_text(self.base+'\n');(self.app/'channel').write_text('dev\n')
+        self.plan={'base':self.base,'target':self.target,'changed':list(s.UPDATE_FILES),'old':{f:s.update_blob(b) for f,b in self.old.items()},'new':{f:s.update_blob(b) for f,b in self.new.items()},'ciRunId':42,'expiresAt':600,'token':'c'*64}
+        self.calls=[]
+    def tearDown(self):self.tmp.cleanup()
+    def tree(self,values):
+        return {'truncated':False,'tree':[{'path':f,'mode':'100644','type':'blob','sha':s.update_blob(b)} for f,b in dict(values,**{'install.sh':b'installer fixture'}).items()]}
+    def fetch(self,path,raw=False):
+        self.calls.append(path)
+        if raw:return self.new[path.split('/',1)[1]]
+        if path=='git/ref/heads/dev':return {'object':{'type':'commit','sha':self.target}}
+        if path.startswith('compare/'):return {'status':'ahead','behind_by':0,'ahead_by':1}
+        if path.startswith('actions/runs?'):return {'workflow_runs':[{'id':42,'head_sha':self.target,'head_branch':'dev','event':'push','workflow_id':426009990,'status':'completed','conclusion':'success'}]}
+        if path=='git/trees/'+self.base+'?recursive=1':return self.tree(self.old)
+        if path=='git/trees/'+self.target+'?recursive=1':return self.tree(self.new)
+        raise AssertionError(path)
+    def queued(self):
+        from unittest.mock import patch
+        with patch.object(s.time,'time',return_value=120):
+            d=s.update_prepare_job(self.plan,self.state,self.app,launch=lambda a:self.calls.append(a))
+        self.assertEqual(d['phase'],'queued');self.assertNotIn('planToken',d);self.assertNotIn('token',d)
+        return s.update_state(self.state)
+    def test_pinned_plan_and_scope(self):
+        p=s.update_plan(self.app,self.fetch,clock=lambda:120)
+        self.assertEqual(p['target'],self.target);self.assertEqual(p['ciRunId'],42);self.assertEqual(p['changed'],list(s.UPDATE_FILES));self.assertEqual(len(p['token']),64)
+        self.assertEqual(len(self.calls),5);self.assertEqual(list(self.state.iterdir()),[])
+        self.new['monitor.py']=b'# modified monitor\n'
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_MANUAL_INSTALL_REQUIRED'):s.update_plan(self.app,self.fetch,clock=lambda:120)
+    def test_no_ci_or_drift_or_divergence(self):
+        def fetch(path,raw=False):return {'workflow_runs':[]} if path.startswith('actions/') else self.fetch(path,raw)
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_EXACT_CI_NOT_ACCEPTED'):s.update_plan(self.app,fetch)
+        (self.app/'proxy_rpc.py').write_bytes(b'drift')
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_INSTALLED_SOURCE_DRIFT'):s.update_plan(self.app,self.fetch)
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_NOT_FORWARD'):s.update_plan(self.app,lambda path:{'status':'diverged'} if path.startswith('compare/') else self.fetch(path))
+    def test_detached_launch_and_no_replay(self):
+        d=self.queued();cmd=self.calls[-1];self.assertEqual(cmd[0],'/usr/bin/systemd-run');self.assertIn('--no-block',cmd);self.assertEqual(cmd[-1],d['id']);self.assertEqual(cmd[-2],'--rfs-update-worker')
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_RECOVERY_OR_JOB_PENDING'):s.update_prepare_job(self.plan,self.state,self.app,launch=lambda a:None)
+        d['phase']='failed';s.update_json(self.state/'state.json',d)
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_TOKEN_ALREADY_USED'):s.update_prepare_job(self.plan,self.state,self.app,launch=lambda a:None)
+    def test_real_file_activation_and_backup(self):
+        d=self.queued();verified=[]
+        result=s.update_transaction(self.plan,d,self.state,self.app,self.fetch,lambda app,revision:verified.append(revision))
+        self.assertEqual(result['phase'],'applied');self.assertEqual(verified,[self.target]);s.update_verify_installed(self.app,self.plan['new'],self.target)
+        job=self.state/('job-'+d['id']);self.assertEqual((job/'backup'/'proxy_rpc.py').read_bytes(),self.old['proxy_rpc.py']);self.assertEqual(s.update_state(self.state)['phase'],'applied')
+    def test_failed_verify_rolls_back(self):
+        d=self.queued();verified=[]
+        def verify(app,revision):
+            verified.append(revision)
+            if revision==self.target:raise s.SoftwareError('UPDATE_RPC_VERIFY_FAILED')
+        result=s.update_transaction(self.plan,d,self.state,self.app,self.fetch,verify)
+        self.assertEqual(result['phase'],'rolled_back');self.assertEqual(verified,[self.target,self.base]);s.update_verify_installed(self.app,self.plan['old'],self.base)
+    def test_corrupt_download_no_mutation(self):
+        d=self.queued();result=s.update_transaction(self.plan,d,self.state,self.app,lambda *a:b'wrong bytes',lambda *a:self.fail('verify called'))
+        self.assertEqual(result['phase'],'failed');self.assertEqual(result['error'],'UPDATE_SOURCE_DIGEST_MISMATCH');s.update_verify_installed(self.app,self.plan['old'],self.base)
+    def test_interrupted_restore_and_external_drift(self):
+        d=self.queued();job=self.state/('job-'+d['id']);backup=job/'backup';backup.mkdir(mode=0o700)
+        for f in (*self.plan['changed'],'revision'):(backup/f).write_bytes((self.app/f).read_bytes())
+        (self.app/'software_inventory.py').write_bytes(self.new['software_inventory.py'])
+        (self.app/'proxy_rpc.py').write_bytes(b'external drift')
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_EXTERNAL_DRIFT'):s.update_restore(self.app,job,self.plan)
+        self.assertEqual((self.app/'software_inventory.py').read_bytes(),self.new['software_inventory.py'])
+        (self.app/'proxy_rpc.py').write_bytes(self.new['proxy_rpc.py']);s.update_restore(self.app,job,self.plan);s.update_verify_installed(self.app,self.plan['old'],self.base)
+    def test_rpc_update_guard(self):
+        import proxy_rpc as r,json
+        from unittest.mock import patch
+        with patch.object(r.os,'geteuid',return_value=0),patch.object(r.software_inventory,'update_allowed'),patch.object(r.software_inventory,'update_plan',return_value=self.plan),patch.object(r.software_inventory,'update_start',return_value={'phase':'queued'}) as start,patch.object(r.software_inventory,'update_status',return_value=None):
+            for req in ({'op':'software-update-plan','name':'foreign'},{'op':'software-update-status','command':'id'},{'op':'software-update-start','token':'c'*64,'confirm':False},{'op':'software-update-start','token':'c'*64,'confirm':True,'name':'foreign'}):self.assertFalse(json.loads(r.response(req))['ok'])
+            start.assert_not_called();self.assertTrue(json.loads(r.response({'op':'software-update-plan'}))['ok']);self.assertTrue(json.loads(r.response({'op':'software-update-status'}))['ok']);self.assertTrue(json.loads(r.response({'op':'software-update-start','token':'c'*64,'confirm':True}))['ok']);start.assert_called_once_with('c'*64,True)
+
 if __name__=='__main__':unittest.main()

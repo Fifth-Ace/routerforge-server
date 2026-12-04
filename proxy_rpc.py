@@ -49,7 +49,7 @@ def list_profiles(m):
 
 def handle(req,m=None):
     public.keys(req,('op',),('action','name','profile','token','confirm','ackFullReload','ackPublicListener'))
-    op=req['op'];need(op in ('inventory','list','plan','apply','recover','software-inventory','software-check-updates','software-journal','software-apt-plan','software-service-plan','software-service-apply','software-service-reconcile'),'UNSUPPORTED_RPC_OPERATION')
+    op=req['op'];need(op in ('inventory','list','plan','apply','recover','software-inventory','software-check-updates','software-journal','software-apt-plan','software-service-plan','software-service-apply','software-service-reconcile','software-update-plan','software-update-start','software-update-status'),'UNSUPPORTED_RPC_OPERATION')
     if op=='inventory':
         public.keys(req,('op',));return {'inventory':proxy.inventory()}
     need(os.name=='posix' and os.geteuid()==0,'ROOT_LINUX_REQUIRED')
@@ -67,6 +67,15 @@ def handle(req,m=None):
                 public.keys(req,('op','name','action','token','confirm'));need(req['confirm'] is True,'SOFTWARE_CONFIRMATION_REQUIRED')
                 return {'operation':software_inventory.service_apply(public.text(req['name'],120),public.text(req['action'],12),public.text(req['token'],64),m)}
             public.keys(req,('op','name','confirm'));return {'operation':software_inventory.service_reconcile(public.text(req['name'],120),req['confirm'],m)}
+        except software_inventory.SoftwareError as e:raise Invalid(str(e)) from None
+    if op in ('software-update-plan','software-update-start','software-update-status'):
+        try:
+            if op=='software-update-status':
+                public.keys(req,('op',));return {'update':software_inventory.update_status()}
+            if op=='software-update-plan':
+                public.keys(req,('op',));software_inventory.update_allowed();return {'updatePlan':software_inventory.update_plan_public(software_inventory.update_plan())}
+            public.keys(req,('op','token','confirm'));need(req['confirm'] is True,'UPDATE_CONFIRMATION_REQUIRED')
+            return {'update':software_inventory.update_start(public.text(req['token'],64),req['confirm'])}
         except software_inventory.SoftwareError as e:raise Invalid(str(e)) from None
     m=m or mp.Manager()
     if op=='list':public.keys(req,('op',));return list_profiles(m)

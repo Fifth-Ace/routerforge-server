@@ -194,8 +194,12 @@ def scan(call=None,online=False):
             warnings.append('software_operation_state_unavailable')
             if nginx:
                 for service in nginx['services']:service['actions']=[]
+    update=None;update_available=False
+    if call is None and os.name=='posix' and os.geteuid()==0:
+        try:update=update_status();update_available=os.path.isfile('/usr/bin/systemd-run') and os.path.isdir('/run/systemd/system')
+        except (ValueError,OSError):warnings.append('software_update_state_unavailable')
     ordered=sorted(rows.values(),key=lambda x:({'application':0,'container':1,'service':2}.get(x['kind'],3),x['name'].lower()))
-    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation}
+    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation,'updateEngineVersion':1,'updateAvailable':update_available,'rfsUpdate':update}
 
 
 # W4.7SM. Read-only inspection and one explicitly supported service adapter.
@@ -267,6 +271,7 @@ def service_apply(name,action,token,manager=None,call=run,clock=time.time,snapsh
     require(name=='nginx.service' and action in SERVICE_ACTIONS and type(token) is str and re.fullmatch('[a-f0-9]{64}',token),'SOFTWARE_ACTION_UNSUPPORTED')
     m=manager or mp.Manager()
     with m.lock(): # share the reverse-proxy transaction lock, never overlap its reload
+        if manager is None or isinstance(m,mp.Manager):update_allowed()
         require(mp.read_file(m.journal,private=True) is None,'RECOVERY_REQUIRED')
         path=m.root/'software-last-operation.json';old=mp.read_file(path,private=True)
         last=json.loads(old) if old else {}
@@ -348,3 +353,292 @@ def apt_plan(name,call=run):
             changes.append({'operation':f[0],'package':f[1]});require(len(changes)<=100,'SOFTWARE_APT_PLAN_LIMIT')
     require(any(x['operation']=='Inst' and x['package'].split(':')[0]==name for x in changes),'SOFTWARE_APT_PLAN_INVALID')
     return {'name':name,'installed':installed[1],'candidate':candidate,'changes':changes,'simulationOnly':True}
+
+# W4.7SU: source-only self update, detached systemd worker, durable bounded state.
+# Only this existing two-file adapter layout is eligible. A different install
+# manifest or changes to running monitor/service code require manual activation.
+UPDATE_APP=Path('/opt/routerforge-server')
+UPDATE_ROOT=Path('/var/lib/routerforge-server/software-update')
+UPDATE_REPO='Fifth-Ace/routerforge-server'
+UPDATE_FILES=('software_inventory.py','proxy_rpc.py')
+UPDATE_RUNTIME=('manager.sh','bootstrap.sh','ui.sh','locale.sh','status.sh','monitor.py','proxy.py','managed_proxy.py','public_proxy.py','proxy_rpc.py','software_inventory.py','routerforge-monitor.service','monitor-control.sh')
+UPDATE_PHASES=('queued','download','backup','activating','verify','applied','failed','rolled_back','recovery_required')
+UPDATE_TERMINAL=('applied','failed','rolled_back')
+UPDATE_SHA=re.compile(r'[a-f0-9]{40}\Z')
+UPDATE_TOKEN=re.compile(r'[a-f0-9]{64}\Z')
+UPDATE_ID=re.compile(r'[a-f0-9]{32}\Z')
+
+def update_blob(data):
+    import hashlib
+    return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+
+def update_read(path,limit=512*1024):
+    fd=os.open(str(path),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        s=os.fstat(f.fileno())
+        require(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1 and not s.st_mode&0o022 and s.st_size<=limit,'UPDATE_UNTRUSTED_FILE')
+        b=f.read(limit+1);require(len(b)<=limit,'UPDATE_FILE_LIMIT');return b
+
+def update_dir(path,private=True):
+    for p in (path,*path.parents):
+        st=p.lstat();require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,'UPDATE_UNTRUSTED_DIRECTORY')
+    if private:require(not path.stat().st_mode&0o077,'UPDATE_STATE_NOT_PRIVATE')
+
+def update_write(path,data,mode=0o600):
+    import tempfile
+    fd,tmp=tempfile.mkstemp(prefix='.rf-update-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'wb') as f:
+            os.fchmod(f.fileno(),mode);f.write(data);f.flush();os.fsync(f.fileno())
+        os.replace(tmp,path)
+        dfd=os.open(str(path.parent),os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(dfd)
+        finally:os.close(dfd)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+def update_json(path,data):
+    update_write(path,json.dumps(data,sort_keys=True,separators=(',',':')).encode())
+
+def update_state(root=UPDATE_ROOT):
+    if not root.exists() and not root.is_symlink():return None
+    update_dir(root)
+    p=root/'state.json'
+    if not p.exists() and not p.is_symlink():return None
+    d=json.loads(update_read(p,65536));require(isinstance(d,dict) and UPDATE_ID.fullmatch(d.get('id','')) and d.get('phase') in UPDATE_PHASES and UPDATE_SHA.fullmatch(d.get('base','')) and UPDATE_SHA.fullmatch(d.get('target','')),'UPDATE_STATE_INVALID')
+    return d
+
+def update_public(d):
+    if d is None:return None
+    return {k:d.get(k) for k in ('id','phase','base','target','changed','startedAt','updatedAt','error')}
+
+def update_unit_inactive(ident):
+    require(UPDATE_ID.fullmatch(ident),'UPDATE_JOB_MISMATCH')
+    text,rc=run('systemctl',['--no-pager','show','--property=LoadState','--property=ActiveState','routerforge-software-update-'+ident+'.service'],time.monotonic()+5)
+    if text is None:return False
+    p=dict(line.split('=',1) for line in text.splitlines() if '=' in line)
+    return (rc==0 and p.get('ActiveState') in ('inactive','failed')) or (rc in (0,1) and p.get('LoadState')=='not-found' and p.get('ActiveState')=='inactive')
+
+def update_status(root=UPDATE_ROOT):
+    d=update_state(root)
+    if d is None:return None
+    # An interrupted worker is not automatically retried. The private worker
+    # remains available for explicitly requested console recovery.
+    if d['phase'] not in (*UPDATE_TERMINAL,'recovery_required') and time.time()-d.get('updatedAt',0)>30:
+        if update_unit_inactive(d['id']):
+            d=dict(d,phase='recovery_required',error='UPDATE_WORKER_INTERRUPTED')
+    return update_public(d)
+
+def update_lock_file(path):
+    import fcntl
+    from contextlib import contextmanager
+    @contextmanager
+    def locked():
+        fd=os.open(str(path),os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        try:
+            s=os.fstat(fd);require(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1 and not s.st_mode&0o022,'UPDATE_UNSAFE_LOCK')
+            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:raise SoftwareError('UPDATE_LOCK_BUSY') from None
+            yield
+        finally:os.close(fd)
+    return locked()
+
+def update_root(root=UPDATE_ROOT):
+    require(os.name=='posix' and os.geteuid()==0,'ROOT_LINUX_REQUIRED')
+    root.parent.mkdir(mode=0o750,exist_ok=True);update_dir(root.parent,False)
+    root.mkdir(mode=0o700,exist_ok=True);update_dir(root)
+    return root
+
+def update_fetch(path,raw=False):
+    # No user-controlled destinations. Raw files are pinned to an exact SHA.
+    host='https://raw.githubusercontent.com/' if raw else 'https://api.github.com/repos/'
+    args=['-q','--proto','=https','--tlsv1.2','--connect-timeout','3','--max-time','5','--max-filesize','524288','--fail','--silent','--show-error','-H','User-Agent: RouterForge-Server',host+UPDATE_REPO+'/'+path]
+    data,rc=run('curl',args,time.monotonic()+6)
+    require(rc==0 and data is not None,'UPDATE_GITHUB_UNAVAILABLE')
+    if raw:return data.encode('utf-8') # blob gate rejects any decoding loss
+    try:return json.loads(data)
+    except (ValueError,TypeError):raise SoftwareError('UPDATE_GITHUB_RESPONSE_INVALID') from None
+
+def update_tree(obj):
+    require(isinstance(obj,dict) and obj.get('truncated') is False and isinstance(obj.get('tree'),list),'UPDATE_TREE_INVALID')
+    tree={}
+    for x in obj['tree']:
+        p=x.get('path');sha=x.get('sha');mode=x.get('mode');typ=x.get('type')
+        require(isinstance(p,str) and p not in tree and UPDATE_SHA.fullmatch(sha or ''),'UPDATE_TREE_INVALID')
+        tree[p]=(typ,mode,sha)
+    return tree
+
+def update_layout(base_tree,target_tree):
+    # Directory tree IDs naturally change; compare non-tree entries only.
+    a={k:v for k,v in base_tree.items() if v[0]!='tree'};b={k:v for k,v in target_tree.items() if v[0]!='tree'}
+    changed=sorted(k for k in set(a)|set(b) if a.get(k)!=b.get(k))
+    for k in changed:
+        if k.startswith(('docs/','tests/')) or k in ('README.md','README.en.md','CHANGELOG.md'):continue
+        require(k in UPDATE_FILES and k in a and k in b and a[k][:2]==b[k][:2]==('blob','100644'),'UPDATE_MANUAL_INSTALL_REQUIRED')
+    live=[k for k in UPDATE_FILES if k in changed]
+    for k in (*UPDATE_RUNTIME,'install.sh'):
+        require(k in a and k in b and a[k][0]==b[k][0]=='blob' and a[k][1]==b[k][1]=='100644','UPDATE_LAYOUT_UNSUPPORTED')
+    # Docs-only forward revisions are allowed; all installed source stays identical.
+    return live,{k:a[k][2] for k in UPDATE_RUNTIME},{k:b[k][2] for k in UPDATE_RUNTIME}
+
+def update_verify_installed(app,hashes,revision):
+    update_dir(app,False)
+    require(update_read(app/'revision',128)==(revision+'\n').encode() and update_read(app/'channel',128)==b'dev\n','UPDATE_BASE_CHANGED')
+    for name in UPDATE_RUNTIME:
+        require(update_blob(update_read(app/name))==hashes[name],'UPDATE_INSTALLED_SOURCE_DRIFT')
+
+def update_plan(app=UPDATE_APP,fetch=update_fetch,clock=time.time):
+    import hashlib
+    v=local_rfs_version(app)
+    require(v is not None and v['channel']=='dev','UPDATE_DEV_ONLY')
+    base=v['revision'];ref=fetch('git/ref/heads/dev');target=ref.get('object',{}).get('sha','')
+    require(ref.get('object',{}).get('type')=='commit' and UPDATE_SHA.fullmatch(target),'UPDATE_HEAD_INVALID')
+    require(base!=target,'UPDATE_ALREADY_CURRENT')
+    cmp=fetch('compare/'+base+'...'+target+'?per_page=1')
+    require(cmp.get('status')=='ahead' and cmp.get('behind_by')==0 and type(cmp.get('ahead_by')) is int and cmp['ahead_by']>0,'UPDATE_NOT_FORWARD')
+    runs=fetch('actions/runs?head_sha='+target+'&branch=dev&event=push&status=success&per_page=20')
+    eligible=[r for r in runs.get('workflow_runs',[]) if r.get('head_sha')==target and r.get('head_branch')=='dev' and r.get('event')=='push' and r.get('workflow_id')==426009990 and r.get('status')=='completed' and r.get('conclusion')=='success' and type(r.get('id')) is int]
+    require(len(eligible)==1,'UPDATE_EXACT_CI_NOT_ACCEPTED')
+    changed,old,new=update_layout(update_tree(fetch('git/trees/'+base+'?recursive=1')),update_tree(fetch('git/trees/'+target+'?recursive=1')))
+    update_verify_installed(app,old,base)
+    plan={'base':base,'target':target,'changed':changed,'old':old,'new':new,'ciRunId':eligible[0]['id'],'expiresAt':(int(clock())//600+1)*600}
+    plan['token']=hashlib.sha256(json.dumps(plan,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    return plan
+
+def update_plan_public(plan):
+    return {k:plan[k] for k in ('base','target','changed','ciRunId','expiresAt','token')}
+
+def update_allowed(root=UPDATE_ROOT):
+    d=update_state(root)
+    require(d is None or d['phase'] in UPDATE_TERMINAL,'UPDATE_RECOVERY_OR_JOB_PENDING')
+
+def update_prepare_job(plan,root=UPDATE_ROOT,app=UPDATE_APP,launch=None):
+    import uuid
+    update_allowed(root)
+    last=update_state(root);require(not last or last.get('planToken')!=plan['token'],'UPDATE_TOKEN_ALREADY_USED')
+    require(len([p for p in root.iterdir() if p.name.startswith('job-')])<16,'UPDATE_HISTORY_LIMIT')
+    ident=uuid.uuid4().hex;job=root/('job-'+ident);job.mkdir(mode=0o700);update_dir(job)
+    update_json(job/'plan.json',plan)
+    update_write(job/'worker.py',update_read(app/'software_inventory.py'),0o600)
+    d={'id':ident,'phase':'queued','base':plan['base'],'target':plan['target'],'changed':plan['changed'],'startedAt':time.time(),'updatedAt':time.time(),'error':None,'planToken':plan['token']}
+    update_json(root/'state.json',d)
+    # Once queued, an ambiguous launch is never retried. The worker may already
+    # be running. Preserve state and let the caller inspect/recover.
+    cmd=['/usr/bin/systemd-run','--quiet','--no-block','--unit=routerforge-software-update-'+ident,'--property=Type=exec','--property=RuntimeMaxSec=420','--property=TimeoutStopSec=10','--property=WorkingDirectory=/','/usr/bin/python3','-B',str(job/'worker.py'),'--rfs-update-worker',ident]
+    try:
+        if launch:launch(cmd)
+        else:subprocess.run(cmd,check=True,timeout=12,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
+    except (OSError,subprocess.SubprocessError):raise SoftwareError('UPDATE_LAUNCH_OUTCOME_UNKNOWN') from None
+    return update_public(d)
+
+def update_bootstrap_lockdir(create=False):
+    lockdir=Path('/var/lock/routerforge-server')
+    if create and not lockdir.exists() and not lockdir.is_symlink():lockdir.mkdir(mode=0o700,exist_ok=True)
+    require(not lockdir.is_symlink() and lockdir.is_dir(),'UPDATE_BOOTSTRAP_LOCK_MISSING')
+    s=lockdir.stat();require(s.st_uid==0 and not s.st_mode&0o077,'UPDATE_BOOTSTRAP_LOCK_UNSAFE')
+    return lockdir
+
+def update_start(token,confirm,root=UPDATE_ROOT,app=UPDATE_APP):
+    require(confirm is True and type(token) is str and UPDATE_TOKEN.fullmatch(token),'UPDATE_CONFIRMATION_REQUIRED')
+    require(os.path.isfile('/usr/bin/systemd-run') and os.path.isdir('/run/systemd/system'),'UPDATE_SYSTEMD_REQUIRED')
+    update_bootstrap_lockdir(create=True)
+    update_root(root)
+    with update_lock_file(root/'lock'):
+        update_allowed(root);plan=update_plan(app)
+        require(plan['token']==token,'UPDATE_PLAN_STALE')
+        return update_prepare_job(plan,root,app)
+
+def update_verify_rpc(app,revision):
+    # Fresh process after source activation. No service is restarted.
+    for req,key in (({'op':'software-inventory'},'inventory'),({'op':'list'},'profiles'),({'op':'software-update-status'},'update')):
+        p=subprocess.run(['/bin/bash',str(app/'manager.sh'),'proxy','rpc'],input=json.dumps(req).encode(),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=45,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C','PYTHONDONTWRITEBYTECODE':'1'})
+        require(p.returncode==0 and len(p.stdout)<=256*1024,'UPDATE_RPC_VERIFY_FAILED')
+        d=json.loads(p.stdout);require(d.get('schemaVersion')==1 and d.get('ok') is True and key in d.get('data',{}),'UPDATE_RPC_VERIFY_FAILED')
+        if key=='inventory':
+            i=d['data'][key];require(i.get('updateEngineVersion')==1 and any(x.get('name')=='RouterForge Server' and x.get('revision')==revision for x in i['rows']),'UPDATE_RPC_REVISION_MISMATCH')
+
+
+def update_restore(app,job,plan):
+    # First prove the whole live set is either the exact old or exact new file.
+    # Never overwrite concurrent/manual changes during recovery.
+    update_dir(job/'backup')
+    for f in UPDATE_RUNTIME:
+        if f not in plan['changed']:require(update_blob(update_read(app/f))==plan['old'][f],'UPDATE_EXTERNAL_DRIFT')
+    for f in plan['changed']:
+        require(update_blob(update_read(job/'backup'/f))==plan['old'][f],'UPDATE_BACKUP_DRIFT')
+        require(update_blob(update_read(app/f)) in (plan['old'][f],plan['new'][f]),'UPDATE_EXTERNAL_DRIFT')
+    oldrev=(plan['base']+'\n').encode();newrev=(plan['target']+'\n').encode()
+    require(update_read(job/'backup'/'revision',128)==oldrev and update_read(app/'revision',128) in (oldrev,newrev),'UPDATE_REVISION_DRIFT')
+    for f in plan['changed']:update_write(app/f,update_read(job/'backup'/f),0o644)
+    update_write(app/'revision',oldrev,0o644)
+    update_verify_installed(app,plan['old'],plan['base'])
+
+def update_transaction(plan,d,root=UPDATE_ROOT,app=UPDATE_APP,fetch=update_fetch,verify=update_verify_rpc):
+    job=root/('job-'+d['id']);update_dir(job)
+    def phase(name,error=None):
+        d.update(phase=name,error=error,updatedAt=time.time());update_json(root/'state.json',d)
+    started=False
+    try:
+        update_verify_installed(app,plan['old'],plan['base'])
+        phase('download')
+        staged=job/'source';staged.mkdir(mode=0o700)
+        for f in plan['changed']:
+            b=fetch(plan['target']+'/'+f,True);require(update_blob(b)==plan['new'][f],'UPDATE_SOURCE_DIGEST_MISMATCH');compile(b,f,'exec');update_write(staged/f,b)
+        phase('backup');backup=job/'backup';backup.mkdir(mode=0o700)
+        for f in (*plan['changed'],'revision'):update_write(backup/f,update_read(app/f))
+        update_verify_installed(app,plan['old'],plan['base'])
+        phase('activating');started=True
+        for f in plan['changed']:
+            b=update_read(staged/f);require(update_blob(b)==plan['new'][f] and update_blob(update_read(app/f))==plan['old'][f],'UPDATE_EXTERNAL_DRIFT')
+            update_write(app/f,b,0o644)
+        update_write(app/'revision',(plan['target']+'\n').encode(),0o644)
+        phase('verify');update_verify_installed(app,plan['new'],plan['target']);verify(app,plan['target'])
+        phase('applied')
+    except BaseException as e:
+        code=str(e) if isinstance(e,SoftwareError) and re.fullmatch(r'UPDATE_[A-Z_]{1,80}',str(e)) else 'UPDATE_EXECUTION_FAILED'
+        if started:
+            try:update_restore(app,job,plan);verify(app,plan['base']);phase('rolled_back',code)
+            except BaseException:phase('recovery_required','UPDATE_ROLLBACK_UNCONFIRMED')
+        else:phase('failed',code)
+    return update_public(d)
+
+def update_worker(ident,recover=False):
+    # The copied, root-private worker is independent of the files it replaces.
+    # Existing bootstrap and reverse-proxy locks prevent concurrent changes.
+    import sys
+    require(os.name=='posix' and os.geteuid()==0 and UPDATE_ID.fullmatch(ident),'UPDATE_WORKER_INVALID')
+    root=UPDATE_ROOT;app=UPDATE_APP;update_dir(root);job=root/('job-'+ident);update_dir(job)
+    with update_lock_file(root/'lock'):
+        d=update_state(root);require(d is not None and d['id']==ident and d['phase'] not in UPDATE_TERMINAL,'UPDATE_JOB_MISMATCH')
+        plan=json.loads(update_read(job/'plan.json',65536));require(plan['base']==d['base'] and plan['target']==d['target'] and plan['changed']==d['changed'] and all(f in UPDATE_FILES for f in plan['changed']),'UPDATE_PLAN_INVALID')
+        if recover:
+            require(update_unit_inactive(ident),'UPDATE_WORKER_MAY_BE_ACTIVE')
+        else:require(d['phase']=='queued','UPDATE_JOB_ALREADY_STARTED')
+        # /var/lock is normally a system symlink; validate the owned leaf and
+        # use its resolved directory, not arbitrary paths from the request.
+        lockdir=update_bootstrap_lockdir()
+        sys.path.insert(0,str(app));import managed_proxy as mp
+        try:
+            with update_lock_file(lockdir/'bootstrap.lock'),mp.Manager().lock():
+                require(mp.read_file(mp.Manager().journal,private=True) is None,'UPDATE_PROXY_RECOVERY_REQUIRED')
+                last=last_operation();require(not last or last.get('state') not in ('pending','outcome_unknown','verification_failed'),'UPDATE_SERVICE_RECONCILIATION_REQUIRED')
+                if recover:
+                    if (job/'backup'/'revision').is_file():update_restore(app,job,plan)
+                    else:update_verify_installed(app,plan['old'],plan['base'])
+                    update_verify_rpc(app,plan['base']);d.update(phase='rolled_back',updatedAt=time.time(),error='UPDATE_OPERATOR_RECOVERY');update_json(root/'state.json',d)
+                else:
+                    # Confirm pinned target is still the accepted forward head before writing.
+                    fresh=update_plan(app)
+                    require(all(fresh[k]==plan[k] for k in ('base','target','changed','old','new','ciRunId')),'UPDATE_PLAN_STALE')
+                    update_transaction(plan,d,root,app)
+        except BaseException as e:
+            if not recover and d['phase']=='queued':
+                d.update(phase='failed',updatedAt=time.time(),error=str(e) if isinstance(e,SoftwareError) and re.fullmatch(r'UPDATE_[A-Z_]{1,80}',str(e)) else 'UPDATE_PRECHECK_FAILED');update_json(root/'state.json',d)
+            else:raise
+    return 0 if (recover and d['phase']=='rolled_back') or d['phase']=='applied' else 1
+
+if __name__=='__main__':
+    import sys
+    if len(sys.argv)==3 and sys.argv[1] in ('--rfs-update-worker','--rfs-update-recover'):
+        sys.exit(update_worker(sys.argv[2],recover=sys.argv[1]=='--rfs-update-recover'))
+    raise SystemExit('UPDATE_WORKER_ARGUMENTS_INVALID')
