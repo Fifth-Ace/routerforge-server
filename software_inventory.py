@@ -173,5 +173,178 @@ def scan(call=None,online=False):
     for r in rows.values():
         r['identityConfirmed']=bool(r['packages'] or r['containers']) or 'known_path' in r['evidence'] or any(group(x['name'])==r['name'] and x['name'] not in ('lucx-country-reapply.service','mtproxyl-zapret2.service','x-ui.service') for x in r['services'])
         if r['name']=='3x-ui':r['identityConfirmed']=False # x-ui name/path is shared by forks
+    # Capabilities are server-derived. All actual actions are revalidated on RPC.
+    for r in rows.values():
+        for service in r['services']:
+            service['journal']=service['name'] in JOURNAL_UNITS
+            service['actions']=[]
+        for pkg in r['packages']:
+            pkg['preview']=pkg['update']=='available_cache'
+    nginx=rows.get('Nginx')
+    if nginx and any(x['name']=='nginx.service' for x in nginx['services']):
+        try:
+            observed=nginx_snapshot(call or run,deadline)
+            unit=next(x for x in nginx['services'] if x['name']=='nginx.service')
+            unit['actions']=['stop','restart'] if observed['ActiveState']=='active' else ['start']
+        except (SoftwareError,OSError,AttributeError):pass
+    operation=None
+    if call is None and os.name=='posix' and os.geteuid()==0:
+        try:operation=last_operation()
+        except (ValueError,OSError) as exc:
+            warnings.append('software_operation_state_unavailable')
+            if nginx:
+                for service in nginx['services']:service['actions']=[]
     ordered=sorted(rows.values(),key=lambda x:({'application':0,'container':1,'service':2}.get(x['kind'],3),x['name'].lower()))
-    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False}
+    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation}
+
+
+# W4.7SM. Read-only inspection and one explicitly supported service adapter.
+# No generic exec, arbitrary unit/path or package install is exposed.
+JOURNAL_UNITS=frozenset(('x-ui.service','lucx-ui.service','lucx-country-reapply.service','mtproxyl.service','mtproxyl-zapret2.service','mtproxymax.service','telemt.service','rkn-guard.service','nginx.service','caddy.service','haproxy.service','docker.service','fail2ban.service','crowdsec.service','forgejo.service','routerforge-monitor.service','xray.service','sing-box.service','hysteria.service','hysteria2.service'))
+SERVICE_ACTIONS=('start','stop','restart')
+BIN.update({'journalctl':'/usr/bin/journalctl','apt-get':'/usr/bin/apt-get','nginx':'/usr/sbin/nginx'})
+
+class SoftwareError(ValueError):pass
+
+def require(ok,code):
+    if not ok:raise SoftwareError(code)
+
+def command_result(call,tool,args,deadline,code):
+    text,rc=call(tool,args,deadline)
+    require(rc==0 and text is not None,code)
+    return text
+
+def supported_packages():
+    return {a for aliases in APPS.values() for a in aliases if not a.endswith('-quick')}
+
+def unit_snapshot(name,call=run,deadline=None):
+    require(name in JOURNAL_UNITS,'SOFTWARE_UNIT_UNSUPPORTED')
+    deadline=deadline or time.monotonic()+15
+    keys=('Id','LoadState','ActiveState','SubState','UnitFileState','FragmentPath','DropInPaths','CanStart','CanStop','RefuseManualStop','Type','MainPID','InvocationID','ActiveEnterTimestampMonotonic','InactiveEnterTimestampMonotonic','Job')
+    text=command_result(call,'systemctl',['--no-pager','show',*['--property='+x for x in keys],name],deadline,'SOFTWARE_UNIT_UNAVAILABLE')
+    p={k:v for k,sep,v in (line.partition('=') for line in text.splitlines()) if sep and k in keys}
+    require(p.get('Id')==name and p.get('LoadState')=='loaded','SOFTWARE_UNIT_NOT_LOADED')
+    return p
+
+def file_fingerprint(path):
+    import hashlib
+    fd=os.open(str(path),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as f:
+        st=os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022 and st.st_size<=64*1024*1024,'SOFTWARE_UNTRUSTED_FILE')
+        return hashlib.sha256(f.read(64*1024*1024+1)).hexdigest()
+
+def nginx_snapshot(call=run,deadline=None,fingerprint=file_fingerprint):
+    deadline=deadline or time.monotonic()+20
+    p=unit_snapshot('nginx.service',call,deadline)
+    require(p.get('FragmentPath') in ('/lib/systemd/system/nginx.service','/usr/lib/systemd/system/nginx.service') and not p.get('DropInPaths') and p.get('Type')=='forking','SOFTWARE_CUSTOM_UNIT_UNSUPPORTED')
+    require(p.get('UnitFileState') in ('enabled','disabled','static','enabled-runtime') and p.get('Job','0') in ('','0') and p.get('CanStart')=='yes' and p.get('CanStop')=='yes' and p.get('RefuseManualStop')=='no','SOFTWARE_UNIT_NOT_MANAGEABLE')
+    owner,rc=call('dpkg-query',['-S','/lib/systemd/system/nginx.service','/usr/lib/systemd/system/nginx.service'],deadline)
+    require(owner is not None and rc in (0,1) and any(re.fullmatch(r'nginx(?:-common|-core|-full)?(?::[a-z0-9-]+)?: /(?:usr/)?lib/systemd/system/nginx\.service',x) for x in owner.splitlines()),'SOFTWARE_PACKAGE_OWNERSHIP_UNCONFIRMED')
+    require(p.get('ActiveState') in ('active','inactive','failed') and (p['ActiveState']!='active' or p.get('SubState')=='running'),'SOFTWARE_UNSTABLE_UNIT')
+    p['unitHash']=fingerprint(Path(p['FragmentPath']));p['binaryHash']=fingerprint(Path(BIN['nginx']));return p
+
+def service_plan(name,action,call=run,clock=time.time,snapshot=None):
+    import hashlib
+    require(name=='nginx.service' and action in SERVICE_ACTIONS,'SOFTWARE_ACTION_UNSUPPORTED')
+    s=snapshot() if snapshot else nginx_snapshot(call)
+    active=s['ActiveState']=='active'
+    require((action=='start' and not active) or (action in ('stop','restart') and active),'SOFTWARE_ACTION_NOT_APPLICABLE')
+    expires=(int(clock())//120+1)*120
+    body={'name':name,'action':action,'state':s,'expiresAt':expires}
+    token=hashlib.sha256(json.dumps(body,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    return {'name':name,'action':action,'state':s['ActiveState'],'substate':s['SubState'],'expiresAt':expires,'token':token,'disruptive':True,'configCheck':action!='stop','applied':False}
+
+def execute_service(action):
+    # The caller validates the operation, performs config check and records intent.
+    try:
+        p=subprocess.run([BIN['systemctl'],'--no-ask-password','--job-mode=fail',action,'nginx.service'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C','SYSTEMD_PAGER':'cat'})
+        return 'returned' if p.returncode==0 else 'outcome_unknown'
+    except (OSError,subprocess.TimeoutExpired):return 'outcome_unknown'
+
+def service_apply(name,action,token,manager=None,call=run,clock=time.time,snapshot=None,execute=execute_service):
+    import managed_proxy as mp
+    require(name=='nginx.service' and action in SERVICE_ACTIONS and type(token) is str and re.fullmatch('[a-f0-9]{64}',token),'SOFTWARE_ACTION_UNSUPPORTED')
+    m=manager or mp.Manager()
+    with m.lock(): # share the reverse-proxy transaction lock, never overlap its reload
+        require(mp.read_file(m.journal,private=True) is None,'RECOVERY_REQUIRED')
+        path=m.root/'software-last-operation.json';old=mp.read_file(path,private=True)
+        last=json.loads(old) if old else {}
+        require(last.get('token')!=token,'SOFTWARE_TOKEN_ALREADY_USED')
+        require(last.get('state') not in ('pending','outcome_unknown','verification_failed'),'SOFTWARE_RECONCILIATION_REQUIRED')
+        before=snapshot() if snapshot else nginx_snapshot(call)
+        plan=service_plan(name,action,call,clock,lambda:before)
+        require(plan['token']==token,'SOFTWARE_PLAN_STALE')
+        if plan['configCheck']:
+            command_result(call,'nginx',['-t','-q'],time.monotonic()+5,'SOFTWARE_CONFIG_CHECK_FAILED')
+        # Revalidate after the config test. No mutation if the planned service drifted.
+        require(service_plan(name,action,call,clock,snapshot)['token']==token,'SOFTWARE_PLAN_STALE')
+        record={'token':token,'name':name,'action':action,'state':'pending','at':datetime.now(timezone.utc).isoformat()}
+        raw=json.dumps(record,sort_keys=True).encode();mp.replace_file(path,raw,0o600,old,private=True)
+        outcome='outcome_unknown';after=None
+        try:
+            if execute(action)=='returned':
+                after=snapshot() if snapshot else unit_snapshot(name,call)
+                ok=(after['ActiveState']=='inactive' and after['SubState']=='dead') if action=='stop' else (after['ActiveState']=='active' and after['SubState']=='running')
+                if action=='restart':
+                    ok=ok and any(before.get(k) and after.get(k) and before[k]!=after[k] for k in ('InvocationID','ActiveEnterTimestampMonotonic'))
+                outcome='applied' if ok else 'verification_failed'
+        except (SoftwareError,OSError,KeyError,ValueError):pass
+        record['state']=outcome;record['observedState']=after.get('ActiveState') if after else None
+        mp.replace_file(path,json.dumps(record,sort_keys=True).encode(),0o600,raw,private=True)
+        return {k:v for k,v in record.items() if k!='token'}
+
+def service_reconcile(name,confirm,manager=None,call=run):
+    """Explicit acknowledgement of the observed state; does not execute a service action."""
+    import managed_proxy as mp
+    require(name=='nginx.service' and confirm is True,'SOFTWARE_CONFIRMATION_REQUIRED')
+    m=manager or mp.Manager()
+    with m.lock():
+        path=m.root/'software-last-operation.json';raw=mp.read_file(path,private=True)
+        require(raw is not None,'SOFTWARE_NO_OPERATION')
+        d=json.loads(raw);require(d.get('state') in ('pending','outcome_unknown','verification_failed'),'SOFTWARE_NO_RECONCILIATION_REQUIRED')
+        state=unit_snapshot(name,call)
+        require(state.get('Job','0') in ('','0') and state.get('ActiveState') in ('active','inactive','failed'),'SOFTWARE_UNSTABLE_UNIT')
+        d['state']='acknowledged';d['observedState']=state['ActiveState'];d['acknowledgedAt']=datetime.now(timezone.utc).isoformat()
+        mp.replace_file(path,json.dumps(d,sort_keys=True).encode(),0o600,raw,private=True)
+        return {k:v for k,v in d.items() if k!='token'}
+
+def last_operation(manager=None):
+    import managed_proxy as mp
+    m=manager or mp.Manager()
+    if not m.root.exists():return None
+    mp.trusted_directory(m.root,True)
+    raw=mp.read_file(m.root/'software-last-operation.json',private=True)
+    if raw is None:return None
+    d=json.loads(raw)
+    return {k:d.get(k) for k in ('name','action','state','at','observedState')}
+
+def journal(name,call=run):
+    require(name in JOURNAL_UNITS,'SOFTWARE_UNIT_UNSUPPORTED')
+    unit_snapshot(name,call)
+    text=command_result(call,'journalctl',['--no-pager','--quiet','--output=short-iso','--lines=40','--unit='+name],time.monotonic()+5,'SOFTWARE_JOURNAL_UNAVAILABLE')
+    # Strip control bytes and common credential-shaped fields. Logs may still be sensitive.
+    text=''.join(c for c in text if c in '\n\t' or (ord(c)>=32 and ord(c)!=127))
+    text=re.sub(r'(?i)\b(authorization|password|passwd|token|secret|api[_-]?key)\s*[:=]\s*[^\r\n]+',r'\1=[REDACTED]',text)
+    return {'name':name,'text':text[-12000:],'limited':True,'sensitive':True}
+
+def apt_plan(name,call=run):
+    require(name in supported_packages(),'SOFTWARE_PACKAGE_UNSUPPORTED')
+    deadline=time.monotonic()+15
+    installed=command_result(call,'dpkg-query',['-W','-f=${Package}\t${Version}\t${db:Status-Status}\n',name],deadline,'SOFTWARE_PACKAGE_NOT_INSTALLED').strip().split('\t')
+    require(len(installed)==3 and installed[0]==name and installed[2]=='installed' and VERSION.fullmatch(installed[1]),'SOFTWARE_PACKAGE_NOT_INSTALLED')
+    policy=command_result(call,'apt-cache',['policy',name],deadline,'SOFTWARE_APT_CACHE_UNAVAILABLE')
+    matches=re.findall(r'^\s*Candidate:\s*(\S+)\s*$',policy,re.M)
+    require(len(matches)==1 and VERSION.fullmatch(matches[0]),'SOFTWARE_APT_CANDIDATE_UNKNOWN')
+    candidate=matches[0];_,rc=call('dpkg',['--compare-versions',installed[1],'lt',candidate],deadline)
+    require(rc==0,'SOFTWARE_NO_NEWER_APT_CANDIDATE')
+    text=command_result(call,'apt-get',['-s','-o','Debug::NoLocking=1','--only-upgrade','--no-remove','install',name+'='+candidate],deadline,'SOFTWARE_APT_SIMULATION_FAILED')
+    changes=[]
+    for line in text.splitlines():
+        if line.startswith(('Inst ','Conf ','Remv ','Purg ')):
+            require(not line.startswith(('Remv ','Purg ')),'SOFTWARE_APT_REMOVAL_BLOCKED')
+            # Return package names, not repository credentials/URLs or arbitrary output.
+            f=line.split();require(len(f)>=2 and re.fullmatch(r'[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?',f[1]),'SOFTWARE_APT_PLAN_INVALID')
+            changes.append({'operation':f[0],'package':f[1]});require(len(changes)<=100,'SOFTWARE_APT_PLAN_LIMIT')
+    require(any(x['operation']=='Inst' and x['package'].split(':')[0]==name for x in changes),'SOFTWARE_APT_PLAN_INVALID')
+    return {'name':name,'installed':installed[1],'candidate':candidate,'changes':changes,'simulationOnly':True}
