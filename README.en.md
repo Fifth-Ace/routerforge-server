@@ -8,8 +8,8 @@
 
 [🇷🇺 Русский](README.md) · [🇬🇧 English](README.en.md)
 
-[![Stable](https://img.shields.io/badge/release-v1.0.0-38bdf8?style=flat-square)](https://github.com/Fifth-Ace/routerforge-server/releases/tag/v1.0.0)
-[![CI](https://img.shields.io/github/actions/workflow/status/Fifth-Ace/routerforge-server/verify.yml?branch=dev&style=flat-square&label=Verify)](https://github.com/Fifth-Ace/routerforge-server/actions/workflows/verify.yml)
+[![Stable](https://img.shields.io/badge/release-v1.1.0-38bdf8?style=flat-square)](https://github.com/Fifth-Ace/routerforge-server/releases/tag/v1.1.0)
+[![CI](https://img.shields.io/github/actions/workflow/status/Fifth-Ace/routerforge-server/verify.yml?branch=main&style=flat-square&label=Verify)](https://github.com/Fifth-Ace/routerforge-server/actions/workflows/verify.yml)
 
 </div>
 
@@ -31,12 +31,12 @@ RouterForge Server is a terminal-based Linux server management tool. Stable rele
 - Optional third-party installers: classic 3x-ui, LucX-UI, RKN Guard, and MTProxyL. Existing x-ui installations are protected against automatic replacement.
 - Update checks and user-confirmed self-updates. No unattended update installation.
 
-## Install stable version 1.0.0
+## Install stable version 1.1.0
 
 Download and inspect the bootstrap before running it as root:
 
 ```bash
-curl -fsSLo /tmp/rfs-bootstrap.sh https://raw.githubusercontent.com/Fifth-Ace/routerforge-server/v1.0.0/bootstrap.sh
+curl -fsSLo /tmp/rfs-bootstrap.sh https://raw.githubusercontent.com/Fifth-Ace/routerforge-server/v1.1.0/bootstrap.sh
 sudo bash /tmp/rfs-bootstrap.sh --channel=main --install
 rfs
 ```
@@ -69,18 +69,27 @@ SSH and UFW are never changed automatically by an RFS update. ICMP DROP rules ca
 
 GitHub HTTPS and the selected branch are currently the update trust root; a commit SHA is not an independent digital signature.
 
-## Monitoring API (dev)
+## Monitoring and RouterForge
 
-`rfs status --json` returns local numerical RouterForge v1 metrics; the existing human-readable status remains unchanged. `rfs monitor status` is read-only. Explicit `sudo rfs monitor enable` starts and enables the service and prints a random token on first activation. `sudo rfs monitor disable` stops and disables it; `sudo rfs monitor token rotate` revokes the previous token and prints a replacement without starting an inactive service. Never share the token in URLs or logs. If activation/rotation fails after writing the digest, resolve the error and explicitly rotate again.
+`rfs status --json` returns machine-readable system metrics; the existing human-readable `rfs status` is unchanged. For Server Manager in RouterForge 1.1.0 Beta 1, the monitoring API may be enabled explicitly:
 
-Installation/self-update does not enable or restart the API. Python 3 standard library, systemd DynamicUser, loopback only (`127.0.0.1:18765`). Remote access requires a separately configured trusted HTTPS reverse proxy. SSH, UFW, other services and firewall are unchanged. Only a SHA256 digest is stored (root:0600, systemd LoadCredential). `GET /api/v1/health` is minimal and public on loopback; `/api/v1/capabilities` and `/api/v1/status` require Bearer authentication. CPU/load/memory/swap/root filesystem/network bytes and byte rates/uptime/system fields follow shared metrics v1 (RouterForge commit `a40f15c83068def49a715a42d7b4be06366d7d9b`, schema blob `0386920b92f64803f708007d2053444fd1000f9f`). Unknown fields are null, service/config/SSH details are not exposed. Consumers bind observation identities separately.
+- `rfs monitor status` — read-only service status.
+- `sudo rfs monitor enable` — explicitly start and enable the service; show a token on first activation.
+- `sudo rfs monitor disable` — stop and disable the service.
+- `sudo rfs monitor token rotate` — revoke the previous token and issue a new one.
 
-## Reverse Proxy Manager (dev, W4.6A)
+The API is disabled by default, listens only on `127.0.0.1:18765`, and requires Python 3 and systemd. Remote polling requires a separately configured trusted HTTPS reverse proxy. `/api/v1/health` returns minimal status; `/api/v1/capabilities` and `/api/v1/status` require Bearer authentication. Never expose the token in URLs or logs. Metrics include CPU, load, RAM/swap, disk space, network counters and rates, uptime and system information. Unknown values are not fabricated as zero. Installation does not activate monitoring or open ports.
 
-Menu 19: Nginx inventory, TCP listeners, certificate status and a preview wizard. `rfs proxy inventory --json`, `rfs proxy wizard`, `rfs proxy preview --help`, `rfs proxy validate-preview --help`. No apply, reload or certificate issuance in this delivery. Caddy/HAProxy detection only. [Contract and limitations](docs/W46A-reverse-proxy.md).
+## Reverse Proxy and software management
 
-### W4.6B — Managed Nginx profiles (dev)
+`rfs proxy --help` provides help; `rfs proxy inventory --json` and `rfs proxy managed list` show the inventory and managed profiles. Nginx profiles support preview, validation, explicit apply and recovery. Profiles use dedicated local addresses and ports, loopback upstreams and existing certificates. Unmanaged configurations are not imported or overwritten automatically. Reload affects the entire Nginx process; review configuration before confirmation. Caddy and HAProxy are discovery-only; automated certificate issuance is not supported.
 
-`rfs proxy managed --help`, `rfs proxy managed list`: owned profiles, plan/diff, explicit apply, full Nginx validation, HTTP verification and rollback. Initial scope: exclusive loopback port and loopback upstream; existing vhosts are never imported. Reload uses the entire current disk configuration. [Contract, examples and limitations](docs/W46B-managed-proxy.md).
+Server Manager provides software inventory, supported service status, logs, package-operation previews and compatible RFS update history. Package installation through the new interface is disabled. Third-party applications and Docker are observation-only. Package candidates come from the local APT cache.
 
-W4.6C+D — HTTPS, SNI, routes and trusted SSH control: [contract and boundaries](docs/W46CD-public-proxy.md).
+## Updates
+
+Use `main` for Stable; `dev` remains the development channel. `sudo rfs self-update` updates the installed channel after confirmation. The bootstrap downloads source at the exact SHA resolved from the selected branch; downloading the bootstrap itself from a tag does not pin subsequent branch resolution. To switch from Dev to Stable, download and inspect the bootstrap and run `sudo bash /tmp/rfs-bootstrap.sh --channel=main --update` explicitly after backing up and checking for unfinished operations.
+
+Remote updates through Server Manager support compatible source changes in the installed channel (`main` or `dev`), require successful CI for the exact revision and channel, and retain backups and results. Changes to the installer, installed layout, CLI or running service code require the normal supervised terminal update. Remote updates cannot switch channels. Installation and updates do not automatically restart SSH, UFW or monitoring. Resolve unfinished operations before starting an update; do not blindly retry.
+
+[Full 1.1.0 release notes](docs/RELEASE_NOTES_1.1.0_EN.md) · [Русский](docs/RELEASE_NOTES_1.1.0_RU.md)

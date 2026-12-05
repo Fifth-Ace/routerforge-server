@@ -8,8 +8,8 @@
 
 [🇷🇺 Русский](README.md) · [🇬🇧 English](README.en.md)
 
-[![Stable](https://img.shields.io/badge/release-v1.0.0-38bdf8?style=flat-square)](https://github.com/Fifth-Ace/routerforge-server/releases/tag/v1.0.0)
-[![CI](https://img.shields.io/github/actions/workflow/status/Fifth-Ace/routerforge-server/verify.yml?branch=dev&style=flat-square&label=Verify)](https://github.com/Fifth-Ace/routerforge-server/actions/workflows/verify.yml)
+[![Stable](https://img.shields.io/badge/release-v1.1.0-38bdf8?style=flat-square)](https://github.com/Fifth-Ace/routerforge-server/releases/tag/v1.1.0)
+[![CI](https://img.shields.io/github/actions/workflow/status/Fifth-Ace/routerforge-server/verify.yml?branch=main&style=flat-square&label=Verify)](https://github.com/Fifth-Ace/routerforge-server/actions/workflows/verify.yml)
 
 </div>
 
@@ -34,12 +34,12 @@ RouterForge Server — консольный менеджер Linux-сервер�
 - Меню установщиков: классический 3x-ui, LucX-UI, RKN Guard, MTProxyL. Внешние установщики запускаются только после подтверждения; перезапись существующего x-ui заблокирована.
 - Самообновление и автоматическая проверка новых коммитов. **Автоматического обновления без разрешения нет.**
 
-## Установка стабильной версии 1.0.0
+## Установка стабильной версии 1.1.0
 
 Проверьте исходник перед запуском с привилегиями root. Пример команды для ознакомления и установки:
 
 ```bash
-curl -fsSLo /tmp/rfs-bootstrap.sh https://raw.githubusercontent.com/Fifth-Ace/routerforge-server/v1.0.0/bootstrap.sh
+curl -fsSLo /tmp/rfs-bootstrap.sh https://raw.githubusercontent.com/Fifth-Ace/routerforge-server/v1.1.0/bootstrap.sh
 sudo bash /tmp/rfs-bootstrap.sh --channel=main --install
 rfs
 ```
@@ -90,25 +90,27 @@ rfs language           # Переключение языка
 
 [English README](README.en.md)
 
-## API мониторинга (dev)
+## Мониторинг и RouterForge
 
-`rfs status --json` — локальный снимок числовых метрик RouterForge v1. Обычный `rfs status` остаётся прежним.
+`rfs status --json` возвращает системные показатели; обычная команда `rfs status` сохраняется. Для подключения к Server Manager в RouterForge 1.1.0 Beta 1 можно отдельно включить API мониторинга:
 
 - `rfs monitor status` — состояние службы без изменений.
-- `sudo rfs monitor enable` — явное включение службы и её автозапуска; при первом включении выводится случайный токен (один раз).
+- `sudo rfs monitor enable` — явная активация службы и её автозапуска, с выдачей токена при первом включении.
 - `sudo rfs monitor disable` — остановка и отключение автозапуска.
-- `sudo rfs monitor token rotate` — отзыв прежнего токена и выдача нового; остановленная служба не запускается.
+- `sudo rfs monitor token rotate` — отзыв прежнего токена и выдача нового.
 
-Установка и самообновление не включают/перезапускают API. Python 3 (стандартная библиотека) и systemd; отдельная служба с DynamicUser. Только `127.0.0.1:18765`; наружу доступ не открывается, UFW/SSH/чужие сервисы не меняются. Для удалённого доступа требуется отдельно настроенный доверенный HTTPS reverse proxy. Не передавайте токен в URL, чаты или логи. Хранится только SHA256 случайного токена, файл root:0600, доступ службы через systemd LoadCredential. Если активация/ротация завершилась ошибкой после записи хеша, проверьте состояние и явно повторите ротацию после устранения причины.
+API по умолчанию выключен, слушает только `127.0.0.1:18765`, требует Python 3 и systemd. Для удалённого опроса нужен отдельно настроенный доверенный HTTPS reverse proxy. Запрос `/api/v1/health` возвращает минимальный статус; `/api/v1/capabilities` и `/api/v1/status` требуют Bearer-токен. Не передавайте токен в URL или журнал. Доступны CPU, load, RAM/Swap, дисковое пространство, сетевые счётчики и скорости, uptime и информация о системе. Неизвестные значения не подменяются нулями. Установка не активирует мониторинг и не открывает порты.
 
-`GET /api/v1/health` — минимальный ответ без авторизации; `GET /api/v1/capabilities` и `GET /api/v1/status` требуют `Authorization: Bearer <token>`. Снимок: CPU, load, RAM/swap, корневая файловая система, сетевые счётчики и скорости в байтах/с, uptime, OS/kernel/arch/hostname. Неизвестные значения — null, SSH/UFW и конфиги не раскрываются. Источник метрик: собственный хост, без внешнего опроса. Привязку deviceId/connectionId/observerId выполняет потребитель. Контракт metrics v1: RouterForge `a40f15c83068def49a715a42d7b4be06366d7d9b`, `internal/platform/contract/schema.json` (blob `0386920b92f64803f708007d2053444fd1000f9f`).
+## Reverse Proxy и управление ПО
 
-## Reverse Proxy Manager (dev, W4.6A)
+`rfs proxy --help` — справка; `rfs proxy inventory --json`, `rfs proxy managed list` — просмотр. Поддерживаются управляемые профили Nginx с предварительной проверкой, явным применением и восстановлением при ошибках. Используются выделенные локальные адреса и порты, локальные upstream, существующие сертификаты. Чужие конфигурации не импортируются и не перезаписываются автоматически. Перезагрузка Nginx касается всего процесса; проверяйте конфигурацию перед подтверждением. Caddy и HAProxy доступны для обнаружения и просмотра, автоматический выпуск сертификатов не поддерживается.
 
-Меню 19: инвентаризация Nginx, TCP-портов и сертификатов, мастер предпросмотра. `rfs proxy inventory --json`, `rfs proxy wizard`, `rfs proxy preview --help`, `rfs proxy validate-preview --help`. Применение, reload и выпуск сертификатов отсутствуют в этой поставке. Caddy/HAProxy — только обнаружение. [Контракт и ограничения](docs/W46A-reverse-proxy.md).
+Через Server Manager доступны инвентарь ПО, состояние поддерживаемых служб, журналы, предварительные проверки пакетных операций и история совместимых обновлений RFS. Установка системных пакетов через новый интерфейс выключена; сторонние приложения и Docker доступны только для наблюдения. Данные о пакетах берутся из локального APT-кэша.
 
-### W4.6B — Управляемые профили Nginx (dev)
+## Обновление
 
-`rfs proxy managed --help`, `rfs proxy managed list`: собственные профили, план и diff, явный apply, полная проверка Nginx, проверка HTTP и rollback. Начальный контур — выделенный loopback-порт, локальный upstream; действующие виртуальные хосты не импортируются. Reload использует всю текущую конфигурацию на диске. [Контракт, примеры и ограничения](docs/W46B-managed-proxy.md).
+Для обычной установки Stable используйте `main`; `dev` остаётся каналом разработки. `sudo rfs self-update` обновляет установленный канал после подтверждения. Установщик получает исходники по точному SHA, разрешённому из выбранной ветки; загрузка самого bootstrap из тега не закрепляет будущую версию ветки. Для перехода с Dev на Stable явно загрузите проверенный bootstrap и запустите `sudo bash /tmp/rfs-bootstrap.sh --channel=main --update` после резервного копирования и проверки отсутствия незавершённых операций.
 
-W4.6C+D — HTTPS, SNI, маршруты и управление через доверенный SSH: [контракт и ограничения](docs/W46CD-public-proxy.md).
+Удалённое обновление через Server Manager поддерживает совместимые изменения исходников в текущем канале (`main` или `dev`), проверяет успешный CI для точной ревизии и этого канала, сохраняет резервные копии и результаты. Изменения установщика, состава поставки, CLI или работающих служб требуют обычного контролируемого обновления через терминал. Переключение канала удалённым обновлением запрещено. Установка и обновление не перезапускают SSH, UFW или мониторинг автоматически. Если в журнале есть незавершённая операция, сначала завершите восстановление; не запускайте повторное обновление вслепую.
+
+[Полный список изменений 1.1.0](docs/RELEASE_NOTES_1.1.0_RU.md) · [English release notes](docs/RELEASE_NOTES_1.1.0_EN.md)

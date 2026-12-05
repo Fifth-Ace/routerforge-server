@@ -8,5 +8,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Syntax and CSV tests
         run: bash tests/test.sh
+      - name: Release fixture prerequisites
+        if: contains(github.event.head_commit.message, '[rfs-release]')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx iproute2 openssl
+          command -v nginx
+          command -v ss
+          command -v openssl
+      - name: Release isolated root transactions
+        if: contains(github.event.head_commit.message, '[rfs-release]')
+        run: |
+          sudo python3 -B tests/test_managed_proxy.py -v
+          sudo python3 -B tests/test_public_proxy.py -v
+          sudo python3 -B tests/test_software_inventory.py -v
+      - name: Release clean install and Stable upgrade
+        if: contains(github.event.head_commit.message, '[rfs-release]')
+        run: bash tests/test_release_install.sh

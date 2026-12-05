@@ -424,4 +424,80 @@ class PreBetaSafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_JOB_OR_RECOVERY_PENDING'):s.update_start('a'*64,True)
             launch.assert_not_called()
 
+class StableUpdateContractTests(unittest.TestCase):
+    def test_exact_channel_ci_and_token(self):
+        from unittest.mock import patch
+        base,target='a'*40,'b'*40
+        tree={'truncated':False,'tree':[{'path':k,'type':'blob','mode':'100644','sha':'c'*40} for k in (*s.UPDATE_RUNTIME,'install.sh')]}
+        def plan_for(channel,ci_channel):
+            v={'revision':base,'channel':channel}
+            paths=[]
+            def fetch(path):
+                paths.append(path)
+                if path=='git/ref/heads/'+channel:return {'object':{'type':'commit','sha':target}}
+                if path.startswith('compare/'):return {'status':'ahead','behind_by':0,'ahead_by':1}
+                if path.startswith('actions/'):
+                    self.assertIn('&branch='+channel+'&',path)
+                    return {'workflow_runs':[{'id':42,'head_sha':target,'head_branch':ci_channel,'event':'push','workflow_id':426009990,'status':'completed','conclusion':'success'}]}
+                if path.startswith('git/trees/'):return tree
+                raise AssertionError(path)
+            with patch.object(s,'local_rfs_version',return_value=v),patch.object(s,'update_verify_installed') as verify:
+                p=s.update_plan(Path('/fixture'),fetch,clock=lambda:120)
+                verify.assert_called_once_with(Path('/fixture'),p['old'],base,channel)
+            self.assertEqual(p['channel'],channel)
+            self.assertEqual(len(paths),5)
+            return p
+        main=plan_for('main','main');dev=plan_for('dev','dev')
+        self.assertNotEqual(main['token'],dev['token'])
+        self.assertEqual(set(s.update_plan_public(main)),set(s.update_plan_public(dev)))
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_EXACT_CI_NOT_ACCEPTED'):plan_for('main','dev')
+        with patch.object(s,'local_rfs_version',return_value={'revision':base,'channel':'local'}):
+            with self.assertRaisesRegex(s.SoftwareError,'UPDATE_CHANNEL_UNSUPPORTED'):
+                s.update_plan(Path('/fixture'),lambda path:self.fail('unexpected fetch'))
+
+@unittest.skipUnless(sys.platform.startswith('linux') and __import__('os').geteuid()==0,'Linux root filesystem fixture')
+class StableUpdateFilesTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp=tempfile.TemporaryDirectory(prefix='rfs-main-fixture-',dir='/var/lib')
+        self.root=Path(self.tmp.name);self.app=self.root/'app';self.app.mkdir();self.state=self.root/'state';self.state.mkdir(mode=0o700)
+        self.base='a'*40;self.target='b'*40
+        self.old={f:b'# old fixture\n' for f in s.UPDATE_RUNTIME}
+        self.new=dict(self.old);self.new['software_inventory.py']=b'# stable fixture\n';self.new['proxy_rpc.py']=b'# stable rpc fixture\n'
+        for f,b in self.old.items():(self.app/f).write_bytes(b)
+        (self.app/'revision').write_text(self.base+'\n');(self.app/'channel').write_text('main\n')
+        self.plan={'channel':'main','base':self.base,'target':self.target,'changed':list(s.UPDATE_FILES),'old':{f:s.update_blob(b) for f,b in self.old.items()},'new':{f:s.update_blob(b) for f,b in self.new.items()},'ciRunId':42,'expiresAt':600,'token':'c'*64}
+    def tearDown(self):self.tmp.cleanup()
+    def queued(self):
+        s.update_prepare_job(self.plan,self.state,self.app,launch=lambda a:None)
+        return s.update_state(self.state)
+    def fetch(self,path,raw=False):
+        self.assertTrue(raw);return self.new[path.split('/',1)[1]]
+    def test_main_apply_preserves_channel(self):
+        d=self.queued();verified=[]
+        result=s.update_transaction(self.plan,d,self.state,self.app,self.fetch,lambda app,revision:verified.append(revision))
+        self.assertEqual(result['phase'],'applied');self.assertEqual(verified,[self.target])
+        s.update_verify_installed(self.app,self.plan['new'],self.target,'main')
+        self.assertEqual((self.app/'channel').read_text(),'main\n')
+    def test_main_rollback_preserves_channel(self):
+        d=self.queued();verified=[]
+        def verify(app,revision):
+            verified.append(revision)
+            if revision==self.target:raise s.SoftwareError('UPDATE_RPC_VERIFY_FAILED')
+        result=s.update_transaction(self.plan,d,self.state,self.app,self.fetch,verify)
+        self.assertEqual(result['phase'],'rolled_back');self.assertEqual(verified,[self.target,self.base])
+        s.update_verify_installed(self.app,self.plan['old'],self.base,'main')
+    def test_changed_channel_blocks_restore_before_write(self):
+        d=self.queued();job=self.state/('job-'+d['id']);backup=job/'backup';backup.mkdir(mode=0o700)
+        for f in (*self.plan['changed'],'revision'):(backup/f).write_bytes((self.app/f).read_bytes())
+        (self.app/'software_inventory.py').write_bytes(self.new['software_inventory.py'])
+        (self.app/'channel').write_text('dev\n')
+        with self.assertRaisesRegex(s.SoftwareError,'UPDATE_BASE_CHANGED'):s.update_restore(self.app,job,self.plan)
+        self.assertEqual((self.app/'software_inventory.py').read_bytes(),self.new['software_inventory.py'])
+    def test_wrong_channel_blocks_transaction(self):
+        d=self.queued();(self.app/'channel').write_text('dev\n')
+        result=s.update_transaction(self.plan,d,self.state,self.app,lambda *a:self.fail('download called'),lambda *a:self.fail('verify called'))
+        self.assertEqual(result['phase'],'failed');self.assertEqual(result['error'],'UPDATE_BASE_CHANGED')
+        self.assertEqual((self.app/'revision').read_text(),self.base+'\n')
+
 if __name__=='__main__':unittest.main()

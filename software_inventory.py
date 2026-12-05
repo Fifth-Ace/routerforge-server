@@ -558,27 +558,33 @@ def update_layout(base_tree,target_tree):
     # Docs-only forward revisions are allowed; all installed source stays identical.
     return live,{k:a[k][2] for k in UPDATE_RUNTIME},{k:b[k][2] for k in UPDATE_RUNTIME}
 
-def update_verify_installed(app,hashes,revision):
+def update_verify_channel(app,channel):
+    require(channel in ('dev','main'),'UPDATE_CHANNEL_UNSUPPORTED')
     update_dir(app,False)
-    require(update_read(app/'revision',128)==(revision+'\n').encode() and update_read(app/'channel',128)==b'dev\n','UPDATE_BASE_CHANGED')
+    require(update_read(app/'channel',128)==(channel+'\n').encode(),'UPDATE_BASE_CHANGED')
+
+def update_verify_installed(app,hashes,revision,channel='dev'):
+    update_verify_channel(app,channel)
+    require(update_read(app/'revision',128)==(revision+'\n').encode(),'UPDATE_BASE_CHANGED')
     for name in UPDATE_RUNTIME:
         require(update_blob(update_read(app/name))==hashes[name],'UPDATE_INSTALLED_SOURCE_DRIFT')
 
 def update_plan(app=UPDATE_APP,fetch=update_fetch,clock=time.time):
     import hashlib
     v=local_rfs_version(app)
-    require(v is not None and v['channel']=='dev','UPDATE_DEV_ONLY')
-    base=v['revision'];ref=fetch('git/ref/heads/dev');target=ref.get('object',{}).get('sha','')
+    require(v is not None and v.get('channel') in ('dev','main'),'UPDATE_CHANNEL_UNSUPPORTED')
+    channel=v['channel']
+    base=v['revision'];ref=fetch('git/ref/heads/'+channel);target=ref.get('object',{}).get('sha','')
     require(ref.get('object',{}).get('type')=='commit' and UPDATE_SHA.fullmatch(target),'UPDATE_HEAD_INVALID')
     require(base!=target,'UPDATE_ALREADY_CURRENT')
     cmp=fetch('compare/'+base+'...'+target+'?per_page=1')
     require(cmp.get('status')=='ahead' and cmp.get('behind_by')==0 and type(cmp.get('ahead_by')) is int and cmp['ahead_by']>0,'UPDATE_NOT_FORWARD')
-    runs=fetch('actions/runs?head_sha='+target+'&branch=dev&event=push&status=success&per_page=20')
-    eligible=[r for r in runs.get('workflow_runs',[]) if r.get('head_sha')==target and r.get('head_branch')=='dev' and r.get('event')=='push' and r.get('workflow_id')==426009990 and r.get('status')=='completed' and r.get('conclusion')=='success' and type(r.get('id')) is int]
+    runs=fetch('actions/runs?head_sha='+target+'&branch='+channel+'&event=push&status=success&per_page=20')
+    eligible=[r for r in runs.get('workflow_runs',[]) if r.get('head_sha')==target and r.get('head_branch')==channel and r.get('event')=='push' and r.get('workflow_id')==426009990 and r.get('status')=='completed' and r.get('conclusion')=='success' and type(r.get('id')) is int]
     require(len(eligible)==1,'UPDATE_EXACT_CI_NOT_ACCEPTED')
     changed,old,new=update_layout(update_tree(fetch('git/trees/'+base+'?recursive=1')),update_tree(fetch('git/trees/'+target+'?recursive=1')))
-    update_verify_installed(app,old,base)
-    plan={'base':base,'target':target,'changed':changed,'old':old,'new':new,'ciRunId':eligible[0]['id'],'expiresAt':(int(clock())//600+1)*600}
+    update_verify_installed(app,old,base,channel)
+    plan={'channel':channel,'base':base,'target':target,'changed':changed,'old':old,'new':new,'ciRunId':eligible[0]['id'],'expiresAt':(int(clock())//600+1)*600}
     plan['token']=hashlib.sha256(json.dumps(plan,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return plan
 
@@ -647,6 +653,8 @@ def update_verify_rpc(app,revision):
 def update_restore(app,job,plan):
     # First prove the whole live set is either the exact old or exact new file.
     # Never overwrite concurrent/manual changes during recovery.
+    channel=plan.get('channel','dev')  # Legacy jobs were DEV-only.
+    update_verify_channel(app,channel)
     update_dir(job/'backup')
     for f in UPDATE_RUNTIME:
         if f not in plan['changed']:require(update_blob(update_read(app/f))==plan['old'][f],'UPDATE_EXTERNAL_DRIFT')
@@ -657,22 +665,23 @@ def update_restore(app,job,plan):
     require(update_read(job/'backup'/'revision',128)==oldrev and update_read(app/'revision',128) in (oldrev,newrev),'UPDATE_REVISION_DRIFT')
     for f in plan['changed']:update_write(app/f,update_read(job/'backup'/f),0o644)
     update_write(app/'revision',oldrev,0o644)
-    update_verify_installed(app,plan['old'],plan['base'])
+    update_verify_installed(app,plan['old'],plan['base'],channel)
 
 def update_transaction(plan,d,root=UPDATE_ROOT,app=UPDATE_APP,fetch=update_fetch,verify=update_verify_rpc):
     job=root/('job-'+d['id']);update_dir(job)
     def phase(name,error=None):
         update_phase(root,d,name,error)
     started=False
+    channel=plan.get('channel','dev')
     try:
-        update_verify_installed(app,plan['old'],plan['base'])
+        update_verify_installed(app,plan['old'],plan['base'],channel)
         phase('download')
         staged=job/'source';staged.mkdir(mode=0o700)
         for f in plan['changed']:
             b=fetch(plan['target']+'/'+f,True);require(update_blob(b)==plan['new'][f],'UPDATE_SOURCE_DIGEST_MISMATCH');compile(b,f,'exec');update_write(staged/f,b)
         phase('backup');backup=job/'backup';backup.mkdir(mode=0o700)
         for f in (*plan['changed'],'revision'):update_write(backup/f,update_read(app/f))
-        update_verify_installed(app,plan['old'],plan['base'])
+        update_verify_installed(app,plan['old'],plan['base'],channel)
         for f in plan['changed']:require(update_blob(update_read(backup/f))==plan['old'][f],'UPDATE_BACKUP_DRIFT')
         require(update_read(backup/'revision',128)==(plan['base']+'\n').encode(),'UPDATE_BACKUP_DRIFT')
         d['backupPrepared']=True
@@ -681,7 +690,7 @@ def update_transaction(plan,d,root=UPDATE_ROOT,app=UPDATE_APP,fetch=update_fetch
             b=update_read(staged/f);require(update_blob(b)==plan['new'][f] and update_blob(update_read(app/f))==plan['old'][f],'UPDATE_EXTERNAL_DRIFT')
             update_write(app/f,b,0o644)
         update_write(app/'revision',(plan['target']+'\n').encode(),0o644)
-        phase('verify');update_verify_installed(app,plan['new'],plan['target']);verify(app,plan['target'])
+        phase('verify');update_verify_installed(app,plan['new'],plan['target'],channel);verify(app,plan['target'])
         phase('applied')
     except BaseException as e:
         code=str(e) if isinstance(e,SoftwareError) and re.fullmatch(r'UPDATE_[A-Z_]{1,80}',str(e)) else 'UPDATE_EXECUTION_FAILED'
@@ -700,6 +709,7 @@ def update_worker(ident,recover=False):
     with update_lock_file(root/'lock',wait=20 if not recover else 0):
         d=update_state(root);require(d is not None and d['id']==ident and d['phase'] not in UPDATE_TERMINAL,'UPDATE_JOB_MISMATCH')
         plan=json.loads(update_read(job/'plan.json',65536));require(plan['base']==d['base'] and plan['target']==d['target'] and plan['changed']==d['changed'] and all(f in UPDATE_FILES for f in plan['changed']),'UPDATE_PLAN_INVALID')
+        channel=plan.get('channel','dev')
         if recover:
             require(update_unit_inactive(ident),'UPDATE_WORKER_MAY_BE_ACTIVE')
         else:require(d['phase']=='queued','UPDATE_JOB_ALREADY_STARTED')
@@ -711,16 +721,17 @@ def update_worker(ident,recover=False):
             with update_lock_file(lockdir/'bootstrap.lock'),mp.Manager().lock():
                 require(mp.read_file(mp.Manager().journal,private=True) is None,'UPDATE_PROXY_RECOVERY_REQUIRED')
                 last=last_operation();require(not last or last.get('state') not in ('pending','outcome_unknown','verification_failed'),'UPDATE_SERVICE_RECONCILIATION_REQUIRED')
+                update_verify_channel(app,channel)
                 if recover:
                     if (job/'backup'/'revision').is_file():update_restore(app,job,plan)
-                    else:update_verify_installed(app,plan['old'],plan['base'])
+                    else:update_verify_installed(app,plan['old'],plan['base'],channel)
                     update_verify_rpc(app,plan['base']);update_phase(root,d,'rolled_back','UPDATE_OPERATOR_RECOVERY')
                 else:
                     # Also reject legacy/uncertain package jobs in the preserved worker.
                     package_allowed(root)
                     # Confirm pinned target is still the accepted forward head before writing.
                     fresh=update_plan(app)
-                    require(all(fresh[k]==plan[k] for k in ('base','target','changed','old','new','ciRunId')),'UPDATE_PLAN_STALE')
+                    require(fresh['channel']==channel and all(fresh[k]==plan[k] for k in ('base','target','changed','old','new','ciRunId')),'UPDATE_PLAN_STALE')
                     update_transaction(plan,d,root,app)
         except BaseException as e:
             if not recover and d['phase']=='queued':

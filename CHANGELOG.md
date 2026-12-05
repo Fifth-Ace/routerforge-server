@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 — Stable
+
+- Мониторинг и API, управление Nginx, программным обеспечением и совместимыми обновлениями RouterForge Server.
+- Monitoring API, managed Nginx, software inventory and compatible RouterForge Server updates.
+- [Полный список изменений (RU)](docs/RELEASE_NOTES_1.1.0_RU.md) · [Full release notes (EN)](docs/RELEASE_NOTES_1.1.0_EN.md).
+
 ## 1.0.0 — первый стабильный релиз / first stable release
 - RU/EN Linux server management CLI; tested on Ubuntu 24.04 LTS (amd64).
 - Read-only CPU, RAM, SWAP, disk, network, OS, SSH and UFW status dashboard.
