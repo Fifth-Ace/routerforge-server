@@ -114,3 +114,27 @@ API по умолчанию выключен, слушает только `127.0
 Удалённое обновление через Server Manager поддерживает совместимые изменения исходников в текущем канале (`main` или `dev`), проверяет успешный CI для точной ревизии и этого канала, сохраняет резервные копии и результаты. Изменения установщика, состава поставки, CLI или работающих служб требуют обычного контролируемого обновления через терминал. Переключение канала удалённым обновлением запрещено. Установка и обновление не перезапускают SSH, UFW или мониторинг автоматически. Если в журнале есть незавершённая операция, сначала завершите восстановление; не запускайте повторное обновление вслепую.
 
 [Полный список изменений 1.1.0](docs/RELEASE_NOTES_1.1.0_RU.md) · [English release notes](docs/RELEASE_NOTES_1.1.0_EN.md)
+
+## Backup Engine / W4.9A (DEV)
+
+Русский / English: first backup engine slice; CLI only. Install Restic explicitly (`sudo apt install restic`). RFS installation does not install dependencies, create repositories, mount storage, activate timers or restart services.
+
+```bash
+sudo rfs backup --help
+sudo rfs backup status
+# Use a dedicated, existing, empty directory. Password is entered twice on TTY.
+sudo rfs backup init local /srv/rfs-repository
+# For an already mounted NAS, require its mountpoint at every operation:
+# sudo rfs backup init nas /mnt/nas/rfs-repository --mount /mnt/nas
+sudo rfs backup plan local files /etc /opt
+sudo rfs backup create local files /etc /opt
+sudo rfs backup snapshots local
+sudo rfs backup check local
+# Supply the full 64-character snapshot ID returned by snapshots:
+sudo rfs backup restore local SNAPSHOT_ID
+sudo rfs backup history
+```
+
+`attach` connects an existing repository, including from another host. `--password-file` accepts an existing root-owned private file instead of the interactive prompt. Save the repository password independently of the server; it is required to recover after server loss. Local profiles and passwords are root-only under `/var/lib/routerforge-server/backup-engine`, excluded from backups. The repository must be dedicated to backups. Use a separate device or mounted NAS for disaster recovery.
+
+`config` copies `/etc`; `system` copies the live root filesystem with `--one-file-system`, excluding pseudo-filesystems, temporary files, external mounts, backup engine state and configured repositories. Separate filesystems such as `/home` or `/var/lib` require explicit separate `files` backups. This is **not** an atomic disk snapshot, application-consistent database dump or bootable image. Live databases may need application-specific consistency hooks. `restore` extracts and verifies data in a newly created private directory, never into `/`; failed extraction is retained for diagnosis. No automatic pruning, live service replacement, schedule, S3/SFTP backend or remote API in this stage. CLI operations are serialized; a partial Restic backup is marked failed even if Restic has created a partial snapshot.
