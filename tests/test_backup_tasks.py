@@ -114,6 +114,32 @@ class TaskTest(unittest.TestCase):
         self.task();self.assertEqual(b.rpc(self.e,{'action':'capabilities'})['schema'],1);self.assertEqual(len(b.rpc(self.e,{'action':'tasks'})),1)
         for bad in [{'action':'exec','cmd':'id'},{'action':'start','task':'app','path':'/etc'},{'action':'run','id':'../file'},{'action':'restore','profile':'local','snapshot':'latest'}]:
             with self.assertRaises(b.Failure): b.rpc(self.e,bad)
+    def test_rpc_configuration(self):
+        self.assertEqual(b.rpc(self.e,{'action':'capabilities'})['configuration'],1)
+        repo=self.base/'remote';repo.mkdir()
+        spec={'id':'new','backend':'local','repository':str(repo),'mount':None,'password':'fixture-password','initialize':True,'credentials':None}
+        with patch.object(self.e,'run'):
+            result=b.rpc(self.e,{'action':'profile-add','spec':spec})
+        self.assertEqual(result['id'],'new');self.assertNotIn('password',result)
+        self.assertNotIn('password',json.dumps(b.rpc(self.e,{'action':'profiles'})))
+        raw={'id':'app','profile':'new','mode':'files','paths':[str(self.src)],'schedule':'daily','retention':{'last':2}}
+        saved=b.rpc(self.e,{'action':'task-save','spec':raw});self.assertEqual(saved['schedule'],'daily')
+        with patch.object(self.e,'run',return_value=subprocess.CompletedProcess([],0,'keep 2')) as run:
+            self.assertEqual(b.rpc(self.e,{'action':'retention-preview','task':'app'}),{'preview':'keep 2','applied':False})
+            self.assertIn('--dry-run',run.call_args.args);self.assertTrue(run.call_args.kwargs['capture'])
+        with patch.object(b,'scheduler') as enable,patch.object(b,'scheduler_status',return_value={'active':True,'enabled':True,'installed':True}):
+            self.assertTrue(b.rpc(self.e,{'action':'scheduler-set','enabled':True})['active']);enable.assert_called_once_with(True)
+        for bad in [{'action':'profile-add','spec':dict(spec,command='id')},{'action':'profile-add','spec':dict(spec,password='abc\n')},{'action':'scheduler-set','enabled':'false'},{'action':'retention-apply','task':'app'},{'action':'task-save','spec':dict(raw,command='id')}]:
+            with self.assertRaises(b.Failure): b.rpc(self.e,bad)
+
+    def test_rpc_s3_secret_not_returned(self):
+        spec={'id':'cloud','backend':'s3','repository':'s3:https://storage.example/bucket','mount':None,'password':'fixture-password','initialize':False,'credentials':{'AWS_ACCESS_KEY_ID':'key','AWS_SECRET_ACCESS_KEY':'fixture-secret'}}
+        with patch.object(self.e,'run'):
+            result=b.rpc(self.e,{'action':'profile-add','spec':spec})
+        self.assertNotIn('fixture-secret',json.dumps(result));self.assertNotIn('fixture-secret',json.dumps(b.rpc(self.e,{'action':'profiles'})))
+        self.assertEqual((self.e.profile_path('cloud')/'credentials.json').stat().st_mode & 0o777,0o600)
+        self.assertEqual(list(self.e.root.glob('.credentials-*')),[])
+
     def test_docker_inventory(self):
         replies=[subprocess.CompletedProcess([],0,'app\timage:1\tUp\tproject\t/srv/compose.yml\n'),subprocess.CompletedProcess([],0,'data\n'),subprocess.CompletedProcess([],0,'data\tlocal\t/var/lib/docker/volumes/data/_data\n')]
         with patch.object(b.Path,'exists',return_value=True),patch.object(b.shutil,'which',return_value='/usr/bin/docker'),patch.object(b.subprocess,'run',side_effect=replies) as run:
@@ -127,14 +153,14 @@ class TaskTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which('restic'),'Restic required for real integration')
     def test_real_task_restore(self):
         self.e=b.Engine(self.base/'real-engine'); repo=self.base/'real-repo';repo.mkdir()
-        spec=self.e.add('real',str(repo),None,'fixture-password',True)
+        spec=b.rpc(self.e,{'action':'profile-add','spec':{'id':'real','backend':'local','repository':str(repo),'mount':None,'password':'fixture-password','initialize':True,'credentials':None}})
         db=self.src/'live.db'
         with contextlib.closing(sqlite3.connect(db)) as conn:
             conn.execute('PRAGMA journal_mode=WAL');conn.execute('CREATE TABLE t(v TEXT)');conn.execute("INSERT INTO t VALUES ('first')");conn.commit()
-            t=b.task_save(self.e,{'id':'app','profile':'real','mode':'applications','paths':[str(self.src)],'sqlite':[str(db)],'retention':{'last':1}})
+            t=b.rpc(self.e,{'action':'task-save','spec':{'id':'app','profile':'real','mode':'applications','paths':[str(self.src)],'sqlite':[str(db)],'retention':{'last':1}}})
             first=b.task_backup(self.e,t);conn.execute("INSERT INTO t VALUES ('second')");conn.commit();second=b.task_backup(self.e,t);self.assertNotEqual(first,second)
             self.e.check(spec);target=Path(self.e.restore(spec,first));stage=target/(self.e.capture/t['identity']).relative_to('/')
             with contextlib.closing(sqlite3.connect(stage/'sqlite-000.db')) as copy: self.assertEqual(copy.execute('SELECT v FROM t').fetchall(),[('first',)])
-            self.assertFalse((target/db.relative_to('/')).exists());b.retention(self.e,t);self.assertEqual(len(json.loads(self.e.run(spec,'snapshots','--json',capture=True).stdout)),2)
+            self.assertFalse((target/db.relative_to('/')).exists());self.assertFalse(b.rpc(self.e,{'action':'retention-preview','task':'app'})['applied']);self.assertEqual(len(json.loads(self.e.run(spec,'snapshots','--json',capture=True).stdout)),2)
 
 if __name__=='__main__': unittest.main()

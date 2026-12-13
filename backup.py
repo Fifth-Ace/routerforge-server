@@ -501,14 +501,14 @@ def task_backup(e, t):
     finally: shutil.rmtree(stage)
 
 
-def retention(e, t, apply=False):
+def retention(e, t, apply=False, capture=False):
     spec = e.profile(t['profile'])
     args = ['forget','--tag','rfs-task-'+t['identity'],'--host',socket.gethostname(),'--group-by','host,paths']
     for k,v in sorted(t['retention'].items()):
         if v: args += ['--keep-'+k,str(v)]
     if not apply: args.append('--dry-run')
     # No prune, no automatic deletion. Only explicitly tagged snapshots of this task/host.
-    e.run(spec,*args)
+    return e.run(spec,*args, capture=True).stdout if capture else e.run(spec,*args)
 
 
 def unit_name(ident):
@@ -640,13 +640,48 @@ def scheduler(enable):
     return {'enabled':enable}
 
 
+def profile_add_rpc(e, spec):
+    fields={'id','repository','mount','backend','password','initialize','credentials'}
+    need(isinstance(spec,dict) and set(spec)==fields,'INVALID_PROFILE_FIELDS')
+    name=spec['id']; repo=spec['repository']; mount=spec['mount']; backend=spec['backend']; pw=spec['password']; init=spec['initialize']; secret=spec['credentials']
+    need(isinstance(name,str) and ID.fullmatch(name) and isinstance(repo,str) and 0<len(repo)<=1024 and (mount is None or isinstance(mount,str) and len(mount)<=1024),'INVALID_PROFILE_SPEC')
+    need(backend in ('local','sftp','s3') and type(init) is bool and isinstance(pw,str) and 0<len(pw)<=1024 and not any(ord(c)<32 for c in pw),'INVALID_PROFILE_SPEC')
+    need((isinstance(secret,dict) if backend=='s3' else secret is None),'INVALID_S3_CREDENTIALS')
+    with e.lock():
+        if secret is None: return e.add(name,repo,mount,pw,init,backend)
+        with tempfile.TemporaryDirectory(prefix='.credentials-',dir=e.root) as tmp:
+            file=Path(tmp)/'credentials.json'; atomic_json(file,secret); credentials(file)
+            return e.add(name,repo,mount,pw,init,backend,file)
+
+
+def scheduler_status():
+    path=Path('/etc/systemd/system/rfs-backup-scheduler.timer')
+    service=Path('/etc/systemd/system/rfs-backup-scheduler.service')
+    # Never act on an unowned systemd unit or infer enabled from mere presence.
+    if not path.exists() and not path.is_symlink() and not service.exists() and not service.is_symlink():
+        return {'enabled':False,'active':False,'installed':False}
+    enabled=subprocess.run(['/usr/bin/systemctl','is-enabled','rfs-backup-scheduler.timer'],capture_output=True,text=True,timeout=10)
+    active=subprocess.run(['/usr/bin/systemctl','is-active','rfs-backup-scheduler.timer'],capture_output=True,text=True,timeout=10)
+    return {'enabled':enabled.returncode==0,'active':active.returncode==0,'installed':True}
+
+
 def rpc(e, req):
     need(isinstance(req,dict) and isinstance(req.get('action'),str),'INVALID_RPC_REQUEST')
     action=req['action']
-    fields={'capabilities':set(),'profiles':set(),'tasks':set(),'inventory':set(),'runs':set(),'history':set(),'snapshots':{'profile'},'run':{'id'},'start':{'task'},'check':{'profile'},'restore':{'profile','snapshot'},'cancel':{'id'}}
+    fields={'capabilities':set(),'profiles':set(),'tasks':set(),'inventory':set(),'runs':set(),'history':set(),'snapshots':{'profile'},'run':{'id'},'start':{'task'},'check':{'profile'},'restore':{'profile','snapshot'},'cancel':{'id'},'task-save':{'spec'},'profile-add':{'spec'},'scheduler-status':set(),'scheduler-set':{'enabled'},'retention-preview':{'task'}}
     need(action in fields and set(req)==fields[action]|{'action'},'INVALID_RPC_ACTION_OR_FIELDS')
+    if action=='profile-add': return profile_add_rpc(e,req['spec'])
+    if action=='task-save':
+        with e.lock(): return task_save(e,req['spec'])
+    if action=='scheduler-set':
+        need(type(req['enabled']) is bool,'INVALID_SCHEDULER_STATE')
+        with e.lock(): scheduler(req['enabled'])
+        return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'backends':['local','sftp','s3'],'operations':['backup','check','restore'],'task_modes':['files','config','system','applications'],'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'configuration':1,'backends':['local','sftp','s3'],'operations':['backup','check','restore'],'task_modes':['files','config','system','applications'],'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='scheduler-status': return scheduler_status()
+    if action=='retention-preview':
+        with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
     if action=='profiles': return e.list_profiles()
     if action=='tasks': return tasks(e)
     if action=='inventory': return application_inventory()
