@@ -115,7 +115,7 @@ API по умолчанию выключен, слушает только `127.0
 
 [Полный список изменений 1.1.0](docs/RELEASE_NOTES_1.1.0_RU.md) · [English release notes](docs/RELEASE_NOTES_1.1.0_EN.md)
 
-## Backup Engine / W4.9A (DEV)
+## Backup Engine / W4.9A (historical baseline)
 
 Русский / English: first backup engine slice; CLI only. Install Restic explicitly (`sudo apt install restic`). RFS installation does not install dependencies, create repositories, mount storage, activate timers or restart services.
 
@@ -138,3 +138,62 @@ sudo rfs backup history
 `attach` connects an existing repository, including from another host. `--password-file` accepts an existing root-owned private file instead of the interactive prompt. Save the repository password independently of the server; it is required to recover after server loss. Local profiles and passwords are root-only under `/var/lib/routerforge-server/backup-engine`, excluded from backups. The repository must be dedicated to backups. Use a separate device or mounted NAS for disaster recovery.
 
 `config` copies `/etc`; `system` copies the live root filesystem with `--one-file-system`, excluding pseudo-filesystems, temporary files, external mounts, backup engine state and configured repositories. Separate filesystems such as `/home` or `/var/lib` require explicit separate `files` backups. This is **not** an atomic disk snapshot, application-consistent database dump or bootable image. Live databases may need application-specific consistency hooks. `restore` extracts and verifies data in a newly created private directory, never into `/`; failed extraction is retained for diagnosis. No automatic pruning, live service replacement, schedule, S3/SFTP backend or remote API in this stage. CLI operations are serialized; a partial Restic backup is marked failed even if Restic has created a partial snapshot.
+
+## Backup Engine / W4.9B (DEV)
+
+W4.9B extends the same Restic repositories and root-only profiles from W4.9A. Installation still does not install Restic, initialize repositories, enable timers, open ports, or restart services. Install dependencies explicitly. `rfs backup --help` lists the commands.
+
+### Repositories
+
+Existing local/mounted NAS profiles continue to work. SFTP uses an administrator-configured SSH host alias in root's SSH configuration, key authentication, an already trusted host key, BatchMode and strict host-key checking. For example, `sudo rfs backup attach nas sftp:backup-host:/srv/restic/server --backend sftp`. S3 requires HTTPS and a private root-owned JSON credentials file (0600) with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optionally `AWS_SESSION_TOKEN`, `AWS_REGION` or `AWS_DEFAULT_REGION`. Example: `sudo rfs backup attach objects s3:https://s3.example.org/bucket/server --backend s3 --credentials-file /root/rfs-s3.json`. `init` creates a new repository instead of attaching. Remote profiles require explicit initialization or attachment; nothing is provisioned automatically. Secrets are not included in profile listings, RPC or job descriptors. Preserve repository password and remote access credentials independently for disaster recovery.
+
+### Tasks, progress and scheduling
+
+Create a task definition (replace example paths with actual canonical existing paths):
+
+```json
+{
+  "id": "hermes",
+  "profile": "nas",
+  "mode": "applications",
+  "paths": ["/home/hermes/.hermes"],
+  "sqlite": ["/home/hermes/.hermes/kanban.db"],
+  "postgresql": [],
+  "mysql": [],
+  "schedule": "hourly",
+  "retention": {"last": 3, "hourly": 24, "daily": 7, "weekly": 4, "monthly": 3}
+}
+```
+
+```bash
+sudo rfs backup inventory
+sudo rfs backup task-save /root/hermes-backup.json
+sudo rfs backup tasks
+sudo rfs backup task-run hermes --watch
+sudo rfs backup runs
+# Use an exact run ID printed above:
+sudo rfs backup run RUN_ID
+sudo rfs backup watch RUN_ID
+sudo rfs backup cancel RUN_ID
+sudo rfs backup scheduler enable
+# Disable future scheduled launches without stopping an active job:
+sudo rfs backup scheduler disable
+# Preview before explicitly applying snapshot retention:
+sudo rfs backup retention hermes
+sudo rfs backup retention hermes --apply
+sudo rfs backup start-check nas --watch
+# Exact 64-character snapshot ID only:
+sudo rfs backup start-restore nas SNAPSHOT_ID --watch
+```
+
+Modes: `files`, `config`, `system`, `applications`. `schedule` is `manual`, `hourly`, `daily`, or `weekly` (interval since last scheduled launch, no fixed wall-clock time in this version). Scheduler activation is explicit; a persistent systemd timer checks due tasks each minute. Missed intervals coalesce into one launch. Jobs run as transient root systemd services independently of SSH. `--watch` follows the exact job; Ctrl+C stops watching, not the job. Cancellation is explicit. Logs and job metadata are private. After power loss or a killed worker, an interrupted job is not considered successful; a leftover private capture is replaced on the next run of the same task. Retention uses only successful task-tagged snapshots for this host and source-selection namespace. `--apply` removes snapshot references; no automatic deletion or prune/repack. A failed/partial snapshot receives no retention tag. Changing sources or destination creates a new retention namespace. Snapshot IDs may change during successful tagging: use `result_snapshot` or the final `SNAPSHOT:` line, not an earlier Restic progress summary.
+
+### Application consistency and recovery
+
+SQLite uses the SQLite backup API, checks the staged copy and excludes the explicitly selected live database and its WAL/SHM/journal from file copies. PostgreSQL uses local `postgres` peer authentication with `pg_dump`; MySQL/MariaDB uses the local root client configuration and a single-transaction logical dump. Install the relevant client and configure local noninteractive access explicitly. MySQL consistency requires transactional tables and no concurrent DDL. Each database is captured independently; these are not coordinated cross-database transactions. Dumps and an explanatory manifest are captured in a private staging directory and included in the Restic snapshot. Docker discovery reports local containers, Compose labels and volume mountpoints. Select actual paths explicitly; running containers and arbitrary application files remain live copies, not application-consistent snapshots. Restore logical dumps rather than raw live database storage. No automatic application restart, import or overwrite is performed.
+
+A `system` task includes the live root filesystem, OS/package/service/disk/mount inventory, Docker inventory, and nonsecret backup configuration metadata. Optional `paths` must be existing mountpoints not excluded by the backup plan (for example separate `/home` or `/var/lib`). `/mnt` and `/media` remain excluded; NAS is a destination, not a system source. It is not a bootable disk image or an atomic snapshot. Restore always extracts to a new private directory. Offline OS/disk recovery is W4.9D, not this implementation.
+
+### SSH RPC for Server Manager
+
+`rfs backup rpc` reads one bounded JSON request from stdin and returns JSON. It uses the existing authenticated administrative SSH transport, with no listener or new token. Actions: `capabilities`, `profiles`, `tasks`, `inventory`, `history`, `snapshots` (profile), `runs`, `run` (id), `start` (task), `check` (profile), `restore` (profile, snapshot), `cancel` (id). Profiles/tasks are provisioned via CLI in this stage. No arbitrary shell command or direct file restore into a live system. The router UI integration follows in W4.9C.

@@ -19,6 +19,10 @@ jobs:
           command -v restic
       - name: Backup engine real round trip
         run: python3 -B tests/test_backup_engine.py -v
+      - name: Backup tasks real round trip
+        run: python3 -B tests/test_backup_tasks.py -v
+      - name: Backup background worker real round trip
+        run: sudo env RFS_REQUIRE_SYSTEMD=1 python3 -B tests/test_backup_worker.py -v
       - name: Release fixture prerequisites
         if: contains(github.event.head_commit.message, '[rfs-release]')
         run: |
