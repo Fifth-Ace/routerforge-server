@@ -1,0 +1,14 @@
+[Unit]
+Description=RouterForge management archive stream socket
+
+[Socket]
+ListenStream=/run/routerforge-management-stream.sock
+SocketUser=root
+SocketGroup=routerforge-management
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

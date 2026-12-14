@@ -8,7 +8,7 @@ for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor-control.sh
   [[ -f "$source_dir/$name" && ! -L "$source_dir/$name" ]] || { echo "FAIL: missing $name" >&2; exit 1; }
   bash -n "$source_dir/$name"
 done
-for name in monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service management.py routerforge-management.socket routerforge-management@.service; do
+for name in monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service; do
   [[ -f "$source_dir/$name" && ! -L "$source_dir/$name" ]] || { echo "FAIL: missing $name" >&2; exit 1; }
 done
 [[ -f "$source_dir/backup.py" && ! -L "$source_dir/backup.py" ]] || { echo "FAIL: missing backup.py" >&2; exit 1; }
@@ -32,7 +32,7 @@ install -m 0644 "$source_dir/software_inventory.py" "$stage/software_inventory.p
 install -m 0644 "$source_dir/backup.py" "$stage/backup.py"
 install -m 0644 "$source_dir/routerforge-monitor.service" "$stage/routerforge-monitor.service"
 install -m 0644 "$source_dir/monitor-control.sh" "$stage/monitor-control.sh"
-for name in management.py routerforge-management.socket routerforge-management@.service; do
+for name in management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service; do
   install -m 0644 "$source_dir/$name" "$stage/$name"
 done
 revision=${RFS_SOURCE_SHA:-local}
@@ -45,7 +45,7 @@ case "$channel" in dev|main|local) ;; *) echo 'FAIL: invalid channel' >&2; exit 
 printf '%s\n' "$revision" > "$stage/revision"
 printf '%s\n' "$channel" > "$stage/channel"
 # Existing scanner binaries, reports and user configuration remain unchanged.
-for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service monitor-control.sh backup.py management.py routerforge-management.socket routerforge-management@.service revision channel; do
+for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service monitor-control.sh backup.py management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service revision channel; do
   mv -f -- "$stage/$name" "$app/$name"
 done
 # Language selection on first install only; read from controlling TTY even with curl | bash.

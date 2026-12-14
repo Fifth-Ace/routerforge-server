@@ -27,6 +27,11 @@ REQUEST_MAX = 32768
 FRAME_MAX = REQUEST_MAX + 512
 RESPONSE_MAX = 256 * 1024
 PATH = '/api/v1/manage/backup'
+STREAM_SOCKET = '/run/routerforge-management-stream.sock'
+STREAM_UNIT = 'routerforge-management-stream.socket'
+STREAM_SERVICE = 'routerforge-management-stream@.service'
+DOWNLOAD_PATH = PATH+'/download'
+IMPORT_PATH = PATH+'/import'
 SOCKET_UNIT = 'routerforge-management.socket'
 SERVICE_UNIT = 'routerforge-management@.service'
 MONITOR_UNIT = 'routerforge-monitor.service'
@@ -158,6 +163,114 @@ def forward(token, request, path=SOCKET):
         return (504, error('MANAGEMENT_OUTCOME_UNKNOWN')) if sent else (503, error('MANAGEMENT_UNAVAILABLE'))
 
 
+
+# Binary stream is a separate socket-activated process: JSON RPC keeps its
+# short runtime limit; archives are never buffered in the gateway's memory.
+STREAM_CHUNK = 256 * 1024
+
+
+def stream_message(destination, status, response):
+    destination.write(encoded({'status':status,'response':response})+b'\n')
+    destination.flush()
+
+
+def stream_reply(source):
+    raw=source.readline(4097)
+    if len(raw)>4096 or not raw.endswith(b'\n'): raise ValueError('invalid stream frame')
+    item=decode(raw)
+    if not isinstance(item,dict) or set(item)!={'status','response'} or type(item['status']) is not int or not isinstance(item['response'],dict):
+        raise ValueError('invalid stream response')
+    return item['status'],item['response']
+
+
+def stream_copy(source,destination,size):
+    remaining=size
+    while remaining:
+        data=source.read(min(remaining,STREAM_CHUNK))
+        if not data:raise ValueError('RFF_TRANSFER_TRUNCATED')
+        destination.write(data);remaining-=len(data)
+    destination.flush()
+
+
+def stream_spec(req):
+    if not isinstance(req,dict):raise ValueError('RFF_STREAM_REQUEST_INVALID')
+    storage=req.get('storage')
+    if not isinstance(storage,str) or not re.fullmatch(r'server|nas:[A-Za-z0-9][A-Za-z0-9_-]{0,47}',storage):raise ValueError('RFF_STORAGE_INVALID')
+    if req.get('action')=='portable-download':
+        if set(req)!={'action','id','storage'} or not isinstance(req['id'],str) or not re.fullmatch(r'[a-f0-9]{32}',req['id']):raise ValueError('RFF_ID_INVALID')
+    elif req.get('action')=='portable-import':
+        if set(req)!={'action','size','key','storage'} or type(req['size']) is not int or not 0<req['size']<=2**53-1:raise ValueError('RFF_STREAM_SIZE_INVALID')
+        if req['key'] is not None and (not isinstance(req['key'],str) or not re.fullmatch(r'[a-fA-F0-9]{64}',req['key'])):raise ValueError('RFF_KEY_INVALID')
+    else:raise ValueError('RFF_STREAM_REQUEST_INVALID')
+    return req
+
+
+def stream_broker(source,destination,digest,engine=None):
+    # Auth before any archive access. Only the two typed archive operations.
+    binary=False;sized=None
+    try:
+        raw=source.readline(4097)
+        if not raw.endswith(b'\n') or len(raw)>4096:raise ValueError('RFF_STREAM_REQUEST_INVALID')
+        frame=decode(raw)
+        if not isinstance(frame,dict) or set(frame)!={'token','request'}:raise ValueError('RFF_STREAM_REQUEST_INVALID')
+        token=frame['token']
+        if not isinstance(token,str) or not TOKEN.fullmatch(token) or not hmac.compare_digest(digest_token(token),digest):
+            stream_message(destination,401,error('MANAGEMENT_UNAUTHORIZED'));return
+        req=stream_spec(frame['request'])
+        import backup as b
+        e=engine or b.Engine()
+        if req['action']=='portable-download':
+            with b.rff_open(e,req['id'],req['storage']) as (path,meta), path.open('rb') as f:
+                size=os.fstat(f.fileno()).st_size
+                b.need(size>0 and size==meta['bytes'],'RFF_DOWNLOAD_CHANGED')
+                stream_message(destination,200,{'size':size});binary=True
+                digest=hashlib.sha256();remaining=size
+                # Withhold the final chunk until digest and length are verified.
+                while remaining:
+                    data=f.read(min(remaining,STREAM_CHUNK))
+                    b.need(bool(data),'RFF_DOWNLOAD_TRUNCATED');remaining-=len(data);digest.update(data)
+                    if not remaining:b.need(not f.read(1) and hmac.compare_digest(digest.hexdigest(),meta['sha256']),'RFF_DOWNLOAD_CHANGED')
+                    b.write_all(destination,data)
+                destination.flush()
+        else:
+            stream_message(destination,100,{'ready':True})
+            class Sized:
+                remaining=req['size']
+                def read(self,n):
+                    if self.remaining==0:return b''
+                    data=source.read(min(n,self.remaining))
+                    b.need(bool(data),'RFF_TRUNCATED');self.remaining-=len(data);return data
+            sized=Sized();result=b.rff_import(e,sized,req['key'],req['storage'])
+            b.need(sized.remaining==0,'RFF_TRUNCATED')
+            stream_message(destination,200,{'ok':True,'result':{'id':result['id'],'bytes':result['bytes']}})
+    except (OSError,ValueError,TypeError,KeyError,RecursionError) as exc:
+        if sized is not None:
+            try:
+                while sized.remaining:sized.read(STREAM_CHUNK)
+            except Exception:pass
+        if not binary:
+            try:stream_message(destination,400,error(str(exc) if isinstance(exc,ValueError) and re.fullmatch(r'RFF_[A-Z0-9_]+',str(exc)) else 'RFF_STREAM_FAILED'))
+            except OSError:pass
+    except Exception as exc:
+        # Engine Failure strings are short symbolic codes; never return secrets or paths.
+        if sized is not None:
+            try:
+                while sized.remaining:sized.read(STREAM_CHUNK)
+            except Exception:pass
+        if not binary:
+            try:stream_message(destination,400,error(str(exc) if re.fullmatch(r'[A-Z][A-Z0-9_]{2,100}',str(exc)) else 'RFF_STREAM_FAILED'))
+            except OSError:pass
+
+
+def stream_connect(token,req,path=None):
+    conn=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+    try:
+        conn.settimeout(3);conn.connect(path or STREAM_SOCKET)
+        conn.settimeout(None);conn.sendall(encoded({'token':token,'request':stream_spec(req)})+b'\n')
+        return conn
+    except BaseException:conn.close();raise
+
+
 def systemctl(*args, check=True):
     return subprocess.run(['/usr/bin/systemctl', *args], check=check)
 
@@ -200,6 +313,7 @@ def control(action):
         raise ValueError('ROOT_REQUIRED')
     if action == 'status':
         systemctl('is-active', SOCKET_UNIT, check=False)
+        systemctl('is-active', STREAM_UNIT, check=False)
         print('MANAGEMENT TOKEN: '+('configured' if HASH.is_file() else 'not configured'))
         return
     safe_dir(CONF, 0o700)
@@ -212,7 +326,8 @@ def control(action):
 
 def configure(action):
     if action == 'disable':
-        if (SYSTEMD/SOCKET_UNIT).is_file():systemctl('disable','--now',SOCKET_UNIT)
+        for name in (SOCKET_UNIT,STREAM_UNIT):
+            if (SYSTEMD/name).is_file():systemctl('disable','--now',name)
         print('MANAGEMENT: DISABLED / MONITORING UNTOUCHED')
         return
     if HASH.exists() or HASH.is_symlink():load_digest()
@@ -226,18 +341,20 @@ def configure(action):
     try:grp.getgrnam(GROUP)
     except KeyError:subprocess.run(['/usr/sbin/groupadd','--system',GROUP],check=True)
     safe_dir(SYSTEMD,0o755)
-    for name in (SOCKET_UNIT,SERVICE_UNIT):install_config(SYSTEMD/name,(APP/name).read_bytes())
+    for name in (SOCKET_UNIT,SERVICE_UNIT,STREAM_UNIT,STREAM_SERVICE):install_config(SYSTEMD/name,(APP/name).read_bytes())
     drop = SYSTEMD/(MONITOR_UNIT+'.d');safe_dir(drop,0o755)
     dropfile=drop/'40-routerforge-management.conf'
     new_drop=not dropfile.exists() and not dropfile.is_symlink()
     was_active=systemctl('is-active','--quiet',SOCKET_UNIT,check=False).returncode==0
+    stream_active=systemctl('is-active','--quiet',STREAM_UNIT,check=False).returncode==0
     install_config(dropfile,('[Service]\nSupplementaryGroups='+GROUP+'\n').encode())
     token = rotate_token() if not HASH.exists() else None
     try:
         systemctl('daemon-reload')
-        systemctl('enable','--now',SOCKET_UNIT)
+        systemctl('enable','--now',SOCKET_UNIT,STREAM_UNIT)
         systemctl('restart',MONITOR_UNIT)
         systemctl('is-active','--quiet',SOCKET_UNIT)
+        systemctl('is-active','--quiet',STREAM_UNIT)
         # Verify both the real broker and the unprivileged HTTP frontend after activation.
         import urllib.request
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -250,6 +367,8 @@ def configure(action):
     except BaseException:
         if not was_active:
             systemctl('disable','--now',SOCKET_UNIT,check=False)
+        if not stream_active:
+            systemctl('disable','--now',STREAM_UNIT,check=False)
         if new_drop:
             dropfile.unlink(missing_ok=True)
             systemctl('daemon-reload',check=False)
@@ -262,12 +381,17 @@ def configure(action):
 
 def main():
     parser=argparse.ArgumentParser(description='RFS management API')
-    parser.add_argument('action',choices=('broker','enable','disable','status','rotate'))
+    parser.add_argument('action',choices=('broker','broker-stream','enable','disable','status','rotate'))
     action=parser.parse_args().action
     if action=='broker':
         if os.geteuid()!=0:raise ValueError('ROOT_REQUIRED')
         # systemd socket activation gives us only one request per process.
         broker(sys.stdin.buffer,sys.stdout.buffer,load_digest())
+    elif action=='broker-stream':
+        if os.geteuid()!=0:raise ValueError('ROOT_REQUIRED')
+        with socket.socket(fileno=os.dup(0)) as conn:
+            conn.settimeout(300)
+            with conn.makefile('rb') as src,conn.makefile('wb') as dst:stream_broker(src,dst,load_digest())
     else:control(action)
 
 

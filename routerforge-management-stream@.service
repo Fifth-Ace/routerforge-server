@@ -1,0 +1,14 @@
+[Unit]
+Description=RouterForge management archive stream broker
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -B /opt/routerforge-server/management.py broker-stream
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStopSec=5s

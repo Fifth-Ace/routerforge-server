@@ -162,6 +162,7 @@ class Server(http.server.ThreadingHTTPServer):
             raise ValueError('invalid monitoring configuration')
         self.digest, self.cache = digest, cache or Cache()
         self.slots, self.rate_lock = threading.BoundedSemaphore(4), threading.Lock()
+        self.stream_slots=threading.BoundedSemaphore(2)
         self.limit, self.remaining, self.window = limit, limit, time.monotonic()
         super().__init__(address, Handler)
 
@@ -258,14 +259,56 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.reply(405, {'error':'METHOD_NOT_ALLOWED'})
 
+    def archive_stream(self, token):
+        lengths=self.headers.get_all('Content-Length',[])
+        if self.headers.get('Transfer-Encoding') or len(lengths)!=1 or not re.fullmatch(r'[0-9]{1,16}',lengths[0]):
+            return self.reply(400,management.error('RFF_STREAM_SIZE_INVALID'))
+        size=int(lengths[0]);upload=self.path==management.IMPORT_PATH
+        try:
+            if upload:
+                if self.headers.get_content_type()!='application/octet-stream':raise ValueError('RFF_CONTENT_TYPE')
+                storage=self.headers.get_all('X-RFS-RFF-Storage',[]);key=self.headers.get_all('X-RFS-RFF-Key',[])
+                if len(storage)!=1 or len(key)>1:raise ValueError('RFF_STREAM_REQUEST_INVALID')
+                request=management.stream_spec({'action':'portable-import','size':size,'storage':storage[0],'key':key[0] if key else None})
+            else:
+                if self.headers.get_content_type()!='application/json' or not 0<size<=4096:raise ValueError('RFF_STREAM_REQUEST_INVALID')
+                raw=self.rfile.read(size);data=management.decode(raw)
+                if len(raw)!=size or not isinstance(data,dict) or set(data)!={'id','storage'}:raise ValueError('RFF_STREAM_REQUEST_INVALID')
+                request=management.stream_spec({'action':'portable-download',**data})
+        except (OSError,ValueError,TypeError,RecursionError):return self.reply(400,management.error('RFF_STREAM_REQUEST_INVALID'))
+        if not self.server.stream_slots.acquire(blocking=False):return self.reply(409,management.error('RFF_TRANSFER_BUSY'))
+        started=False;sent=False
+        try:
+            self.connection.settimeout(300)
+            with management.stream_connect(token,request) as conn,conn.makefile('rb') as src:
+                status,result=management.stream_reply(src)
+                if upload and status==100 and result=={'ready':True}:
+                    sent=True
+                    with conn.makefile('wb') as dst:management.stream_copy(self.rfile,dst,size)
+                    conn.shutdown(socket.SHUT_WR)
+                    status,result=management.stream_reply(src)
+                    return self.reply(status,result)
+                if not upload and status==200:
+                    total=result.get('size')
+                    if type(total) is not int or not 0<total<=2**53-1:raise ValueError('invalid size')
+                    self.send_response(200);self.send_header('Content-Type','application/octet-stream');self.send_header('Content-Length',str(total));self.send_header('Content-Disposition','attachment; filename="server-'+request['id']+'.rff"');self.send_header('Cache-Control','no-store');self.send_header('Connection','close');self.end_headers();started=True;self.close_connection=True
+                    management.stream_copy(src,self.wfile,total);return
+                if status not in (400,401,409,503):raise ValueError('invalid stream response')
+                return self.reply(status,result)
+        except (OSError,ValueError,TypeError):
+            if not started:return self.reply(504 if sent else 503,management.error('MANAGEMENT_OUTCOME_UNKNOWN' if sent else 'RFF_STREAM_UNAVAILABLE'))
+            self.close_connection=True
+        finally:self.server.stream_slots.release()
+
     def do_POST(self):
-        if self.path != management.PATH:
+        if self.path not in (management.PATH,management.DOWNLOAD_PATH,management.IMPORT_PATH):
             return self.reply(405, {'error':'METHOD_NOT_ALLOWED'})
         if not self.server.admit():
             return self.reply(429, management.error('RATE_LIMIT'))
         auth = self.headers.get_all('Authorization', [])
         if len(auth) != 1 or not auth[0].startswith('Bearer ') or not management.TOKEN.fullmatch(auth[0][7:]):
             return self.reply(401, management.error('MANAGEMENT_UNAUTHORIZED'))
+        if self.path != management.PATH:return self.archive_stream(auth[0][7:])
         lengths = self.headers.get_all('Content-Length', [])
         if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,5}', lengths[0]) or not 0 < int(lengths[0]) <= management.REQUEST_MAX:
             return self.reply(400, management.error('RPC_REQUEST_SIZE'))
