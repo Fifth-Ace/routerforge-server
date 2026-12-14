@@ -22,10 +22,61 @@ proxy_menu(){ printf 'MOCK_PROXY\n'; }
 rfs_menu
 printf 'CLEAN_EXIT\n'
 '''
+# Exercise actual manager.sh submenu functions without touching systemd, tokens,
+# installed programs, firewall or real configuration.
+OPERATIONAL=r'''
+set -Eeuo pipefail
+export TERM=xterm RFS_LANG=ru LC_ALL=C.UTF-8
+unset NO_COLOR
+source "$2/manager.sh"
+RFS_MON=off; RFS_MAN=off; RFS_FULL=off
+systemctl(){
+ local state
+ if [[ "$2" == routerforge-monitor.service ]]; then state=$RFS_MON; else state=$RFS_MAN; fi
+ if [[ "$state" == on ]]; then printf 'active\n'; else printf 'inactive\n'; return 3; fi
+}
+monitor(){
+ printf 'MOCK_MONITOR %s\n' "$*"
+ case "$1" in enable) RFS_MON=on;; disable) RFS_MON=off;; token) printf 'MOCK_ONE_TIME_TOKEN\n';; esac
+}
+management(){
+ case "$1" in
+ status) if [[ "$RFS_FULL" == on ]]; then printf 'FULL ACCESS: enabled\n'; else printf 'FULL ACCESS: disabled\n'; fi;;
+ enable) RFS_MAN=on; printf 'MOCK_MANAGEMENT_ENABLE\n';;
+ disable) RFS_MAN=off; RFS_FULL=off; printf 'MOCK_MANAGEMENT_DISABLE\n';;
+ full-enable) RFS_FULL=on; printf 'MOCK_FULL_ENABLE\n';;
+ full-disable) RFS_FULL=off; printf 'MOCK_FULL_DISABLE\n';;
+ rotate) printf 'MOCK_ROTATE_FAILED\n'; return 7;;
+ esac
+}
+backup(){ printf 'MOCK_BACKUP %s\n' "$*"; }
+proxy(){ printf 'MOCK_PROXY %s\n' "$*"; }
+rfs_update_probe(){ RFS_UPDATE_STATE=current; RFS_UPDATE_REMOTE_SHA=1234567890abcdef1234567890abcdef12345678; RFS_UPDATE_REMOTE_VERSION=1.1.0; }
+rfs_update_status_text(){ printf 'Версия актуальна'; }
+rfs_menu
+printf 'CLEAN_EXIT\n'
+'''
+CONTINUE_PROMPT='Enter — продолжить в этом меню...'
 class TUI(unittest.TestCase):
     def setUp(self):
+        self.fixture=None
+        if self._testMethodName.startswith('test_operational_'):
+            import tempfile, shutil
+            self.fixture=tempfile.TemporaryDirectory(prefix='rfs-tui-')
+            root=Path(self.fixture.name)
+            for name in ('ui.sh','locale.sh'):shutil.copyfile(UI.parent/name,root/name)
+            src=(UI.parent/'manager.sh').read_text(encoding='utf-8')
+            assert src.rstrip().endswith('main "$@"')
+            src=src.rstrip().removesuffix('main "$@"')
+            src=src.replace('APP_DIR=/opt/routerforge-server','APP_DIR="'+str(root)+'"',1)
+            src=src.replace('STATE_DIR=/var/lib/routerforge-server','STATE_DIR="'+str(root/'state')+'"',1)
+            (root/'manager.sh').write_text(src,encoding='utf-8')
+            report=root/'state/reports/sample';report.mkdir(parents=True)
+            (report/'summary.txt').write_text('MOCK_REPORT_CONTENT\n',encoding='utf-8')
         self.pid,self.fd=pty.fork();self.buf=b''
         if self.pid==0:
+            if self.fixture:
+                os.execlp('bash','bash','-c',OPERATIONAL,'fixture',str(UI),self.fixture.name)
             harness=HARNESS
             if self._testMethodName=='test_buffered_banner_color':
                 harness=harness.replace('export NO_COLOR=1 TERM=xterm','unset NO_COLOR\nexport TERM=xterm',1)
@@ -38,6 +89,7 @@ class TUI(unittest.TestCase):
         except OSError:pass
         try:os.waitpid(self.pid,0)
         except ChildProcessError:pass
+        if self.fixture:self.fixture.cleanup()
     def resize(self,r,c):fcntl.ioctl(self.fd,termios.TIOCSWINSZ,struct.pack('HHHH',r,c,0,0))
     def send(self,s):os.write(self.fd,s.encode())
     def wait_for(self,text,timeout=10):
@@ -56,6 +108,62 @@ class TUI(unittest.TestCase):
         data=self.wait_for(prompt,timeout)
         self.assertIn(CLEAR,data,'every frame must clear the full screen before rendering')
         return data.rsplit(CLEAR,1)[-1]
+    def submenu(self):
+        return self.wait_for(BACK_PROMPT)
+    def action(self,number,marker):
+        self.send(str(number)+'\n');self.wait_for(marker)
+        self.wait_for(CONTINUE_PROMPT);self.send('\n');return self.submenu()
+    def assert_toggle(self,data,number,label,enabled):
+        state='Включено' if enabled else 'Выключено'
+        color=b'\x1b[32m' if enabled else b'\x1b[90m'
+        self.assertIn(color+f' [{number}] {label} — {state}'.encode()+b'\x1b[0m',data)
+    def test_operational_api_toggles_and_token_pause(self):
+        self.send('1\n');self.frame();self.send('4\n');data=self.submenu()
+        for number,label in [(1,'Мониторинг'),(3,'Управление через API'),(5,'Полный доступ')]:self.assert_toggle(data,number,label,False)
+        self.assertNotIn(b'\nactive\r\n',data)
+        data=self.action(1,'MOCK_MONITOR enable');self.assert_toggle(data,1,'Мониторинг',True)
+        data=self.action(2,'MOCK_ONE_TIME_TOKEN');self.assert_toggle(data,1,'Мониторинг',True)
+        data=self.action(3,'MOCK_MANAGEMENT_ENABLE');self.assert_toggle(data,3,'Управление через API',True)
+        self.send('5\n');self.wait_for('[Y/n]: ');self.send('n\n');data=self.submenu();self.assert_toggle(data,5,'Полный доступ',False)
+        self.send('5\n');self.wait_for('[Y/n]: ');self.send('y\n');self.wait_for('MOCK_FULL_ENABLE');self.wait_for(CONTINUE_PROMPT);self.send('\n');data=self.submenu();self.assert_toggle(data,5,'Полный доступ',True)
+        data=self.action(4,'STATE: FAIL / RC=7');self.assert_toggle(data,3,'Управление через API',True)
+        data=self.action(5,'MOCK_FULL_DISABLE');self.assert_toggle(data,5,'Полный доступ',False)
+        data=self.action(3,'MOCK_MANAGEMENT_DISABLE');self.assert_toggle(data,3,'Управление через API',False)
+        data=self.action(1,'MOCK_MONITOR disable');self.assert_toggle(data,1,'Мониторинг',False)
+        self.send('0\n');data=self.frame();self.assertIn('Система и диагностика'.encode(),data)
+        self.send('0\n');self.frame(ROOT_PROMPT);self.send('0\n');self.wait_for('CLEAN_EXIT')
+    def test_operational_backup_proxy_reports_and_language(self):
+        self.send('2\n');self.frame();self.send('1\n');self.submenu()
+        data=self.action(2,'MOCK_BACKUP status');self.assertIn('Резервное копирование'.encode(),data)
+        data=self.action(3,'MOCK_BACKUP profiles');self.assertIn('Хранилища'.encode(),data)
+        self.send('0\n');self.frame();self.send('2\n');self.submenu()
+        data=self.action(1,'MOCK_PROXY inventory');self.assertIn('Reverse Proxy Manager'.encode(),data)
+        self.send('0\n');self.frame();self.send('0\n');self.frame(ROOT_PROMPT)
+        self.send('5\n');self.frame();self.send('3\n');self.submenu()
+        data=self.action(1,'MOCK_REPORT_CONTENT');self.assertIn(b'sample',data)
+        self.send('0\n');self.frame();self.send('0\n');self.frame(ROOT_PROMPT)
+        self.send('6\n');self.frame();self.send('1\n');self.submenu()
+        self.send('1\n');data=self.submenu();self.assertIn(b'\x1b[32m [1] '+ 'Русский'.encode(),data)
+        self.send('0\n');self.frame();self.send('0\n');self.frame(ROOT_PROMPT);self.send('0\n');self.wait_for('CLEAN_EXIT')
+    def test_apt_failure_never_reports_pass(self):
+        import subprocess
+        script=r'''
+set -Eeuo pipefail
+source <(sed '$d' "$1")
+root(){ :; }; ubuntu(){ :; }; confirm(){ :; }
+apt-get(){ printf 'MOCK_APT %s\n' "$*"; return 42; }
+rc=0; updates || rc=$?
+printf 'UPDATE_RC=%s\n' "$rc"
+apt-get(){ printf 'MOCK_APT %s\n' "$*"; if [[ "$1" == update ]]; then return 0; else return 42; fi; }
+rc=0; updates || rc=$?
+printf 'UPGRADE_RC=%s\n' "$rc"
+apt-get(){ :; }; updates
+'''
+        data=subprocess.check_output(['bash','-c',script,'fixture',str(UI.parent/'manager.sh')]).decode()
+        self.assertIn('UPDATE_RC=1',data)
+        self.assertIn('UPGRADE_RC=1',data)
+        self.assertEqual(data.count('APT: PASS'),1)
+        self.assertGreater(data.index('APT: PASS'),data.index('UPGRADE_RC=1'))
     def test_buffered_banner_color(self):
         frame=self.initial.rsplit(CLEAR,1)[-1]
         for color in (b'\x1b[1;96m',b'\x1b[96m',b'\x1b[36m',b'\x1b[90m'):

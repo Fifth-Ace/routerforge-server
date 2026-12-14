@@ -3,9 +3,9 @@
 # This file is sourced by manager.sh, not executed directly.
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
   RFS_RESET=$'\033[0m'; RFS_BOLD=$'\033[1m'; RFS_BLUE=$'\033[36m'
-  RFS_GREEN=$'\033[32m'; RFS_YELLOW=$'\033[33m'; RFS_DIM=$'\033[2m'
+  RFS_GREEN=$'\033[32m'; RFS_YELLOW=$'\033[33m'; RFS_DIM=$'\033[2m'; RFS_GRAY=$'\033[90m'
 else
-  RFS_RESET=; RFS_BOLD=; RFS_BLUE=; RFS_GREEN=; RFS_YELLOW=; RFS_DIM=
+  RFS_RESET=; RFS_BOLD=; RFS_BLUE=; RFS_GREEN=; RFS_YELLOW=; RFS_DIM=; RFS_GRAY=
 fi
 rfs_line(){ printf '%s\n' '──────────────────────────────────────────────────'; }
 rfs_title(){ printf '\n%s%s%s\n' "$RFS_BLUE" "$(rfs_t "$1")" "$RFS_RESET"; }
@@ -81,13 +81,16 @@ rfs_page_title(){
 }
 # Do not wrap: the primary label has priority; hints are optional in a narrow PTY.
 rfs_menu_cell(){
- local row=$1 limit=$2 key label hint prefix plain shade gray='' remaining suffix
+ local row=$1 limit=$2 state=${3:-} key label hint prefix plain shade gray='' remaining suffix
  IFS='|' read -r key label hint <<< "$row"
  label=$(rfs_t "$label")
  if [[ -z "$key" ]]; then prefix=''; shade=$RFS_BLUE; else prefix=" [$key] "; shade=$RFS_GREEN; [[ "$label" != *ICMP* ]] || shade=$RFS_YELLOW; fi
  plain="$prefix$label"
  if (( limit>0 && ${#plain}>limit )); then plain="${plain:0:limit-1}…"; fi
- if [[ -z "$key" || "$label" == *ICMP* ]]; then
+ case "$state" in
+   on) shade=$RFS_GREEN;; off) shade=${RFS_GRAY:-$RFS_DIM};; warning) shade=$RFS_YELLOW;;
+ esac
+ if [[ -n "$state" || -z "$key" || "$label" == *ICMP* ]]; then
    printf '%s%s%s' "$shade" "$plain" "$RFS_RESET"
  else
    printf '%s%s%s%s' "$shade" "${plain:0:${#prefix}}" "$RFS_RESET" "${plain:${#prefix}}"
@@ -107,7 +110,50 @@ rfs_menu_cell(){
 rfs_submenu_option(){
  local limit=0
  if [[ -t 0 && -t 1 ]]; then rfs_geometry; limit=$((RFS_COLS>1?RFS_COLS-1:1)); fi
- rfs_menu_cell "$1" "$limit"; printf '\n'
+ rfs_menu_cell "$1" "$limit" "${2:-}"; printf '\n'
+}
+# Common operational submenu: redraw only between actions, never while a
+# wizard, live job or one-time credential is being displayed.
+rfs_submenu_start(){
+ local title=$1
+ rfs_geometry
+ rfs_redraw
+ if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then
+   # Reserve space for the actual options and input on shorter terminals.
+   local RFS_ROWS=$RFS_ROWS
+   if (( RFS_ROWS >= 26 && RFS_ROWS < 36 )); then RFS_ROWS=25; fi
+   rfs_menu_header
+ fi
+ rfs_title "$title"
+}
+rfs_submenu_read(){
+ printf '%s' "$(rfs_t 'Выбор [0 / Enter — назад]: ')"
+ IFS= read -r RFS_SUBMENU_CHOICE
+}
+rfs_submenu_continue(){
+ if [[ -t 0 ]]; then
+   printf '\n%s' "$(rfs_t 'Enter — продолжить в этом меню...')"
+   IFS= read -r _ || true
+ fi
+}
+rfs_action(){
+ local rc=0
+ "$@" || rc=$?
+ if (( rc != 0 )); then info "STATE: FAIL / RC=$rc"; fi
+}
+rfs_submenu_action(){
+ printf '\n'
+ rfs_action "$@"
+ rfs_submenu_continue
+}
+rfs_toggle_option(){
+ local n=$1 label=$2 state=$3 hint
+ case "$state" in
+   on) hint='нажмите для выключения'; label="$(rfs_t "$label") — $(rfs_t 'Включено')";;
+   off) hint='нажмите для включения'; label="$(rfs_t "$label") — $(rfs_t 'Выключено')";;
+   *) hint='нажмите для повторной активации'; label="$(rfs_t "$label") — $(rfs_t 'Требует внимания')"; state=warning;;
+ esac
+ rfs_submenu_option "$n|$label|$hint" "$state"
 }
 # Header geometry is independent of page. Update status is never omitted merely
 # because of width; a shorter status precedes the menu in a narrow terminal.
@@ -276,10 +322,10 @@ rfs_menu(){
    rfs_redraw
    rfs_menu_header
    case "$choice" in
-    1) status || true;; 2) updates || true;; 3) ssh_prepare || true;;
-    4) ufw_status || true;; 5) ufw_ssh || true;; 6) ufw_icmp || true;;
-    7) scanner_install || true;; 8) scanner_run || true;; 9) reports || true;;
-    16) scanner_geoip_install || true;;
+    1) rfs_action status;; 2) rfs_action updates;; 3) rfs_action ssh_prepare;;
+    4) rfs_action ufw_status;; 5) rfs_action ufw_ssh;; 6) rfs_action ufw_icmp;;
+    7) rfs_action scanner_install;; 8) rfs_action scanner_run;; 9) reports || info "STATE: FAIL / RC=$?";;
+    16) rfs_action scanner_geoip_install;;
     10)
       before_revision=$(cat "$APP_DIR/revision" 2>/dev/null || printf 'unknown')
       if self_update; then
@@ -294,18 +340,18 @@ rfs_menu(){
       fi
       ;;
     15) rfs_update_refresh 1; rfs_update_display;;
-    17) rfs_language_menu || true;;
-    18) monitor_menu || true;;
-    19) proxy_menu || true;;
-    20) backup_menu || true;;
-    21) apt_refresh || true;;
-    11) rfs_install_third_party 3x-ui || true;;
-    12) rfs_install_third_party lucx-ui || true;;
-    13) rfs_install_third_party rkn-guard || true;;
-    14) rfs_install_third_party mtproxyl || true;;
+    17) rfs_language_menu || info "STATE: FAIL / RC=$?";;
+    18) monitor_menu || info "STATE: FAIL / RC=$?";;
+    19) proxy_menu || info "STATE: FAIL / RC=$?";;
+    20) backup_menu || info "STATE: FAIL / RC=$?";;
+    21) rfs_action apt_refresh;;
+    11) rfs_action rfs_install_third_party 3x-ui;;
+    12) rfs_action rfs_install_third_party lucx-ui;;
+    13) rfs_action rfs_install_third_party rkn-guard;;
+    14) rfs_action rfs_install_third_party mtproxyl;;
     *) info 'Неизвестный пункт';;
    esac
-   rfs_pause
+   case "$choice" in 9|17|18|19|20) ;; *) rfs_pause;; esac
   done
   # Return a distinct status after alternate-screen EXIT cleanup.
   # Parent shell execs fresh code instead of reusing previously sourced functions.

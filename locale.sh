@@ -193,33 +193,27 @@ rfs_t(){
  fi
 }
 rfs_language_menu(){
- local answer temp
- if declare -F rfs_submenu_option >/dev/null; then
- rfs_submenu_option '1|Русский|язык интерфейса'
- rfs_submenu_option '2|English|язык интерфейса'
- rfs_submenu_option '0|Назад'
- else
-   printf '
-[1] Русский
-[2] English
-[0] %s
-' "$(rfs_t 'Назад')"
- fi
- read -r -p "$(rfs_t 'Выберите язык [1 — Русский, 2 — English, 0 — назад]: ')" answer || return 0
- case "${answer:-0}" in
-  1) answer=ru ;; 2) answer=en ;; 0) return 0 ;; *) return 1 ;;
- esac
- if (( EUID != 0 )); then printf 'Root privileges required to save language
-' >&2; return 1; fi
- temp=$(mktemp "${APP_DIR:-/opt/routerforge-server}/.language.XXXXXX") || return 1
- printf '%s
-' "$answer" > "$temp"
- chmod 0644 "$temp"
- mv -f -- "$temp" "${APP_DIR:-/opt/routerforge-server}/language"
- RFS_LANG=$answer
- export RFS_LANG
- printf '%s: %s
-' "$(rfs_t 'Язык интерфейса установлен')" "$answer"
+ local answer temp ru_state en_state
+ while :; do
+  rfs_submenu_start 'Язык / Language'
+  ru_state=off; en_state=off
+  if [[ "$RFS_LANG" == ru ]]; then ru_state=on; else en_state=on; fi
+  rfs_submenu_option '1|Русский|язык интерфейса' "$ru_state"
+  rfs_submenu_option '2|English|язык интерфейса' "$en_state"
+  rfs_submenu_option '0|Назад'
+  rfs_submenu_read || return 0; answer=$RFS_SUBMENU_CHOICE
+  case "${answer:-0}" in
+   1) answer=ru;; 2) answer=en;; 0) return 0;; *) rfs_submenu_action info 'Неизвестный пункт'; continue;;
+  esac
+  [[ "$answer" != "$RFS_LANG" ]] || continue
+  if (( EUID != 0 )); then rfs_submenu_action die 'Root privileges required to save language'; continue; fi
+  temp=$(mktemp "${APP_DIR:-/opt/routerforge-server}/.language.XXXXXX") || { rfs_submenu_action die 'Cannot save language'; continue; }
+  if printf '%s\n' "$answer" > "$temp" && chmod 0644 "$temp" && mv -f -- "$temp" "${APP_DIR:-/opt/routerforge-server}/language"; then
+   RFS_LANG=$answer; export RFS_LANG
+  else
+   rm -f -- "$temp"; rfs_submenu_action die 'Cannot save language'
+  fi
+ done
 }
 
 RFS_EN['API мониторинга']='Monitoring API'
@@ -311,3 +305,23 @@ RFS_EN['Выключить полный доступ']='Disable full access'
 RFS_EN['терминал root и файлы через API']='Root terminal and files via API'
 RFS_EN['бэкапы и управление сохранятся']='Backup and management stay available'
 RFS_EN['Разрешить текущему токену управления полный root-доступ?']='Allow full root access to the current management token?'
+
+# Unified operational submenu labels.
+RFS_EN['Enter — продолжить в этом меню...']='Enter — continue in this menu...'
+RFS_EN['Мониторинг']='Monitoring'
+RFS_EN['Управление через API']='API management'
+RFS_EN['Полный доступ']='Full access'
+RFS_EN['Включено']='Enabled'
+RFS_EN['Выключено']='Disabled'
+RFS_EN['Требует внимания']='Needs attention'
+RFS_EN['нажмите для выключения']='select to disable'
+RFS_EN['нажмите для включения']='select to enable'
+RFS_EN['нажмите для повторной активации']='select to retry activation'
+RFS_EN['Управление настроено, но API недоступен без мониторинга.']='Management is configured, but the API requires monitoring.'
+RFS_EN['Сначала включите мониторинг.']='Enable monitoring first.'
+RFS_EN['Сначала включите мониторинг и управление.']='Enable monitoring and management first.'
+RFS_EN['Restic установлен']='Restic installed'
+RFS_EN['проверить версию']='check version'
+RFS_EN['Поддержка SMB / NFS установлена']='SMB / NFS support installed'
+RFS_EN['проверить зависимости']='check dependencies'
+RFS_EN['Отчёты']='Reports'

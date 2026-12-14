@@ -162,10 +162,10 @@ grep -q 'Установить / обновить базу GeoIP' ui.sh
 mkdir -p "$D/report-fixture/reports/20261121T155654Z-81-29-155-200"
 printf 'selected_ip=81.29.155.200\n' > "$D/report-fixture/reports/20261121T155654Z-81-29-155-200/scope.txt"
 printf 'RETAINED: 14 / LETS_ENCRYPT_EXCLUDED: 20\n' > "$D/report-fixture/reports/20261121T155654Z-81-29-155-200/summary.txt"
-result=$(printf '1\n' | bash -c 'source "$1"; STATE_DIR="$2"; reports' _ "$D/manager-lib.sh" "$D/report-fixture")
+result=$(printf '1\n' | bash -c 'source "$1"; source ./ui.sh; STATE_DIR="$2"; reports' _ "$D/manager-lib.sh" "$D/report-fixture")
 grep -q 'RETAINED: 14' <<< "$result"
 grep -q '81.29.155.200' <<< "$result"
-result=$(printf '0\n' | bash -c 'source "$1"; STATE_DIR="$2"; reports' _ "$D/manager-lib.sh" "$D/report-fixture")
+result=$(printf '0\n' | bash -c 'source "$1"; source ./ui.sh; STATE_DIR="$2"; reports' _ "$D/manager-lib.sh" "$D/report-fixture")
 ! grep -q 'RETAINED: 14' <<< "$result"
 log="$D/mockscanner.log"
 printf '%s\n' 'time=2026-11-21T15:57:55.452Z level=INFO msg="Connected to target" feasible=true ip=81.29.155.174 cert-domain=example.org cert-issuer="Lets Encrypt"' > "$log"

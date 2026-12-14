@@ -117,64 +117,110 @@ backup_connect_nas(){
  backup "${args[@]}"
 }
 backup_menu(){
- rfs_heading 'Резервное копирование'
- rfs_submenu_option '1|Установить / проверить Restic|движок резервирования'
- rfs_submenu_option '2|Статус резервирования|состояние движка'
- rfs_submenu_option '3|Хранилища|профили репозиториев'
- rfs_submenu_option '4|Команды Backup Center|справка CLI'
- rfs_submenu_option '5|Установить поддержку SMB / NFS|сетевые зависимости'
- rfs_submenu_option '6|Подключить NAS|новый сетевой профиль'
- rfs_submenu_option '7|Задания резервирования|список заданий'
- rfs_submenu_option '8|Запустить задание|резервирование с прогрессом'
- rfs_submenu_option '9|Снимки хранилища|доступные копии'
- rfs_submenu_option '10|Восстановить снимок|извлечение файлов'
- rfs_submenu_option '0|Назад'
- local choice name snapshot; read -r choice || return 0
- case "$choice" in
-   1) backup_install;; 2) backup status;; 3) backup profiles;; 4) backup --help;;
-   5) backup_install_nas;; 6) backup_connect_nas;; 7) backup tasks;;
-   8) read -r -p "$(rfs_t 'Имя задания: ')" name || return 1; backup task-run "$name" --watch;;
-   9) read -r -p "$(rfs_t 'Имя профиля: ')" name || return 1; backup snapshots "$name";;
-   10) read -r -p "$(rfs_t 'Имя профиля: ')" name || return 1; read -r -p 'Snapshot SHA256: ' snapshot || return 1; confirm 'Извлечь снимок в отдельный каталог?' || return 0; backup start-restore "$name" "$snapshot" --watch;;
-   0|'') return 0;; *) return 2;;
- esac
+ local choice name snapshot
+ while :; do
+  rfs_submenu_start 'Резервное копирование'
+  if command -v restic >/dev/null 2>&1; then
+   rfs_submenu_option '1|Restic установлен|проверить версию' on
+  else
+   rfs_submenu_option '1|Установить / проверить Restic|движок резервирования' off
+  fi
+  rfs_submenu_option '2|Статус резервирования|состояние движка'
+  rfs_submenu_option '3|Хранилища|профили репозиториев'
+  rfs_submenu_option '4|Команды Backup Center|справка CLI'
+  if [[ -x /usr/sbin/mount.cifs && -x /usr/sbin/mount.nfs ]]; then
+   rfs_submenu_option '5|Поддержка SMB / NFS установлена|проверить зависимости' on
+  else
+   rfs_submenu_option '5|Установить поддержку SMB / NFS|сетевые зависимости' off
+  fi
+  rfs_submenu_option '6|Подключить NAS|новый сетевой профиль'
+  rfs_submenu_option '7|Задания резервирования|список заданий'
+  rfs_submenu_option '8|Запустить задание|резервирование с прогрессом'
+  rfs_submenu_option '9|Снимки хранилища|доступные копии'
+  rfs_submenu_option '10|Восстановить снимок|извлечение файлов'
+  rfs_submenu_option '0|Назад'
+  rfs_submenu_read || return 0; choice=$RFS_SUBMENU_CHOICE
+  case "$choice" in
+   1) rfs_submenu_action backup_install;; 2) rfs_submenu_action backup status;;
+   3) rfs_submenu_action backup profiles;; 4) rfs_submenu_action backup --help;;
+   5) rfs_submenu_action backup_install_nas;; 6) rfs_submenu_action backup_connect_nas;;
+   7) rfs_submenu_action backup tasks;;
+   8) read -r -p "$(rfs_t 'Имя задания: ')" name || continue; [[ -n "$name" ]] && rfs_submenu_action backup task-run "$name" --watch;;
+   9) read -r -p "$(rfs_t 'Имя профиля: ')" name || continue; [[ -n "$name" ]] && rfs_submenu_action backup snapshots "$name";;
+   10) read -r -p "$(rfs_t 'Имя профиля: ')" name || continue; [[ -n "$name" ]] || continue; read -r -p 'Snapshot SHA256: ' snapshot || continue; [[ -n "$snapshot" ]] || continue; if confirm 'Извлечь снимок в отдельный каталог?'; then rfs_submenu_action backup start-restore "$name" "$snapshot" --watch; fi;;
+   0|'') return 0;; *) rfs_submenu_action info 'Неизвестный пункт';;
+  esac
+ done
 }
 
 proxy_menu(){
- printf '%s\n' 'Reverse Proxy Manager'
- rfs_submenu_option '1|Инвентаризация (только чтение)|установленные прокси'
- rfs_submenu_option '2|Мастер конфигурации Nginx|предпросмотр'
- rfs_submenu_option '3|Управляемые профили|список конфигураций'
- rfs_submenu_option '4|Мастер управляемого профиля|создание и изменение'
- rfs_submenu_option '5|Команды управления конфигурацией|справка CLI'
- rfs_submenu_option '0|Назад'
  local choice
- read -r choice || return 0
- case "$choice" in 1) proxy inventory;; 2) proxy wizard;; 3) proxy managed list;; 4) proxy managed wizard;; 5) proxy managed --help;; 0|'') return 0;; *) return 2;; esac
+ while :; do
+  rfs_submenu_start 'Reverse Proxy Manager'
+  rfs_submenu_option '1|Инвентаризация (только чтение)|установленные прокси'
+  rfs_submenu_option '2|Мастер конфигурации Nginx|предпросмотр'
+  rfs_submenu_option '3|Управляемые профили|список конфигураций'
+  rfs_submenu_option '4|Мастер управляемого профиля|создание и изменение'
+  rfs_submenu_option '5|Команды управления конфигурацией|справка CLI'
+  rfs_submenu_option '0|Назад'
+  rfs_submenu_read || return 0; choice=$RFS_SUBMENU_CHOICE
+  case "$choice" in
+   1) rfs_submenu_action proxy inventory;; 2) rfs_submenu_action proxy wizard;;
+   3) rfs_submenu_action proxy managed list;; 4) rfs_submenu_action proxy managed wizard;;
+   5) rfs_submenu_action proxy managed --help;; 0|'') return 0;;
+   *) rfs_submenu_action info 'Неизвестный пункт';;
+  esac
+ done
+}
+# Read the actual unit state instead of caching the last selected action.
+rfs_unit_state(){
+ local state
+ state=$(systemctl is-active "$1" 2>/dev/null) || true
+ case "$state" in active) printf on;; inactive|unknown) printf off;; *) printf warning;; esac
+}
+rfs_api_states(){
+ local unit state on=0 off=0 status
+ RFS_MONITOR_STATE=$(rfs_unit_state routerforge-monitor.service)
+ for unit in routerforge-management.socket routerforge-management-stream.socket routerforge-management-native.socket; do
+  state=$(rfs_unit_state "$unit")
+  case "$state" in on) on=$((on+1));; off) off=$((off+1));; esac
+ done
+ RFS_MANAGEMENT_STATE=warning
+ if (( on == 3 )); then RFS_MANAGEMENT_STATE=on; elif (( off == 3 )); then RFS_MANAGEMENT_STATE=off; fi
+ RFS_FULL_STATE=warning
+ status=$(management status 2>/dev/null) || status=''
+ case "$status" in *'FULL ACCESS: enabled'*) RFS_FULL_STATE=on;; *'FULL ACCESS: disabled'*) RFS_FULL_STATE=off;; esac
 }
 monitor_menu(){
- monitor status || true
- management status || true
- rfs_submenu_option '1|Включить мониторинг|запуск мониторинга'
- rfs_submenu_option '2|Выключить мониторинг|остановка мониторинга'
- rfs_submenu_option '3|Сменить токен мониторинга|новые учётные данные'
- rfs_submenu_option '4|Включить управление|резервное копирование через API'
- rfs_submenu_option '5|Выключить управление|мониторинг сохранится'
- rfs_submenu_option '6|Сменить токен управления|новые учётные данные'
- rfs_submenu_option '7|Включить полный доступ|терминал root и файлы через API'
- rfs_submenu_option '8|Выключить полный доступ|бэкапы и управление сохранятся'
- rfs_submenu_option '0|Назад'
- local choice
- read -r choice || return 0
- case "$choice" in
-  1) monitor enable;; 2) monitor disable;; 3) monitor token rotate;;
-  4) confirm 'Включить управление резервными копиями через API?' && management enable;;
-  5) management disable;; 6) management rotate;;
-  7) confirm 'Разрешить текущему токену управления полный root-доступ?' && management full-enable;;
-  8) management full-disable;; 0|'') return 0;; *) return 2;;
- esac
+ local choice RFS_MONITOR_STATE RFS_MANAGEMENT_STATE RFS_FULL_STATE
+ while :; do
+  rfs_submenu_start 'API RouterForge'
+  rfs_api_states
+  rfs_toggle_option 1 'Мониторинг' "$RFS_MONITOR_STATE"
+  rfs_submenu_option '2|Сменить токен мониторинга|новые учётные данные'
+  rfs_toggle_option 3 'Управление через API' "$RFS_MANAGEMENT_STATE"
+  rfs_submenu_option '4|Сменить токен управления|новые учётные данные'
+  rfs_toggle_option 5 'Полный доступ' "$RFS_FULL_STATE"
+  if [[ "$RFS_MONITOR_STATE" != on && "$RFS_MANAGEMENT_STATE" == on ]]; then
+   info 'Управление настроено, но API недоступен без мониторинга.'
+  fi
+  rfs_submenu_option '0|Назад'
+  rfs_submenu_read || return 0; choice=$RFS_SUBMENU_CHOICE
+  case "$choice" in
+   1) if [[ "$RFS_MONITOR_STATE" == on ]]; then rfs_submenu_action monitor disable; else rfs_submenu_action monitor enable; fi;;
+   2) rfs_submenu_action monitor token rotate;;
+   3) if [[ "$RFS_MANAGEMENT_STATE" == on ]]; then rfs_submenu_action management disable
+      elif [[ "$RFS_MONITOR_STATE" != on ]]; then rfs_submenu_action info 'Сначала включите мониторинг.'
+      else rfs_submenu_action management enable; fi;;
+   4) rfs_submenu_action management rotate;;
+   5) if [[ "$RFS_FULL_STATE" == on ]]; then rfs_submenu_action management full-disable
+      elif [[ "$RFS_MANAGEMENT_STATE" != on || "$RFS_MONITOR_STATE" != on ]]; then rfs_submenu_action info 'Сначала включите мониторинг и управление.'
+      elif confirm 'Разрешить текущему токену управления полный root-доступ?'; then rfs_submenu_action management full-enable; fi;;
+   0|'') return 0;; *) rfs_submenu_action info 'Неизвестный пункт';;
+  esac
+ done
 }
-updates(){ root || return 1; ubuntu || return 1; rfs_heading 'PRECHECK / APT'; confirm 'Выполнить apt update + upgrade без вопросов?' || { info 'CANCELLED'; return; }; export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l; apt-get update && apt-get -y -o Dpkg::Options::=--force-confold upgrade; rfs_heading RESULT; info 'APT: PASS'; }
+updates(){ root || return 1; ubuntu || return 1; rfs_heading 'PRECHECK / APT'; confirm 'Выполнить apt update + upgrade без вопросов?' || { info 'CANCELLED'; return; }; export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l; apt-get update || return 1; apt-get -y -o Dpkg::Options::=--force-confold upgrade || return 1; rfs_heading RESULT; info 'APT: PASS'; }
 ssh_prepare(){
  root || return 1
  command -v /usr/sbin/sshd >/dev/null 2>&1 || [[ -x /usr/sbin/sshd ]] || { die 'sshd missing'; return 1; }
@@ -650,22 +696,25 @@ self_update(){
  bash "$APP_DIR/bootstrap.sh" --update "--channel=$channel"
 }
 reports(){
- rfs_heading 'REPORTS / READ ONLY'
+ while :; do
+  rfs_submenu_start 'Отчёты'
  local -a names=()
  local i choice selected rootpath
- [[ -d "$STATE_DIR/reports" ]] || { info 'Отчётов пока нет'; return 0; }
- mapfile -t names < <(find "$STATE_DIR/reports" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | /usr/bin/head -n 20)
- ((${#names[@]})) || { info 'Отчётов пока нет'; return 0; }
+ if [[ -d "$STATE_DIR/reports" ]]; then
+  mapfile -t names < <(find "$STATE_DIR/reports" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r | /usr/bin/head -n 20)
+ fi
+ if ((${#names[@]} == 0)); then info 'Отчётов пока нет'; fi
  for ((i=0;i<${#names[@]};i++)); do
-   printf ' [%2d] %s\n' "$((i+1))" "${names[i]}"
+   rfs_submenu_option "$((i+1))|${names[i]}"
  done
- read -r -p "$(rfs_t 'Номер отчёта [0 — назад]: ')" choice || return 0
+ rfs_submenu_option '0|Назад'
+ rfs_submenu_read || return 0; choice=$RFS_SUBMENU_CHOICE
  choice=${choice:-0}
  [[ "$choice" == 0 ]] && return 0
- [[ "$choice" =~ ^[0-9]{1,2}$ ]] && ((10#$choice>=1 && 10#$choice<=${#names[@]})) || { info 'Неверный номер отчёта'; return 1; }
+ [[ "$choice" =~ ^[0-9]{1,2}$ ]] && ((10#$choice>=1 && 10#$choice<=${#names[@]})) || { rfs_submenu_action info 'Неверный номер отчёта'; continue; }
  selected=${names[10#$choice-1]}
  rootpath="$STATE_DIR/reports/$selected"
- [[ -d "$rootpath" && ! -L "$rootpath" ]] || { die 'Report directory unavailable'; return 1; }
+ [[ -d "$rootpath" && ! -L "$rootpath" ]] || { rfs_submenu_action die 'Report directory unavailable'; continue; }
  rfs_heading "REPORT / $selected"
  if [[ -f "$rootpath/scope.txt" && ! -L "$rootpath/scope.txt" ]]; then
    info "=== $(rfs_t 'ПАРАМЕТРЫ СКАНИРОВАНИЯ') ==="
@@ -682,6 +731,8 @@ reports(){
    grep -E 'Scanning completed|level=(WARN|ERROR)' "$rootpath/scanner.log" | tail -n 5 || true
  fi
  info "REPORT_PATH: $rootpath"
+ rfs_submenu_continue || return 0
+ done
 }
 
 menu(){
