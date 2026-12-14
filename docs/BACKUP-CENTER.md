@@ -155,3 +155,12 @@ and verification semantics, task scheduling and rotation policy are unchanged.
 A rotation cleanup failure is a warning, not a failure of the newly verified copy.
 Do not restart an active backup just to update the progress display; older workers
 continue to emit their original phase log messages without the new counters.
+
+
+### Storage and task lifecycle (DEV)
+
+- A managed direct-RFF SFTP profile can be edited in place using `profile-update`; the internal ID and linked tasks are retained. The display label is independent of the ID. An empty replacement password/key retains the existing credential only if the endpoint, account, authentication method and host key are unchanged. Existing secrets are never returned by RPC. The replacement is tested for directory access and write permission before an atomic directory exchange.
+- A changed destination has a separate rotation scope. Historical rotation records remain bound to the old destination, including its SFTP host fingerprint; old archives are not moved or deleted. Reattach the old destination to browse its archives.
+- `profile-check` tests RFF storage access and the ability to create and remove a private probe directory. `profile-enable` pauses/resumes backup tasks linked to a profile without removing the stored credentials or archives. `profile-label` changes the display name for any profile. `profile-remove` disconnects managed RFF SFTP profiles only when no task references remain; it removes local connection metadata, not files on the NAS. Other backend-specific endpoint/credential edits and detach are not yet implemented.
+- `task-enable` controls both scheduled and manual starts. `task-delete` removes the task definition only, retaining historical runs, archive ownership/rotation metadata and existing copies. The scheduler skips paused tasks and paused storage. Lifecycle mutations use the existing engine lock and reject queued/running work.
+- RouterForge uses one server navigation strip; the selected server, section, backup sub-section and archive storage are represented in the URL. No credentials or shell contents are stored in navigation state. Browser reload can reopen the selected tool; a live terminal/file session itself is not resumed across reload.

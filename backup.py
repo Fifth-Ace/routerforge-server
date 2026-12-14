@@ -380,6 +380,7 @@ def task_save(e, raw):
     result = {'id':name,'profile':raw['profile'],'mode':mode,'paths':paths,'sqlite':dbs,'postgresql':pg,'mysql':my,'schedule':schedule,'retention':retention}
     selection = ('profile','mode','paths','sqlite','postgresql','mysql')
     same = old and old.get('format','restic')==fmt and all(old.get(k) == result[k] for k in selection)
+    if old and 'enabled' in old: result['enabled']=old['enabled']
     result['identity'] = old['identity'] if same else uuid.uuid4().hex
     result['schedule_since'] = old['schedule_since'] if same and old['schedule'] == schedule else time.time()
     if fmt=='rff':
@@ -658,7 +659,11 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
                 need(run_status(e,r['id'])['state'] in TERMINAL, 'BACKUP_ENGINE_BUSY')
         t = task_get(e,name) if operation=='backup' else None
         profile = t['profile'] if t else name
-        spec = e.profile(profile); e.destination(spec)
+        spec = e.profile(profile)
+        if t:
+            need(t.get('enabled',True),'TASK_PAUSED')
+            need(spec.get('enabled',True),'STORAGE_PAUSED')
+        e.destination(spec)
         if t and t.get('format')=='rff':rff_dependencies()
         else:
             need(not direct_profile(spec),'RESTIC_REPOSITORY_REQUIRED')
@@ -745,7 +750,7 @@ def tick(e):
     if e.busy(): return {'state':'busy'}
     history=runs(e); now=time.time()
     for t in tasks(e):
-        if t['schedule']=='manual': continue
+        if t['schedule']=='manual' or not t.get('enabled',True) or not e.profile(t['profile']).get('enabled',True): continue
         last=max([t['schedule_since']]+[r['created_epoch'] for r in history if r['scheduled'] and r['task'] and r['task']['identity']==t['identity']])
         if now-last>=INTERVAL[t['schedule']]: return start(e,'backup',t['id'],scheduled=True)
     return {'state':'idle'}
@@ -1095,6 +1100,122 @@ def profile_add_rpc(e, spec):
             return e.add(name,repo,mount,pw,init,backend,file)
 
 
+def storage_target(e, storage):
+    if storage=='server': return 'server'
+    spec=e.profile(storage[4:])
+    # Fingerprint binds a managed SFTP destination even if a DNS name is reused.
+    return json.dumps([spec['repository'],spec.get('mount'),(spec.get('sftp') or {}).get('fingerprint')],separators=(',',':'))
+
+
+def bind_old_rotation(e, name):
+    storage='nas:'+name;target=storage_target(e,storage)
+    for path in (e.root/'rff-rotation').glob('*.json'):
+        if not RFF_ID.fullmatch(path.stem):continue
+        rows=read_json(path,limit=16*1024*1024,private=True);changed=False
+        for row in rows:
+            if row['storage']==storage and 'target' not in row:
+                row['target']=target;changed=True
+        if changed:atomic_json(path,rows)
+
+
+def lifecycle_idle(e):
+    for r in runs(e):
+        if r['state'] not in TERMINAL:
+            need(run_status(e,r['id'])['state'] in TERMINAL,'BACKUP_ENGINE_BUSY')
+
+
+def lifecycle_label(value):
+    need(isinstance(value,str) and 0<len(value.strip())<=80 and all(ord(c)>=32 and ord(c)!=127 for c in value),'INVALID_STORAGE_LABEL')
+    return value.strip()
+
+
+def sftp_profile_update(e, spec):
+    need(isinstance(spec,dict) and set(spec)=={'id','label','repository','initialize','credentials'},'INVALID_PROFILE_FIELDS')
+    name=spec['id'];old=e.profile(name)
+    need(direct_profile(old) and old.get('backend')=='sftp' and old.get('sftp'),'PROFILE_EDIT_UNSUPPORTED')
+    label=lifecycle_label(spec['label']);path=sftp_path(spec['repository']);need(type(spec['initialize']) is bool,'INVALID_PROFILE_SPEC')
+    c=spec['credentials'];need(isinstance(c,dict) and set(c)=={'host','port','username','auth','secret','fingerprint'},'SFTP_CREDENTIALS_INVALID')
+    c=dict(c);previous=old['sftp'];p=e.profile_path(name)
+    if c['secret']=='':
+        # Never reuse a stored credential on a changed server, account, auth method or host key.
+        need(all(c[k]==previous[k] for k in ('host','port','username','auth','fingerprint')),'SFTP_NEW_CREDENTIAL_REQUIRED')
+        c['secret']=read_sftp_secret(p,previous['auth'])
+    *_,alias=sftp_credentials(c);repo='sftp:'+alias+':'+path
+    need(not any(x['id']!=name and x['repository']==repo for x in e.list_profiles()),'REPOSITORY_ALREADY_REGISTERED')
+    # Build and test a private replacement beside the live profile. Do not edit the existing files in place.
+    with tempfile.TemporaryDirectory(prefix='.profile-edit-',dir=e.profiles) as temp:
+        stage=Path(temp);alias,meta=sftp_configure(stage,c)
+        try:sftp_batch(stage,alias,['cd '+path,'ls -1a'])
+        except Failure as exc:
+            if not spec['initialize'] or str(exc)!='SFTP_DIRECTORY_NOT_FOUND':raise
+            sftp_mkdir_parents(stage,alias,path);sftp_batch(stage,alias,['cd '+path,'ls -1a'])
+        sftp_write_probe(stage,alias,path)
+        record=dict(old,label=label,repository=repo,sftp=meta)
+        atomic_json(stage/'profile.json',record)
+        config=stage/'sftp-config';content=config.read_text(encoding='utf-8')
+        config.write_text(content.replace(str(stage)+'/',str(p)+'/'),encoding='utf-8')
+        # Tag previous rotation entries before switching the path. On a failed switch they remain valid for the old target.
+        bind_old_rotation(e,name)
+        # Linux atomic directory exchange avoids a window with no profile or mixed credentials.
+        import ctypes
+        libc=ctypes.CDLL(None,use_errno=True)
+        exchange=libc.renameat2;exchange.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint];exchange.restype=ctypes.c_int
+        if exchange(-100,os.fsencode(stage),-100,os.fsencode(p),2)!=0:
+            code=ctypes.get_errno();raise OSError(code,os.strerror(code))
+        # temp now contains the superseded local configuration, removed by the context manager.
+    return record
+
+
+def read_sftp_secret(p,auth):
+    need(auth in ('password','key'),'SFTP_CREDENTIALS_INVALID')
+    path=p/('sftp-password' if auth=='password' else 'sftp-key')
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'r',encoding='utf-8') as f:
+        st=os.fstat(f.fileno());need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode&0o077==0 and st.st_size<=16001,'SFTP_CREDENTIALS_INVALID')
+        return f.read().rstrip('\n')
+
+
+def sftp_write_probe(p,alias,path):
+    probe=path+'/.rfs-probe-'+uuid.uuid4().hex
+    sftp_batch(p,alias,['mkdir '+probe,'rmdir '+probe])
+
+
+def lifecycle_rpc(e,req):
+    action=req['action']
+    fields={'profile-update':{'spec'},'profile-label':{'id','label'},'profile-enable':{'id','enabled'},'profile-remove':{'id'},'profile-check':{'id'},'task-enable':{'id','enabled'},'task-delete':{'id'}}
+    need(set(req)==fields[action]|{'action'},'INVALID_RPC_ACTION_OR_FIELDS')
+    with e.lock():
+        lifecycle_idle(e)
+        if action=='profile-update':return sftp_profile_update(e,req['spec'])
+        name=req['id'];need(isinstance(name,str) and ID.fullmatch(name),'INVALID_LIFECYCLE_ID')
+        if action.startswith('task-'):
+            task=task_get(e,name);path=task_path(e,name)
+            if action=='task-delete':
+                path.unlink();return {'id':name,'deleted':True}
+            need(type(req['enabled']) is bool,'INVALID_ENABLED_STATE')
+            task['enabled']=req['enabled'];atomic_json(path,task);return task
+        profile=e.profile(name);p=e.profile_path(name)
+        if action=='profile-check':
+            need(direct_profile(profile),'PROFILE_CHECK_UNSUPPORTED')
+            remote=remote_rff(e,'nas:'+name)
+            if remote:
+                folder,alias,path=remote;sftp_batch(folder,alias,['cd '+path]);sftp_write_probe(folder,alias,path)
+            else:
+                with tempfile.TemporaryDirectory(prefix='.rfs-probe-',dir=rff_catalog(e,'nas:'+name)):pass
+            return {'id':name,'checked':True}
+        if action=='profile-remove':
+            need(direct_profile(profile) and profile.get('backend')=='sftp' and profile.get('sftp'),'PROFILE_REMOVE_UNSUPPORTED')
+            need(not any(t['profile']==name for t in tasks(e)),'STORAGE_USED_BY_TASKS')
+            bind_old_rotation(e,name)
+            with tempfile.TemporaryDirectory(prefix='.profile-remove-',dir=e.profiles) as tmp:
+                p.rename(Path(tmp)/'profile')
+            return {'id':name,'removed':True}
+        if action=='profile-label':profile['label']=lifecycle_label(req['label'])
+        else:
+            need(type(req['enabled']) is bool,'INVALID_ENABLED_STATE');profile['enabled']=req['enabled']
+        atomic_json(p/'profile.json',profile);return profile
+
+
 def scheduler_status():
     path=Path('/etc/systemd/system/rfs-backup-scheduler.timer')
     service=Path('/etc/systemd/system/rfs-backup-scheduler.service')
@@ -1109,6 +1230,7 @@ def scheduler_status():
 def rpc(e, req):
     need(isinstance(req,dict) and isinstance(req.get('action'),str),'INVALID_RPC_REQUEST')
     action=req['action']
+    if action in ('profile-update','profile-label','profile-enable','profile-remove','profile-check','task-enable','task-delete'):return lifecycle_rpc(e,req)
     fields={'capabilities':set(),'portable-list':set(),'profiles':set(),'tasks':set(),'inventory':set(),'runs':set(),'history':set(),'snapshots':{'profile'},'run':{'id'},'start':{'task'},'check':{'profile'},'restore':{'profile','snapshot'},'cancel':{'id'},'task-save':{'spec'},'profile-add':{'spec'},'sftp-probe':{'spec'},'sftp-browse':{'spec'},'scheduler-status':set(),'scheduler-set':{'enabled'},'retention-preview':{'task'}}
     if action in ('rff-pin','rff-unpin','rff-delete'):
         need(set(req)=={'action','storage','id'},'INVALID_RPC_ACTION_OR_FIELDS')
@@ -1131,7 +1253,7 @@ def rpc(e, req):
         with e.lock(): scheduler(req['enabled'])
         return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'backup_lifecycle':1,'bare_metal_restore':False,'restic_available':bool(e.restic)}
     if action=='scheduler-status': return scheduler_status()
     if action=='retention-preview':
         with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
@@ -1633,10 +1755,10 @@ def rff_list(engine, storage='server'):
 
 
 def rff_owned_labels(engine,result,storage):
-    owned={}
+    owned={};target=storage_target(engine,storage)
     for p in (engine.root/'rff-rotation').glob('*.json'):
         for row in json.loads(p.read_text(encoding='utf-8')):
-            if row['storage']==storage:owned[row['id']]=row
+            if row['storage']==storage and row.get('target',target)==target:owned[row['id']]=row
     return [dict(row,owned=row.get('id') in owned,pinned=bool(owned.get(row.get('id'),{}).get('pinned'))) for row in result]
 
 
@@ -1896,10 +2018,11 @@ def direct_remove(e,storage,ident,identity):
 
 def direct_rotate(e,t,new,progress=None):
     warnings=0
-    registry=direct_owned(e,t);registry.append({'id':new['id'],'storage':new['storage'],'created_epoch':new['created_epoch'],'pinned':False})
+    target=storage_target(e,new['storage'])
+    registry=direct_owned(e,t);registry.append({'id':new['id'],'storage':new['storage'],'created_epoch':new['created_epoch'],'pinned':False,'target':target})
     p=direct_owned_path(e,t);atomic_json(p,registry)
     keep=t['retention']['last'];days=t.get('max_age_days',0)
-    ordinary=sorted((r for r in registry if not r.get('pinned') and r['id']!=new['id']),key=lambda r:r['created_epoch'],reverse=True)
+    ordinary=sorted((r for r in registry if r['storage']==new['storage'] and r.get('target',target)==target and not r.get('pinned') and r['id']!=new['id']),key=lambda r:r['created_epoch'],reverse=True)
     for index,r in enumerate(ordinary):
         expired=days>0 and r['created_epoch']<new['created_epoch']-days*86400
         if (keep>0 and index>=keep-1) or expired:
@@ -1915,17 +2038,18 @@ def direct_rotate(e,t,new,progress=None):
 
 
 def direct_rotation_preview(e,t):
-    rows=direct_owned(e,t)
+    storage='nas:'+t['profile'];target=storage_target(e,storage)
+    rows=[r for r in direct_owned(e,t) if r['storage']==storage and r.get('target',target)==target]
     return {'preview':json.dumps({'keep':t['retention']['last'],'max_age_days':t.get('max_age_days',0),'owned_archives':len(rows),'pinned':sum(bool(x.get('pinned')) for x in rows)},ensure_ascii=False,indent=2),'applied':False}
 
 
 def direct_archive_action(e,storage,ident,action):
     require(rff_storage_valid(storage) and RFF_ID.fullmatch(ident),'RFF_ID_INVALID')
-    root=private_dir(e.root/'rff-rotation')
+    root=private_dir(e.root/'rff-rotation');target=storage_target(e,storage)
     for p in root.glob('*.json'):
         if not RFF_ID.fullmatch(p.stem):continue
         rows=json.loads(p.read_text(encoding='utf-8'))
-        row=next((x for x in rows if x['id']==ident and x['storage']==storage),None)
+        row=next((x for x in rows if x['id']==ident and x['storage']==storage and x.get('target',target)==target),None)
         if row is None:continue
         if action=='delete':
             require(not row.get('pinned'),'RFF_ARCHIVE_PINNED')

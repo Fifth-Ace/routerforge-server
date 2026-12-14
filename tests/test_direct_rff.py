@@ -178,6 +178,74 @@ class DirectRFF(unittest.TestCase):
             other=b.Engine(self.root/'reattached');b.profile_add_rpc(other,dict(spec,initialize=False))
             self.assertFalse(any(x['owned'] for x in b.rff_list(other,'nas:nas')))
             out=io.BytesIO();b.rff_download(other,third,out,'nas:nas');self.assertEqual(out.getvalue(),(dest/third/'archive.rff').read_bytes())
+    def test_task_and_storage_lifecycle(self):
+        task=self.task('lifecycle',schedule='daily');ident=self.backup(task)
+        checked=b.rpc(self.e,{'action':'profile-check','id':'local'});self.assertEqual(checked,{'id':'local','checked':True})
+        renamed=b.rpc(self.e,{'action':'profile-label','id':'local','label':'Мой NAS'});self.assertEqual(renamed['label'],'Мой NAS');self.assertEqual(renamed['id'],'local')
+        t=b.rpc(self.e,{'action':'task-enable','id':'lifecycle','enabled':False});self.assertFalse(t['enabled'])
+        self.assertEqual(t['identity'],task['identity'])
+        with self.assertRaisesRegex(b.Failure,'TASK_PAUSED'):b.start(self.e,'backup','lifecycle')
+        self.assertEqual(b.tick(self.e),{'state':'idle'})
+        edited=self.task('lifecycle',schedule='weekly');self.assertFalse(edited['enabled'])
+        b.rpc(self.e,{'action':'task-enable','id':'lifecycle','enabled':True})
+        b.rpc(self.e,{'action':'profile-enable','id':'local','enabled':False})
+        with self.assertRaisesRegex(b.Failure,'STORAGE_PAUSED'):b.start(self.e,'backup','lifecycle')
+        self.assertEqual(b.tick(self.e),{'state':'idle'})
+        self.assertEqual(self.ids(),{ident})
+        b.rpc(self.e,{'action':'profile-enable','id':'local','enabled':True})
+        self.assertEqual(b.rpc(self.e,{'action':'task-delete','id':'lifecycle'}),{'id':'lifecycle','deleted':True})
+        self.assertEqual(b.tasks(self.e),[]);self.assertEqual(self.ids(),{ident});self.assertTrue(b.rff_list(self.e,self.storage)[0]['owned'])
+
+    def test_sftp_profile_edit_atomic_and_rotation_destination(self):
+        import shlex
+        remote=self.root/'remote';remote.mkdir();old_path=remote/'old';new_path=remote/'new'/'DS1'
+        creds={'host':'nas.example','port':22022,'username':'fixture','auth':'password','secret':'fixture-password','fingerprint':'SHA256:'+'A'*43}
+        key={'fingerprint':creds['fingerprint'],'algorithm':'ssh-ed25519','key':'fixture'}
+        def batch(p,alias,commands,timeout=25):
+            if (p/'sftp-password').read_text().strip()!='fixture-password':raise b.Failure('SFTP_AUTH_FAILED')
+            cwd=Path('/');rows=[]
+            for command in commands:
+                op,*args=shlex.split(command);ignore=op.startswith('-');op=op.lstrip('-')
+                try:
+                    if op=='cd':
+                        cwd=Path(args[0]);
+                        if not cwd.is_dir():raise FileNotFoundError()
+                    elif op=='ls':
+                        target=Path(args[-1]) if args and args[-1].startswith('/') else cwd
+                        entries=list(target.iterdir()) if target.is_dir() else [target]
+                        for entry in entries:rows.append(('drwxr-xr-x' if entry.is_dir() else '-rw-r--r--')+f' 1 user group {entry.stat().st_size} Dec 14 12:00 '+entry.name if '-la' in args or '-ln' in args else entry.name)
+                    elif op=='mkdir':Path(args[0]).mkdir()
+                    elif op=='rmdir':Path(args[0]).rmdir()
+                    elif op=='rm':Path(args[0]).unlink()
+                    elif op=='rename':Path(args[0]).rename(args[1])
+                    elif op in ('put','get'):shutil.copyfile(args[0],args[1])
+                    else:raise AssertionError(command)
+                except OSError:
+                    if not ignore:raise b.Failure('SFTP_DIRECTORY_NOT_FOUND') from None
+            return rows
+        spec={'id':'nas','repository':str(old_path),'mount':None,'backend':'sftp','password':'','initialize':True,'credentials':creds,'format':'rff'}
+        with patch.object(b,'sftp_keys',return_value=[key]),patch.object(b,'sftp_batch',side_effect=batch):
+            b.profile_add_rpc(self.e,spec)
+            t=self.task('remote-lifecycle',profile='nas',retention={'last':1});first=self.backup(t)
+            registry=b.direct_owned_path(self.e,t);rows=b.direct_owned(self.e,t);rows[0].pop('target');b.atomic_json(registry,rows)
+            old_profile=self.e.profile('nas');p=self.e.profile_path('nas');old_config=(p/'sftp-config').read_bytes()
+            edit={'id':'nas','label':'DSNAS','repository':str(new_path),'initialize':True,'credentials':dict(creds,secret='wrong')}
+            with self.assertRaisesRegex(b.Failure,'SFTP_AUTH_FAILED'):b.rpc(self.e,{'action':'profile-update','spec':edit})
+            self.assertEqual(self.e.profile('nas'),old_profile);self.assertEqual((p/'sftp-config').read_bytes(),old_config)
+            edit['credentials']=dict(creds,secret='')
+            result=b.rpc(self.e,{'action':'profile-update','spec':edit});self.assertEqual(result['label'],'DSNAS');self.assertEqual(result['id'],'nas')
+            self.assertTrue(new_path.is_dir());self.assertNotIn('.profile-edit-',(p/'sftp-config').read_text());self.assertIn(str(p)+'/sftp-known-hosts',(p/'sftp-config').read_text())
+            self.assertEqual((p/'sftp-password').read_text().strip(),'fixture-password')
+            self.assertEqual(b.task_get(self.e,t['id'])['identity'],t['identity']);self.assertTrue((old_path/first/'archive.rff').is_file())
+            second=self.backup(t);third=self.backup(t)
+            self.assertFalse((new_path/second).exists());self.assertTrue((new_path/third/'archive.rff').is_file());self.assertTrue((old_path/first/'archive.rff').is_file())
+            self.assertEqual(b.rpc(self.e,{'action':'profile-check','id':'nas'}),{'id':'nas','checked':True})
+            edit['repository']=str(old_path);edit['initialize']=False;b.rpc(self.e,{'action':'profile-update','spec':edit})
+            self.assertEqual([x['id'] for x in b.rff_list(self.e,'nas:nas')],[first]);self.assertTrue(b.rff_list(self.e,'nas:nas')[0]['owned'])
+            with self.assertRaisesRegex(b.Failure,'STORAGE_USED_BY_TASKS'):b.rpc(self.e,{'action':'profile-remove','id':'nas'})
+            b.rpc(self.e,{'action':'task-delete','id':t['id']});b.rpc(self.e,{'action':'profile-remove','id':'nas'})
+            self.assertFalse(p.exists());self.assertTrue((old_path/first/'archive.rff').is_file());self.assertTrue((new_path/third/'archive.rff').is_file())
+
     def test_full_server_plan_and_capture(self):
         mountinfo='''1 0 8:1 / / rw - ext4 /dev/vda1 rw
 2 1 8:2 / /boot rw - ext4 /dev/vda2 rw
