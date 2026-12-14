@@ -17,7 +17,7 @@ rfs_heading(){ printf '\n=== %s ===\n' "$(rfs_t "$*")"; }
 info(){ printf '%s\n' "$(rfs_t "$*")"; }
 die(){ printf 'STATE: FAIL / %s\n' "$(rfs_t "$*")" >&2; return 1; }
 root(){ (( EUID == 0 )) || { die 'root required'; return 1; }; }
-ubuntu(){ [[ -f /etc/os-release ]] || { die 'Missing os-release'; return 1; }; . /etc/os-release; [[ "${ID:-}" == ubuntu ]] || { die 'Ubuntu required'; return 1; }; }
+ubuntu(){ ( [[ -f /etc/os-release ]] || { die 'Missing os-release'; exit 1; }; . /etc/os-release; [[ "${ID:-}" == ubuntu ]] || { die 'Ubuntu required'; exit 1; }; ); }
 confirm(){
  local reply
  read -r -p "$(rfs_t "$1") [Y/n]: " reply || return 1
@@ -84,12 +84,47 @@ apt_refresh(){
  apt-get update || return 1
  info 'STATE: PASS / APT CACHE REFRESHED'
 }
+backup_install_nas(){
+ root || return 1
+ ubuntu || return 1
+ if [[ -x /usr/sbin/mount.cifs && -x /usr/sbin/mount.nfs ]]; then info 'STATE: PASS / NAS SUPPORT AVAILABLE'; return 0; fi
+ confirm 'Установить поддержку SMB / NFS?' || { info CANCELLED; return 0; }
+ apt-get update || return 1
+ DEBIAN_FRONTEND=noninteractive apt-get --no-remove --no-install-recommends install cifs-utils nfs-common || return 1
+ [[ -x /usr/sbin/mount.cifs && -x /usr/sbin/mount.nfs ]] || { die 'NAS dependency installation not verified'; return 1; }
+ info 'STATE: PASS / NAS SUPPORT INSTALLED'
+}
+backup_connect_nas(){
+ local name protocol source folder create
+ read -r -p "$(rfs_t 'Имя профиля: ')" name || return 1
+ read -r -p 'SMB / NFS [smb/nfs]: ' protocol || return 1
+ protocol=${protocol,,}
+ [[ "$protocol" == smb || "$protocol" == nfs ]] || { die 'INVALID_NAS_PROTOCOL'; return 1; }
+ read -r -p "$(rfs_t 'Адрес NAS: ')" source || return 1
+ read -r -p "$(rfs_t 'Каталог репозитория внутри NAS: ')" folder || return 1
+ read -r -p "$(rfs_t 'Создать новый репозиторий [y/N]: ')" create || return 1
+ local -a args=(nas-add "$name" "$protocol" "$source" "$folder")
+ case "${create,,}" in y|yes|д|да) args+=(--initialize);; esac
+ backup "${args[@]}"
+}
 backup_menu(){
  rfs_heading 'Резервное копирование'
- printf '  1) %s\n  2) %s\n  3) %s\n  4) %s\n  0) %s\n' "$(rfs_t 'Установить / проверить Restic')" "$(rfs_t 'Статус резервирования')" "$(rfs_t 'Хранилища')" "$(rfs_t 'Команды Backup Center')" "$(rfs_t 'Назад')"
- local choice; read -r choice || return 0
- case "$choice" in 1) backup_install;; 2) backup status;; 3) backup profiles;; 4) backup --help;; 0|'') return 0;; *) return 2;; esac
+ local label i=0
+ for label in 'Установить / проверить Restic' 'Статус резервирования' 'Хранилища' 'Команды Backup Center' 'Установить поддержку SMB / NFS' 'Подключить NAS' 'Задания резервирования' 'Запустить задание' 'Снимки хранилища' 'Восстановить снимок'; do
+   i=$((i+1)); printf '  %s) %s\n' "$i" "$(rfs_t "$label")"
+ done
+ printf '  0) %s\n' "$(rfs_t 'Назад')"
+ local choice name snapshot; read -r choice || return 0
+ case "$choice" in
+   1) backup_install;; 2) backup status;; 3) backup profiles;; 4) backup --help;;
+   5) backup_install_nas;; 6) backup_connect_nas;; 7) backup tasks;;
+   8) read -r -p "$(rfs_t 'Имя задания: ')" name || return 1; backup task-run "$name" --watch;;
+   9) read -r -p "$(rfs_t 'Имя профиля: ')" name || return 1; backup snapshots "$name";;
+   10) read -r -p "$(rfs_t 'Имя профиля: ')" name || return 1; read -r -p 'Snapshot SHA256: ' snapshot || return 1; confirm 'Извлечь снимок в отдельный каталог?' || return 0; backup start-restore "$name" "$snapshot" --watch;;
+   0|'') return 0;; *) return 2;;
+ esac
 }
+
 proxy_menu(){
  if [[ "$RFS_LANG" == en ]]; then
    printf '%s\n' 'Reverse Proxy Manager' '1) Inventory (read only)' '2) Nginx configuration preview' '3) Managed profiles' '4) Managed profile wizard' '5) Managed configuration commands' '0) Back'

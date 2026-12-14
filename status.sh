@@ -46,7 +46,7 @@ rfs_status_network(){
 }
 rfs_server_status(){
  local os='N/A' host kernel arch uptime_text cpu load disk mem_line swap_line net gateway ips dns ssh_ports fw virt cores model
- [[ -r /etc/os-release ]] && { . /etc/os-release; os=${PRETTY_NAME:-N/A}; }
+ [[ -r /etc/os-release ]] && os=$( . /etc/os-release; printf '%s' "${PRETTY_NAME:-N/A}" )
  host=$(hostname 2>/dev/null || printf 'N/A')
  kernel=$(uname -r 2>/dev/null || printf 'N/A')
  arch=$(uname -m 2>/dev/null || printf 'N/A')

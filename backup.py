@@ -101,6 +101,7 @@ class Engine:
     def destination(self, spec):
         if spec.get('backend', 'local') != 'local':
             return remote_repository(spec['backend'], spec['repository'])
+        nas_ensure(self,spec)
         repo = absolute(spec['repository'])
         mount = spec.get('mount')
         if mount:
@@ -640,12 +641,141 @@ def scheduler(enable):
     return {'enabled':enable}
 
 
+# W4.11 managed NAS. All network storage is mounted on the server, not the router.
+NAS_MOUNTS = Path('/mnt/routerforge-server')
+NAS_HOST = r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}'
+NAS_PART = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z')
+
+
+def nas_validate(spec):
+    backend=spec['backend']; source=spec['repository']; folder=spec['mount']; secret=spec['credentials']
+    need(backend in ('smb','nfs') and isinstance(source,str) and isinstance(folder,str), 'NAS_SPEC_INVALID')
+    # No mount flags, traversal, credentials or shell syntax in the source.
+    if backend=='smb':
+        need(re.fullmatch(r'//'+NAS_HOST+r'/[A-Za-z0-9_$][A-Za-z0-9_.$-]{0,127}',source) is not None,'NAS_SMB_SOURCE_INVALID')
+        need(isinstance(secret,dict) and set(secret)=={'username','password','domain'},'NAS_SMB_CREDENTIALS_REQUIRED')
+        for k,v in secret.items():
+            need(isinstance(v,str) and len(v)<=1024 and all(ord(c)>=32 and ord(c)!=127 for c in v),'NAS_CREDENTIAL_INVALID')
+        need(bool(secret['username']) and bool(secret['password']),'NAS_SMB_CREDENTIALS_REQUIRED')
+        need(not any(c in secret['username']+secret['domain'] for c in '\\,='),'NAS_CREDENTIAL_INVALID')
+    else:
+        need(re.fullmatch(NAS_HOST+r':/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+',source) is not None and not any(p in ('.','..') for p in source.split('/')),'NAS_NFS_SOURCE_INVALID')
+        need(secret is None,'NAS_NFS_CREDENTIALS_UNSUPPORTED')
+    need(0<len(folder)<=384 and all(NAS_PART.fullmatch(x) and x not in ('.','..') for x in folder.split('/')),'NAS_FOLDER_INVALID')
+    return {'backend':backend,'source':source,'folder':folder}
+
+
+def nas_state(e,name):
+    need(ID.fullmatch(name) is not None,'INVALID_PROFILE_ID')
+    return e.root/'nas'/name
+
+
+def nas_mount_info(target):
+    # /proc mountinfo identifies the exact mountpoint and filesystem source,
+    # even when an unrelated local filesystem exists at its old path.
+    def decode(v):return re.sub(r'\\([0-7]{3})',lambda m:chr(int(m.group(1),8)),v)
+    found=[]
+    for line in Path('/proc/self/mountinfo').read_text(encoding='utf-8').splitlines():
+        left,sep,right=line.partition(' - ')
+        if not sep:continue
+        l=left.split();r=right.split()
+        if len(l)>=6 and len(r)>=3 and decode(l[4])==str(target):found.append((r[0],decode(r[1])))
+    need(len(found)<=1,'NAS_STACKED_MOUNT')
+    return found[0] if found else None
+
+
+def nas_mount(e,name,record):
+    state=nas_state(e,name); target=NAS_MOUNTS/name
+    backend=record['backend']; source=record['source']
+    expected_type=('cifs','smb3') if backend=='smb' else ('nfs','nfs4')
+    private_dir(NAS_MOUNTS)
+    current=nas_mount_info(target)
+    if current:
+        need(current[0] in expected_type and current[1]==source,'NAS_MOUNT_IDENTITY_CHANGED')
+        return target
+    private_dir(target)
+    need(not any(target.iterdir()),'NAS_MOUNTPOINT_NOT_EMPTY')
+    helper='/usr/sbin/mount.cifs' if backend=='smb' else '/usr/sbin/mount.nfs'
+    need(Path(helper).is_file(),'NAS_DEPENDENCY_MISSING: install NAS support in RFS')
+    opts='nosuid,nodev,noexec'
+    if backend=='smb':
+        pw=state/'smb.credentials'; st=pw.lstat()
+        need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode&0o077==0,'NAS_CREDENTIAL_FILE_INVALID')
+        opts+=',vers=3.0,credentials='+str(pw)
+    else: opts+=',vers=4,proto=tcp'
+    result=subprocess.run(['/usr/bin/mount','-t','cifs' if backend=='smb' else 'nfs','-o',opts,'--',source,str(target)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=40)
+    need(result.returncode==0,'NAS_MOUNT_FAILED')
+    current=nas_mount_info(target)
+    need(current is not None and current[0] in expected_type and current[1]==source,'NAS_MOUNT_IDENTITY_CHANGED')
+    return target
+
+
+def nas_ensure(e,spec):
+    state=nas_state(e,spec['id']); file=state/'mount.json'
+    if not file.exists():
+        need(not spec.get('nas'),'NAS_PROFILE_STATE_MISSING'); return
+    record=read_json(file,private=True)
+    # Only the exact registered local path may use a managed mount.
+    target=NAS_MOUNTS/spec['id']; repo=target/record['folder']
+    need(spec.get('mount')==str(target) and spec['repository']==str(repo),'NAS_PROFILE_MISMATCH')
+    nas_mount(e,spec['id'],record)
+
+
+def nas_add(e,spec):
+    name=spec['id']; record=nas_validate(spec); target=NAS_MOUNTS/name
+    need(not e.profile_path(name).exists(),'PROFILE_ALREADY_EXISTS')
+    state=nas_state(e,name); private_dir(state.parent)
+    # A previous interrupted operation is explicit, never overwritten silently.
+    need(not state.exists() and nas_mount_info(target) is None,'NAS_PROFILE_ALREADY_EXISTS_OR_PENDING')
+    private_dir(state)
+    atomic_json(state/'mount.json',record)
+    if record['backend']=='smb':
+        c=spec['credentials']; fd=os.open(state/'smb.credentials',os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'w',encoding='utf-8') as f:
+            f.write('username='+c['username']+'\npassword='+c['password']+'\n')
+            if c['domain']:f.write('domain='+c['domain']+'\n')
+    try:
+        nas_mount(e,name,record)
+        repo=target/record['folder']
+        need(repo.resolve()==repo,'NAS_REPOSITORY_SYMLINK')
+        if spec['initialize']:repo.mkdir(parents=True,exist_ok=True)
+        need(repo.is_dir(),'NAS_REPOSITORY_NOT_FOUND')
+        result=e.add(name,str(repo),str(target),spec['password'],spec['initialize'])
+        # The existing local profile works unchanged. The mount record is authoritative.
+        result['nas']=record;atomic_json(e.profile_path(name)/'profile.json',result)
+        return result
+    except BaseException:
+        # Never delete files on NAS; keep the mount record if any mount survives.
+        if not e.profile_path(name).exists():
+            info=nas_mount_info(target)
+            types=('cifs','smb3') if record['backend']=='smb' else ('nfs','nfs4')
+            if info and info[0] in types and info[1]==record['source']:
+                # Normal unmount only, never force or lazy. Remote files are untouched.
+                try:subprocess.run(['/usr/bin/umount','--',str(target)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20)
+                except (OSError,subprocess.SubprocessError):pass
+        if nas_mount_info(target) is None and not e.profile_path(name).exists():
+            (state/'smb.credentials').unlink(missing_ok=True);(state/'mount.json').unlink(missing_ok=True);state.rmdir()
+        raise
+
+
+def nas_cli(e,a):
+    need(sys.stdin.isatty(),'NAS_TTY_REQUIRED')
+    pw=getpass.getpass('Restic password: ')
+    if a.initialize:need(pw==getpass.getpass('Repeat Restic password: '),'PASSWORD_MISMATCH')
+    secret=None
+    if a.backend=='smb':
+        secret={'username':input('SMB username: '),'password':getpass.getpass('SMB password: '),'domain':input('SMB domain (optional): ')}
+    return profile_add_rpc(e,{'id':a.profile,'repository':a.source,'mount':a.folder,'backend':a.backend,'password':pw,'initialize':a.initialize,'credentials':secret})
+
+
 def profile_add_rpc(e, spec):
     fields={'id','repository','mount','backend','password','initialize','credentials'}
     need(isinstance(spec,dict) and set(spec)==fields,'INVALID_PROFILE_FIELDS')
     name=spec['id']; repo=spec['repository']; mount=spec['mount']; backend=spec['backend']; pw=spec['password']; init=spec['initialize']; secret=spec['credentials']
     need(isinstance(name,str) and ID.fullmatch(name) and isinstance(repo,str) and 0<len(repo)<=1024 and (mount is None or isinstance(mount,str) and len(mount)<=1024),'INVALID_PROFILE_SPEC')
-    need(backend in ('local','sftp','s3') and type(init) is bool and isinstance(pw,str) and 0<len(pw)<=1024 and not any(ord(c)<32 for c in pw),'INVALID_PROFILE_SPEC')
+    need(backend in ('local','sftp','s3','smb','nfs') and type(init) is bool and isinstance(pw,str) and 0<len(pw)<=1024 and not any(ord(c)<32 for c in pw),'INVALID_PROFILE_SPEC')
+    if backend in ('smb','nfs'):
+        with e.lock():return nas_add(e,spec)
     need((isinstance(secret,dict) if backend=='s3' else secret is None),'INVALID_S3_CREDENTIALS')
     with e.lock():
         if secret is None: return e.add(name,repo,mount,pw,init,backend)
@@ -678,7 +808,7 @@ def rpc(e, req):
         with e.lock(): scheduler(req['enabled'])
         return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'configuration':1,'backends':['local','sftp','s3'],'operations':['backup','check','restore'],'task_modes':['files','config','system','applications'],'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'configuration':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore'],'task_modes':['files','config','system','applications'],'bare_metal_restore':False,'restic_available':bool(e.restic)}
     if action=='scheduler-status': return scheduler_status()
     if action=='retention-preview':
         with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
@@ -712,6 +842,7 @@ def watch(e, ident):
 
 
 def extended_parser(sub):
+    a=sub.add_parser('nas-add'); a.add_argument('profile'); a.add_argument('backend',choices=['smb','nfs']); a.add_argument('source'); a.add_argument('folder'); a.add_argument('--initialize',action='store_true')
     sub.add_parser('inventory'); sub.add_parser('tasks'); sub.add_parser('runs'); sub.add_parser('tick'); sub.add_parser('rpc')
     a=sub.add_parser('task-save'); a.add_argument('file',type=Path)
     a=sub.add_parser('task-run'); a.add_argument('task'); a.add_argument('--watch',action='store_true')
@@ -726,7 +857,8 @@ def extended_parser(sub):
 
 def extended_dispatch(e,a):
     c=a.command
-    if c=='inventory': output(application_inventory())
+    if c=='nas-add': output(nas_cli(e,a))
+    elif c=='inventory': output(application_inventory())
     elif c=='tasks': output(tasks(e))
     elif c=='runs': output([run_status(e,r['id']) for r in runs(e)[:30]])
     elif c=='run': output(run_status(e,a.id,True))

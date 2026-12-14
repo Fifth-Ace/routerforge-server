@@ -9,6 +9,22 @@ fi
 export RFS_LANG
 
 declare -A RFS_EN=()
+RFS_EN['УПРАВЛЕНИЕ СЕРВЕРОМ']='SERVER MANAGEMENT'
+RFS_EN['Выбор [0 — выход, R — экран]: ']='Choice [0 - exit, R - redraw]: '
+RFS_EN['Установить поддержку SMB / NFS?']='Install SMB / NFS support?'
+RFS_EN['Установить поддержку SMB / NFS']='Install SMB / NFS support'
+RFS_EN['Подключить NAS']='Connect NAS'
+RFS_EN['Имя профиля: ']='Profile ID: '
+RFS_EN['Адрес NAS: ']='NAS source: '
+RFS_EN['Каталог репозитория внутри NAS: ']='Repository directory within NAS: '
+RFS_EN['Создать новый репозиторий [y/N]: ']='Initialize a new repository [y/N]: '
+RFS_EN['Задания резервирования']='Backup tasks'
+RFS_EN['Запустить задание']='Run task'
+RFS_EN['Имя задания: ']='Task ID: '
+RFS_EN['Снимки хранилища']='Repository snapshots'
+RFS_EN['Восстановить снимок']='Restore snapshot'
+RFS_EN['Извлечь снимок в отдельный каталог?']='Restore snapshot to a separate directory?'
+
 RFS_EN['Резервное копирование']='Backup Center'
 RFS_EN['Установить / проверить Restic']='Install / check Restic'
 RFS_EN['Установить Restic?']='Install Restic?'

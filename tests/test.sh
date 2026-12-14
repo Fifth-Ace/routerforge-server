@@ -104,7 +104,8 @@ result=$(bash -c '
 grep -q 'Проверка обновлений недоступна' <<< "$result"
 grep -q 'STATE=unavailable' <<< "$result"
 grep -q 'rfs_update_refresh' ui.sh
-grep -q 'read -r -t 300' ui.sh
+grep -q 'read -r -s -n 1 -t 1' ui.sh
+python3 -B tests/test_tui_pty.py -v
 ! grep -q 'read -r -t 30 ' ui.sh
 printf 'P7_VERSION_COMPARE: PASS\n'
 
@@ -188,7 +189,7 @@ grep -q 'GEO_CODE' manager.sh
 printf 'P10_LOCALE_AND_GEO: PASS\n'
 
 # P10 terminal idle and GitHub README branding.
-grep -Fq 'if [[ -t 0 && -t 1 ]]; then' ui.sh
+grep -Fq "trap 'RFS_MENU_DIRTY=1' WINCH" ui.sh
 grep -q "rfs_update_refresh 1 || true" ui.sh
 grep -q 'routerforge-banner.jpg' README.md
 grep -q 'rf-server-terminal.png' README.md
@@ -263,3 +264,4 @@ done
 printf 'W46CD_PROXY_RPC: PASS\n'
 python3 -B tests/test_software_inventory.py
 python3 -B tests/test_apt_catalog.py
+python3 -B tests/test_nas.py -v

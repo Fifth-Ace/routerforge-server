@@ -49,36 +49,126 @@ rfs_banner(){
  [[ ! -r "$APP_DIR/channel" ]] || read -r channel < "$APP_DIR/channel"
  printf '  %s%s: %s  |  %s: %s%s\n' "$RFS_DIM" "$(rfs_t 'Сборка')" "${revision:0:12}" "$(rfs_t 'Канал')" "$channel" "$RFS_RESET"
 }
-rfs_draw_menu(){
- rfs_redraw
- rfs_banner
- rfs_line
- rfs_update_display
- rfs_title 'СИСТЕМА И ДИАГНОСТИКА'
- rfs_option 1 'Состояние VPS'; rfs_option 2 'Обновить Ubuntu'
- rfs_title 'SSH И ЗАЩИТА'
- rfs_option 3 'Подготовить SSH: указать порт вручную (без рестарта)'
- rfs_option 4 'Статус UFW'; rfs_option 5 'Разрешить действующие SSH-порты в UFW'
- printf ' %s[6]%s %s\n' "$RFS_YELLOW" "$RFS_RESET" "$(rfs_t 'ICMP DROP (опасно — отдельно подтверждается)')"
- rfs_title 'СКАНИРОВАНИЕ И ОТЧЁТЫ'
- rfs_option 7 'Установить RealiTLScanner'; rfs_option 8 'Сканировать соседнюю сеть /24 (IP + время)'
- rfs_option 9 'Посмотреть отчёты'
-  rfs_option 16 'Установить / обновить базу GeoIP Country.mmdb'
- rfs_title 'УСТАНОВКА СЕРВИСОВ'
- rfs_option 11 'Классический 3x-ui (MHSanaei)'
- rfs_option 12 'LucX-UI (AlexeyLCP)'
- rfs_option 13 'RKN Guard (Flecksis)'
- rfs_option 14 'MTProxyL (Liafanx)'
- rfs_title 'ROUTERFORGE SERVER'
- rfs_option 19 'Reverse Proxy Manager'
- rfs_option 20 'Резервное копирование'
- rfs_option 21 'Обновить кэш APT'
- rfs_option 18 'API мониторинга'; rfs_option 10 'Обновить RFS'; rfs_option 15 'Проверить обновления RFS'
- rfs_title 'НАСТРОЙКИ'
- rfs_option 17 'Язык / Language'
- rfs_option 0 'Выход'
- rfs_line
+# W4.11: terminal geometry is read from the attached PTY, not cached COLUMNS.
+rfs_geometry(){
+ local size
+ size=$(stty size <&0 2>/dev/null) || size='0 0'
+ if [[ "$size" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]] && (( BASH_REMATCH[1]>0 && BASH_REMATCH[2]>0 )); then
+   RFS_ROWS=${BASH_REMATCH[1]}; RFS_COLS=${BASH_REMATCH[2]}
+ else
+   RFS_ROWS=24; RFS_COLS=80
+ fi
 }
+rfs_menu_entries(){
+ # Existing numbers are stable, even in the grouped/narrow view.
+ # Rows consist of type/key/text. A title has an empty key.
+ case "$1" in
+ s) printf '%s\n' '|СИСТЕМА И ДИАГНОСТИКА' '1|Состояние VPS' '2|Обновить Ubuntu' '21|Обновить кэш APT' '18|API мониторинга';;
+ b) printf '%s\n' '|УПРАВЛЕНИЕ СЕРВЕРОМ' '20|Резервное копирование' '19|Reverse Proxy Manager';;
+ h) printf '%s\n' '|SSH И ЗАЩИТА' '3|Подготовить SSH: указать порт вручную (без рестарта)' '4|Статус UFW' '5|Разрешить действующие SSH-порты в UFW' '6|ICMP DROP (опасно — отдельно подтверждается)';;
+ a) printf '%s\n' '|УСТАНОВКА СЕРВИСОВ' '11|Классический 3x-ui (MHSanaei)' '12|LucX-UI (AlexeyLCP)' '13|RKN Guard (Flecksis)' '14|MTProxyL (Liafanx)';;
+ t) printf '%s\n' '|СКАНИРОВАНИЕ И ОТЧЁТЫ' '7|Установить RealiTLScanner' '8|Сканировать соседнюю сеть /24 (IP + время)' '9|Посмотреть отчёты' '16|Установить / обновить базу GeoIP Country.mmdb';;
+ u) printf '%s\n' '|ROUTERFORGE SERVER' '15|Проверить обновления RFS' '10|Обновить RFS' '|НАСТРОЙКИ' '17|Язык / Language';;
+ esac
+}
+rfs_menu_cell(){
+ local row=$1 limit=$2 key label prefix plain shade
+ key=${row%%|*}; label=${row#*|}; label=$(rfs_t "$label")
+ if [[ -z "$key" ]]; then prefix=''; shade=$RFS_BLUE; else prefix=" [$key] "; shade=$RFS_GREEN; [[ "$key" != 6 ]] || shade=$RFS_YELLOW; fi
+ plain="$prefix$label"
+ if (( ${#plain}>limit )); then plain="${plain:0:limit-1}…"; fi
+ # Pad by visible characters, not ANSI bytes. Titles use the same cell width.
+ local pad=$((limit-${#plain}))
+ if [[ -z "$key" || "$key" == 6 ]]; then
+   printf '%s%s%s%*s' "$shade" "$plain" "$RFS_RESET" "$pad" ''
+ else
+   printf '%s%s%s%s%*s' "$shade" "${plain:0:${#prefix}}" "$RFS_RESET" "${plain:${#prefix}}" "$pad" ''
+ fi
+}
+rfs_draw_menu(){
+ local page=${RFS_MENU_PAGE:-} cols=${RFS_COLS:-80} rows=${RFS_ROWS:-40} key key2 label line i left right width channel=unknown
+ if [[ "${RFS_TUI_ACTIVE:-0}" != 1 ]]; then
+   rfs_banner; rfs_line; rfs_update_display
+   for key in s b h a t u; do while IFS='|' read -r key2 label; do
+     if [[ -z "$key2" ]]; then rfs_title "$label"; else rfs_option "$key2" "$label"; fi
+   done < <(rfs_menu_entries "$key"); done
+   rfs_option 0 'Выход'; rfs_line; return
+ fi
+ # Very small windows retain a usable prompt; resize restores full menu.
+ if (( cols<20 || rows<12 )); then
+   printf 'RFS %s\n' "$VERSION"
+   if (( cols>=20 && rows>=4 )); then printf 'S B H A T U / 0\n'; fi
+   return
+ fi
+ # Use a compact header if the pixel logo would consume valuable lines.
+ if (( cols>=72 && rows>=33 )) && [[ -z "$page" ]]; then rfs_banner
+ else printf '%s%s%s  %s\n' "$RFS_BOLD" 'RF SERVER' "$RFS_RESET" "$VERSION"; fi
+ [[ ! -r "$APP_DIR/channel" ]] || read -r channel < "$APP_DIR/channel"
+ if (( cols>=110 )); then rfs_update_display
+ else printf '%s%s%s\n' "$RFS_DIM" "$(rfs_t 'Канал'): $channel" "$RFS_RESET"; fi
+ if [[ -n "$page" ]]; then
+   while IFS= read -r line; do rfs_menu_cell "$line" "$((cols-1))"; printf '\n'; done < <(rfs_menu_entries "$page")
+   rfs_menu_cell '0|Назад' "$((cols-1))"; printf '\n'
+ elif (( cols>=108 && rows>=30 )); then
+   local -a l=() r=()
+   mapfile -t l < <(for key in s h t; do rfs_menu_entries "$key"; printf '|\n'; done)
+   mapfile -t r < <(for key in b a u; do rfs_menu_entries "$key"; printf '|\n'; done)
+   width=$(((cols-4)/2))
+   for ((i=0;i<${#l[@]} || i<${#r[@]};i++)); do
+     left=${l[i]:-|}; right=${r[i]:-|}; rfs_menu_cell "$left" "$width"; printf '  '; rfs_menu_cell "$right" "$width"; printf '\n'
+   done
+   rfs_option 0 'Выход'
+ else
+   # Grouped view fits a short terminal. Legacy numeric shortcuts still work.
+   for line in 'S|СИСТЕМА И ДИАГНОСТИКА' 'B|УПРАВЛЕНИЕ СЕРВЕРОМ' 'H|SSH И ЗАЩИТА' 'A|УСТАНОВКА СЕРВИСОВ' 'T|СКАНИРОВАНИЕ И ОТЧЁТЫ' 'U|ROUTERFORGE SERVER' '0|Выход'; do
+     rfs_menu_cell "$line" "$((cols-1))"; printf '\n'
+   done
+ fi
+}
+rfs_menu_frame(){
+ # Erase only while the menu owns the terminal; never clear a running command.
+ printf '\033[H'; rfs_draw_menu; printf '\033[J'
+ if (( RFS_COLS>=50 && RFS_ROWS>=12 )); then
+   printf '%s%s' "$(rfs_t 'Выбор [0 — выход, R — экран]: ')" "$1"
+ else printf 'RFS> %s' "$1"; fi
+}
+rfs_read_menu(){
+ local buffer='' ch rc size oldsize='' last=$SECONDS escape=0
+ RFS_MENU_DIRTY=1
+ trap 'RFS_MENU_DIRTY=1' WINCH
+ while :; do
+   rfs_geometry; size="$RFS_ROWS:$RFS_COLS"
+   if [[ "$size" != "$oldsize" ]] || (( RFS_MENU_DIRTY || SECONDS-last>=5 )); then
+     rfs_menu_frame "$buffer"; oldsize=$size; last=$SECONDS; RFS_MENU_DIRTY=0
+   fi
+   # Preserve partially entered selections across timer ticks and WINCH.
+   if IFS= read -r -s -n 1 -t 1 ch; then rc=0; else rc=$?; fi
+   if (( rc!=0 )); then
+     if (( rc==1 )) && [[ ! -t 0 ]]; then trap - WINCH; return 1; fi
+     escape=0
+     if [[ -z "$buffer" && "${RFS_UPDATE_LAST_CHECK:-0}" != 0 ]]; then
+       local now; now=$(date +%s)
+       if ((now-RFS_UPDATE_LAST_CHECK>=300)); then rfs_update_refresh || true; RFS_MENU_DIRTY=1; fi
+     fi
+     continue
+   fi
+   if (( escape )); then
+     # Ignore CSI/SS3 sequences (arrows, focus events); focus-in redraws.
+     if [[ "$ch" == '[' || "$ch" == O ]]; then escape=2; continue; fi
+     if ((escape==2)) && [[ "$ch" == [0-9] || "$ch" == ";" || "$ch" == "?" ]]; then continue; fi
+     escape=0; RFS_MENU_DIRTY=1; continue
+   fi
+   case "$ch" in
+     $'\e') escape=1;;
+     ''|$'\r') RFS_MENU_CHOICE=$buffer; trap - WINCH; printf '\n'; return 0;;
+     $'\177'|$'\b') buffer=${buffer%?}; RFS_MENU_DIRTY=1;;
+     r|R) buffer=''; RFS_MENU_DIRTY=1;;
+     [0-9]) if [[ "$buffer" =~ ^[0-9]{0,1}$ ]]; then buffer+="$ch"; printf '%s' "$ch"; fi;;
+     [sSbBhHaAtTuU]) if [[ -z "$buffer" ]]; then buffer=${ch,,}; printf '%s' "$ch"; fi;;
+   esac
+ done
+}
+
 rfs_update_refresh(){
  # Cache the last check for five minutes, unless manually forced.
  local force=${1:-0} now
@@ -107,49 +197,23 @@ rfs_menu(){
   trap 'exit 130' INT
   trap 'exit 143' TERM
   rfs_terminal_on
-  local choice rc before_revision after_revision request_reexec=0
+  local choice rc before_revision after_revision request_reexec=0 RFS_MENU_PAGE=''
   rfs_update_refresh 1 || true
   while :; do
    rfs_update_refresh || true
-   rfs_draw_menu
    if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then
-     # Check every five minutes without redrawing unchanged menu every 30 seconds.
-     # Do not repeat the prompt on silent timeout (a TTY read retains cursor).
-     local prompt; prompt=$(rfs_t 'Выбор [0 — выход]: '); local old_status new_status
-     while :; do
-       if read -r -t 300 -p "$prompt" choice; then
-         rc=0
-         break
-       fi
-       rc=$?
-       # A silent TTY timeout is never an exit request. Some shells/TTYs
-       # return 1 rather than 142 for a timed read, so preserve the session
-       # while the terminal is still attached. EOF from a pipe still exits.
-       if (( rc <= 128 )); then
-         if [[ -t 0 && -t 1 ]]; then
-           sleep 1
-           prompt=''
-           continue
-         fi
-         break
-       fi
-       old_status=$(rfs_update_status_text)
-       rfs_update_refresh 1 || true
-       new_status=$(rfs_update_status_text)
-       if [[ "$old_status" != "$new_status" ]]; then
-         rfs_draw_menu
-         prompt=$(rfs_t 'Выбор [0 — выход]: ')
-       else
-         prompt=''
-       fi
-     done
+     if rfs_read_menu; then choice=$RFS_MENU_CHOICE; rc=0; else rc=$?; fi
    else
-     read -r -p "$(rfs_t 'Выбор [0 — выход]: ')" choice || break
-     rc=0
+     rfs_draw_menu
+     if read -r -p "$(rfs_t 'Выбор [0 — выход]: ')" choice; then rc=0; else rc=$?; fi
    fi
    [[ "$rc" == 0 ]] || break
    # Empty Enter exits the main menu; timeout/EOF above never implies selection.
    choice=${choice:-0}
+   if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then
+     case "$choice" in s|b|h|a|t|u) RFS_MENU_PAGE=$choice; continue;; esac
+     if [[ "$choice" == 0 && -n "${RFS_MENU_PAGE:-}" ]]; then RFS_MENU_PAGE=''; continue; fi
+   fi
    [[ "$choice" == 0 ]] && break
    rfs_redraw
    rfs_banner
