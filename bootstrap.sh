@@ -54,6 +54,9 @@ done
 for name in monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service; do
   [[ -f "$tmp/source/$name" && ! -L "$tmp/source/$name" ]] || { echo "FAIL: $name missing" >&2; exit 1; }
 done
+for name in management.py routerforge-management.socket routerforge-management@.service; do
+  [[ -f "$tmp/source/$name" && ! -L "$tmp/source/$name" ]] || { echo "FAIL: $name missing" >&2; exit 1; }
+done
 [[ -f "$tmp/source/backup.py" && ! -L "$tmp/source/backup.py" ]] || { echo "FAIL: backup.py missing" >&2; exit 1; }
 printf 'GATE: PASS / PINNED COMMIT + BASH SYNTAX\n'
 RFS_SOURCE_SHA="$sha" RFS_SOURCE_CHANNEL="$CHANNEL" bash "$tmp/source/install.sh"

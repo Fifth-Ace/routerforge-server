@@ -223,6 +223,17 @@ rfs_language_menu(){
 }
 
 RFS_EN['API мониторинга']='Monitoring API'
+RFS_EN['API RouterForge']='RouterForge API'
+RFS_EN['мониторинг и управление']='monitoring and management'
+RFS_EN['Включить мониторинг']='Enable monitoring'
+RFS_EN['Выключить мониторинг']='Disable monitoring'
+RFS_EN['Сменить токен мониторинга']='Rotate monitoring token'
+RFS_EN['Включить управление']='Enable management'
+RFS_EN['резервное копирование через API']='backup via API'
+RFS_EN['Выключить управление']='Disable management'
+RFS_EN['мониторинг сохранится']='monitoring remains enabled'
+RFS_EN['Сменить токен управления']='Rotate management token'
+RFS_EN['Включить управление резервными копиями через API?']='Enable backup management via API?'
 RFS_EN['Reverse Proxy Manager']='Reverse Proxy Manager'
 RFS_EN['1 — включить / 2 — выключить / 3 — сменить токен / 0 — назад']='1 — enable / 2 — disable / 3 — rotate token / 0 — back'
 

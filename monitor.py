@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local, unprivileged, read-only metrics provider (RouterForge metrics v1)."""
+"""Local unprivileged metrics provider and optional native management gateway."""
 import argparse
 import datetime as dt
 import hashlib
@@ -14,6 +14,7 @@ import re
 import socket
 import threading
 import time
+import management
 
 MAX = 2**53 - 1
 PORT = 18765
@@ -211,9 +212,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, code, obj):
+    def reply(self, code, obj, limit=128*1024):
         body = json.dumps(obj, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode('ascii')
-        if len(body) > 128*1024:
+        if len(body) > limit:
             code, body = 503, b'{"error":"RESPONSE_LIMIT"}'
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
@@ -257,7 +258,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.reply(405, {'error':'METHOD_NOT_ALLOWED'})
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD
+    def do_POST(self):
+        if self.path != management.PATH:
+            return self.reply(405, {'error':'METHOD_NOT_ALLOWED'})
+        if not self.server.admit():
+            return self.reply(429, management.error('RATE_LIMIT'))
+        auth = self.headers.get_all('Authorization', [])
+        if len(auth) != 1 or not auth[0].startswith('Bearer ') or not management.TOKEN.fullmatch(auth[0][7:]):
+            return self.reply(401, management.error('MANAGEMENT_UNAUTHORIZED'))
+        lengths = self.headers.get_all('Content-Length', [])
+        if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,5}', lengths[0]) or not 0 < int(lengths[0]) <= management.REQUEST_MAX:
+            return self.reply(400, management.error('RPC_REQUEST_SIZE'))
+        if self.headers.get_content_type() != 'application/json':
+            return self.reply(415, management.error('JSON_REQUIRED'))
+        try:
+            raw = self.rfile.read(int(lengths[0]))
+            if len(raw) != int(lengths[0]): raise ValueError('short request')
+            request = management.decode(raw)
+        except (OSError, ValueError, RecursionError):
+            return self.reply(400, management.error('INVALID_MANAGEMENT_REQUEST'))
+        status, result = management.forward(auth[0][7:], request)
+        self.connection.settimeout(95)
+        return self.reply(status, result, limit=512*1024)
+
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD
 
 
 def notify_ready():

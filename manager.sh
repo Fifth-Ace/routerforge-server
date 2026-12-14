@@ -44,6 +44,11 @@ monitor(){
  [[ ! -r "$APP_DIR/monitor-control.sh" ]] || script="$APP_DIR/monitor-control.sh"
  bash "$script" "$@"
 }
+management(){
+ local script="$RFS_SELF_DIR/management.py"
+ [[ ! -r "$APP_DIR/management.py" ]] || script="$APP_DIR/management.py"
+ python3 -B "$script" "$@"
+}
 proxy(){
  local entry script
  entry=$(readlink -f -- "${BASH_SOURCE[0]}") || { die 'Cannot resolve RFS entrypoint'; return 1; }
@@ -149,14 +154,20 @@ proxy_menu(){
 }
 monitor_menu(){
  monitor status || true
- rfs_submenu_option '1|Включить API|запуск мониторинга'
- rfs_submenu_option '2|Выключить API|остановка мониторинга'
- rfs_submenu_option '3|Сменить токен|новые учётные данные'
+ management status || true
+ rfs_submenu_option '1|Включить мониторинг|запуск мониторинга'
+ rfs_submenu_option '2|Выключить мониторинг|остановка мониторинга'
+ rfs_submenu_option '3|Сменить токен мониторинга|новые учётные данные'
+ rfs_submenu_option '4|Включить управление|резервное копирование через API'
+ rfs_submenu_option '5|Выключить управление|мониторинг сохранится'
+ rfs_submenu_option '6|Сменить токен управления|новые учётные данные'
  rfs_submenu_option '0|Назад'
  local choice
  read -r choice || return 0
  case "$choice" in
-  1) monitor enable;; 2) monitor disable;; 3) monitor token rotate;; 0|'') return 0;; *) return 2;;
+  1) monitor enable;; 2) monitor disable;; 3) monitor token rotate;;
+  4) confirm 'Включить управление резервными копиями через API?' && management enable;;
+  5) management disable;; 6) management rotate;; 0|'') return 0;; *) return 2;;
  esac
 }
 updates(){ root || return 1; ubuntu || return 1; rfs_heading 'PRECHECK / APT'; confirm 'Выполнить apt update + upgrade без вопросов?' || { info 'CANCELLED'; return; }; export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l; apt-get update && apt-get -y -o Dpkg::Options::=--force-confold upgrade; rfs_heading RESULT; info 'APT: PASS'; }
@@ -699,20 +710,20 @@ help_text(){
  if [[ "$RFS_LANG" == en ]]; then
   cat <<'TXT'
 RouterForge Server
-Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
 TXT
  else
   cat <<'TXT'
 RouterForge Server
-Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
 TXT
  fi
 }
 main(){
  case "${1:-menu}" in
- menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; proxy) shift; proxy "$@";; backup) shift; backup "$@";; backup-install) backup_install;; apt-refresh) apt_refresh;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
+ menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; management) shift; management "$@";; proxy) shift; proxy "$@";; backup) shift; backup "$@";; backup-install) backup_install;; apt-refresh) apt_refresh;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
  scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
  check-update) rfs_check_update;; language) rfs_language_menu;; lang) [[ "${2:-}" == ru || "${2:-}" == en ]] || return 2; [[ "$EUID" == 0 ]] || return 1; local tmp; tmp=$(mktemp "$APP_DIR/.language.XXXXXX"); printf "%s\n" "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$APP_DIR/language";; version|--version) echo "$VERSION";; help|--help|-h) help_text;; *) help_text; return 2;;
  esac

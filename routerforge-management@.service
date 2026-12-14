@@ -1,0 +1,15 @@
+[Unit]
+Description=RouterForge management request broker
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -B /opt/routerforge-server/management.py broker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+RuntimeMaxSec=100s
+TimeoutStopSec=5s
