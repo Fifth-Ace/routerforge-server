@@ -68,7 +68,16 @@ class Stream(unittest.TestCase):
             try:
                 with patch.object(m,'STREAM_SOCKET',path):
                     self.assertEqual(call(m.DOWNLOAD_PATH,download,MONITOR,dh)[0],401)
-                    self.assertEqual(call(m.IMPORT_PATH,wire,MONITOR,uh)[0],401)
+                    # Reject unauthorized uploads before reading the declared archive body.
+                    # Sending the whole body first races the server's intentional close:
+                    # http.client may raise BrokenPipeError before it can read the 401.
+                    conn=http_client(http.server_port)
+                    try:
+                        conn.request('POST',m.IMPORT_PATH,headers={'Authorization':'Bearer '+MONITOR,'Content-Length':str(len(wire)),**uh})
+                        res=conn.getresponse();self.assertEqual(res.status,401)
+                        self.assertEqual(json.loads(res.read())['error'],'MANAGEMENT_UNAUTHORIZED')
+                    finally:conn.close()
+                    self.assertEqual(b.rff_list(engine),[])
                     status,data,disposition=call(m.DOWNLOAD_PATH,download,headers=dh);self.assertEqual(status,200);self.assertEqual(data,wire);self.assertEqual(disposition,'attachment; filename="server-'+ident+'.rff"')
                     status,data,_=call(m.IMPORT_PATH,wire,headers=uh);self.assertEqual(status,200,data);new=json.loads(data)['result']['id'];rows=b.rff_list(engine);self.assertEqual(len(rows),1);self.assertEqual(rows[0]['id'],new);self.assertEqual(rows[0]['sha256'],hashlib.sha256(wire).hexdigest())
                     damaged=bytearray(wire);damaged[-25]^=1
