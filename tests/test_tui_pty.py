@@ -11,8 +11,8 @@ export NO_COLOR=1 TERM=xterm RFS_LANG=ru LC_ALL=C.UTF-8
 VERSION=1.1.0; APP_DIR=/nonexistent
 rfs_t(){ printf '%s' "$1"; }
 source "$1"
-rfs_update_probe(){ :; }
-rfs_update_status_text(){ printf 'FIXTURE CURRENT'; }
+rfs_update_probe(){ RFS_UPDATE_STATE=available; RFS_UPDATE_REMOTE_SHA=1234567890abcdef1234567890abcdef12345678; RFS_UPDATE_REMOTE_VERSION=1.1.0; }
+rfs_update_status_text(){ printf 'Установлена: 1.1.0 (aaaaaaaaaaaa)  →  Доступна: 1.1.0 (1234567890ab)  [ОБНОВЛЕНИЕ]'; }
 rfs_pause(){ :; }
 info(){ printf '%s\n' "$*"; }
 self_update(){ printf 'MOCK_UPDATE\n'; return 1; }
@@ -53,12 +53,10 @@ class TUI(unittest.TestCase):
         self.assertIn(CLEAR,data,'every frame must clear the full screen before rendering')
         return data.rsplit(CLEAR,1)[-1]
     def test_resize_preserves_choice_and_exit(self):
-        self.send('6\n');self.frame()
-        self.send('2');time.sleep(.12);self.resize(18,60)
-        self.wait_for(BACK_PROMPT+'2')
-        self.send('\n');self.wait_for('MOCK_UPDATE');self.frame()
+        self.send('7');time.sleep(.12);self.resize(18,60)
+        self.wait_for(ROOT_PROMPT+'7')
+        self.send('\n');self.wait_for('MOCK_UPDATE');self.frame(ROOT_PROMPT)
         self.resize(12,40);self.frame('RFS> ')
-        self.send('\n');self.frame('RFS> ')
         self.send('2\n');data=self.frame('RFS> ');self.assertIn('[1] Резервное копирование'.encode(),data)
         self.send('1\n');self.wait_for('MOCK_BACKUP');self.frame('RFS> ')
         self.send('0\n');self.frame('RFS> ')
@@ -83,8 +81,8 @@ class TUI(unittest.TestCase):
         self.send('0\n');self.wait_for('CLEAN_EXIT')
     def test_all_sections_restart_at_one_and_share_header(self):
         import re
-        expected=[4,2,4,4,4,2,1]
-        names=['Система и диагностика','Управление сервером','SSH и защита','Установка сервисов','Сканирование и отчёты','RouterForge Server','Настройки']
+        expected=[4,2,4,4,4,2]
+        names=['Система и диагностика','Управление сервером','SSH и защита','Установка сервисов','Сканирование и отчёты','Настройки']
         self.assertIn(CLEAR,self.initial)
         initial=self.initial.rsplit(CLEAR,1)[-1]
         header=initial.split('Главное меню'.encode(),1)[0]
@@ -97,6 +95,7 @@ class TUI(unittest.TestCase):
             self.assertTrue(body.startswith(names[page-1].encode()))
             self.assertEqual([int(x) for x in re.findall(rb'\[([0-9]+)\] ',body)],list(range(1,count+1))+[0])
             self.send('\n');root=self.frame(ROOT_PROMPT);self.assertTrue(root.startswith(header))
+        self.send('7\n');self.wait_for('MOCK_UPDATE');self.frame(ROOT_PROMPT)
         self.send('\n');self.wait_for('CLEAN_EXIT')
     def test_full_frame_overwrites_old_glyphs_after_resize(self):
         # Seed old logo glyphs. Overwrite alone would leave them to the right.
@@ -120,5 +119,37 @@ class TUI(unittest.TestCase):
         self.assertIn('SSH и защита','\n'.join(''.join(line) for line in screen))
         self.send('\n');self.frame(ROOT_PROMPT)
         self.send('\n');self.wait_for('CLEAN_EXIT')
+
+    def test_update_status_and_single_column_at_all_widths(self):
+        import re
+        for rows,cols,prompt in [(40,132,ROOT_PROMPT),(30,80,ROOT_PROMPT),(20,60,ROOT_PROMPT),(12,132,ROOT_PROMPT),(12,40,'RFS> ')]:
+            self.resize(rows,cols);data=self.frame(prompt).decode()
+            self.assertIn('1234567890ab',data)
+            self.assertTrue('ОБНОВЛЕНИЕ' in data or 'Обновление' in data or 'Доступно обновление' in data)
+            numbered=[line for line in data.splitlines() if re.search(r'\[[0-9]+\] ',line)]
+            self.assertEqual(len(numbered),8)
+            self.assertEqual([int(re.search(r'\[([0-9]+)\] ',line)[1]) for line in numbered],list(range(1,8))+[0])
+            self.assertTrue(all(len(line.rstrip('\r'))<=cols for line in numbered))
+            if cols>=80:self.assertIn('(VPS, Ubuntu, APT, мониторинг)',data)
+        self.send('\n');self.wait_for('CLEAN_EXIT')
+    def test_status_variants_and_hint_color(self):
+        import subprocess
+        script=r'''
+set -euo pipefail
+export NO_COLOR=1 LC_ALL=C.UTF-8
+source "$1"
+rfs_t(){ printf '%s' "$1"; }
+rfs_update_status_text(){ printf '%080d' 0; }
+RFS_UPDATE_STATE=available;RFS_UPDATE_REMOTE_SHA=1234567890abcdef1234567890abcdef12345678;RFS_UPDATE_REMOTE_VERSION=unknown
+rfs_update_display 40
+RFS_UPDATE_STATE=current; rfs_update_display 40
+RFS_UPDATE_STATE=unavailable; rfs_update_display 40
+RFS_RESET=$'\033[0m';RFS_GREEN=$'\033[32m';rfs_menu_cell '1|Меню|описание' 40;printf '\n'
+'''
+        data=subprocess.check_output(['bash','-c',script,'fixture',str(UI)]).decode()
+        self.assertIn('Доступно обновление: 1234567890ab',data)
+        self.assertIn('Версия актуальна',data)
+        self.assertIn('Проверка обновлений недоступна',data)
+        self.assertIn('\x1b[90m (описание)\x1b[0m',data)
 
 if __name__=='__main__':unittest.main()

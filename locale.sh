@@ -104,7 +104,7 @@ RFS_EN['Загрузить базу Country.mmdb для определения �
 RFS_EN['Country.mmdb уже существует. Обновить базу GeoIP?']='Country.mmdb exists. Update GeoIP database?'
 RFS_EN['Запустить сканирование']='Start scanning'
 RFS_EN['Ответьте Y или n']='Answer Y or n'
-RFS_EN['Новая версия доступна: пункт 10 или rfs self-update.']='Update available: option 10 or rfs self-update.'
+RFS_EN['Новая версия доступна: пункт 7 главного меню или rfs self-update.']='Update available: main menu option 7 or rfs self-update.'
 RFS_EN['Обновить RouterForge Server из']='Update RouterForge Server from'
 RFS_EN['Only program files are replaced. SSH, UFW and system services are untouched.']='Only program files are replaced. SSH, UFW and system services are untouched.'
 
@@ -193,9 +193,17 @@ rfs_t(){
 }
 rfs_language_menu(){
  local answer temp
- printf '
-[1] Русский  [2] English  [0] %s
-' "$(rfs_t 'Выход')"
+ if declare -F rfs_submenu_option >/dev/null; then
+ rfs_submenu_option '1|Русский|язык интерфейса'
+ rfs_submenu_option '2|English|язык интерфейса'
+ rfs_submenu_option '0|Назад'
+ else
+   printf '
+[1] Русский
+[2] English
+[0] %s
+' "$(rfs_t 'Назад')"
+ fi
  read -r -p "$(rfs_t 'Выберите язык [1 — Русский, 2 — English, 0 — назад]: ')" answer || return 0
  case "${answer:-0}" in
   1) answer=ru ;; 2) answer=en ;; 0) return 0 ;; *) return 1 ;;
@@ -227,3 +235,62 @@ RFS_EN['Настройки']='Settings'
 RFS_EN['Главное меню']='Main menu'
 RFS_EN['Выбор [0 / Enter — назад]: ']='Choice [0 / Enter - back]: '
 RFS_EN['Выбор [0 / Enter — выход]: ']='Choice [0 / Enter - exit]: '
+
+RFS_EN['движок резервирования']='backup engine'
+RFS_EN['состояние движка']='engine status'
+RFS_EN['профили репозиториев']='repository profiles'
+RFS_EN['справка CLI']='CLI help'
+RFS_EN['сетевые зависимости']='network dependencies'
+RFS_EN['новый сетевой профиль']='new network profile'
+RFS_EN['список заданий']='task list'
+RFS_EN['резервирование с прогрессом']='backup with progress'
+RFS_EN['доступные копии']='available backups'
+RFS_EN['извлечение файлов']='extract files'
+RFS_EN['установленные прокси']='installed proxies'
+RFS_EN['предпросмотр']='configuration preview'
+RFS_EN['список конфигураций']='configuration list'
+RFS_EN['создание и изменение']='create and edit'
+RFS_EN['запуск мониторинга']='start monitoring'
+RFS_EN['остановка мониторинга']='stop monitoring'
+RFS_EN['новые учётные данные']='new credentials'
+RFS_EN['общая папка Windows / NAS']='Windows / NAS share'
+RFS_EN['сетевой каталог Linux / NAS']='Linux / NAS directory'
+RFS_EN['язык интерфейса']='interface language'
+RFS_EN['Инвентаризация (только чтение)']='Inventory (read only)'
+RFS_EN['Мастер конфигурации Nginx']='Nginx configuration preview'
+RFS_EN['Управляемые профили']='Managed profiles'
+RFS_EN['Мастер управляемого профиля']='Managed profile wizard'
+RFS_EN['Команды управления конфигурацией']='Managed configuration commands'
+RFS_EN['Включить API']='Enable API'
+RFS_EN['Выключить API']='Disable API'
+RFS_EN['Сменить токен']='Rotate token'
+RFS_EN['VPS, Ubuntu, APT, мониторинг']='VPS, Ubuntu, APT, monitoring'
+RFS_EN['бэкапы, Reverse Proxy']='backups, reverse proxy'
+RFS_EN['SSH, UFW, ICMP']='SSH, UFW, ICMP'
+RFS_EN['приложения и панели']='applications and panels'
+RFS_EN['TLS, GeoIP, отчёты']='TLS, GeoIP, reports'
+RFS_EN['язык, проверка версии']='language, update check'
+RFS_EN['установка новой сборки']='install a new build'
+RFS_EN['ресурсы и сеть']='resources and network'
+RFS_EN['системные пакеты']='system packages'
+RFS_EN['списки пакетов']='package lists'
+RFS_EN['статус и токен']='status and token'
+RFS_EN['Restic, NAS, снимки']='Restic, NAS, snapshots'
+RFS_EN['конфигурация Nginx']='Nginx configuration'
+RFS_EN['настройка порта']='port configuration'
+RFS_EN['правила файрвола']='firewall rules'
+RFS_EN['правила UFW']='UFW rules'
+RFS_EN['фильтрация ICMP']='ICMP filtering'
+RFS_EN['установка панели']='panel installation'
+RFS_EN['установка сервиса']='service installation'
+RFS_EN['TLS-сканер']='TLS scanner'
+RFS_EN['проверка TLS']='TLS checks'
+RFS_EN['результаты сканирования']='scan results'
+RFS_EN['база стран']='country database'
+RFS_EN['русский или английский']='Russian or English'
+RFS_EN['запрос версии из GitHub']='check version on GitHub'
+RFS_EN['Доступно обновление']='Update available'
+RFS_EN['Версия актуальна']='Up to date'
+RFS_EN['Обновление']='Update'
+RFS_EN['Актуально']='Current'
+RFS_EN['Проверка недоступна']='Check unavailable'

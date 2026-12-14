@@ -97,7 +97,9 @@ backup_install_nas(){
 backup_connect_nas(){
  local name protocol source folder create
  read -r -p "$(rfs_t 'Имя профиля: ')" name || return 1
- printf '%s\n' '1) SMB / CIFS' '2) NFS' "0) $(rfs_t 'Назад')"
+ rfs_submenu_option '1|SMB / CIFS|общая папка Windows / NAS'
+ rfs_submenu_option '2|NFS|сетевой каталог Linux / NAS'
+ rfs_submenu_option '0|Назад'
  read -r -p "$(rfs_t 'Выбор [0 — назад/выход]: ')" protocol || return 0
  case "$protocol" in 1) protocol=smb;; 2) protocol=nfs;; 0|'') return 0;; *) die 'INVALID_NAS_PROTOCOL'; return 1;; esac
  protocol=${protocol,,}
@@ -111,11 +113,17 @@ backup_connect_nas(){
 }
 backup_menu(){
  rfs_heading 'Резервное копирование'
- local label i=0
- for label in 'Установить / проверить Restic' 'Статус резервирования' 'Хранилища' 'Команды Backup Center' 'Установить поддержку SMB / NFS' 'Подключить NAS' 'Задания резервирования' 'Запустить задание' 'Снимки хранилища' 'Восстановить снимок'; do
-   i=$((i+1)); printf '  %s) %s\n' "$i" "$(rfs_t "$label")"
- done
- printf '  0) %s\n' "$(rfs_t 'Назад')"
+ rfs_submenu_option '1|Установить / проверить Restic|движок резервирования'
+ rfs_submenu_option '2|Статус резервирования|состояние движка'
+ rfs_submenu_option '3|Хранилища|профили репозиториев'
+ rfs_submenu_option '4|Команды Backup Center|справка CLI'
+ rfs_submenu_option '5|Установить поддержку SMB / NFS|сетевые зависимости'
+ rfs_submenu_option '6|Подключить NAS|новый сетевой профиль'
+ rfs_submenu_option '7|Задания резервирования|список заданий'
+ rfs_submenu_option '8|Запустить задание|резервирование с прогрессом'
+ rfs_submenu_option '9|Снимки хранилища|доступные копии'
+ rfs_submenu_option '10|Восстановить снимок|извлечение файлов'
+ rfs_submenu_option '0|Назад'
  local choice name snapshot; read -r choice || return 0
  case "$choice" in
    1) backup_install;; 2) backup status;; 3) backup profiles;; 4) backup --help;;
@@ -128,22 +136,27 @@ backup_menu(){
 }
 
 proxy_menu(){
- if [[ "$RFS_LANG" == en ]]; then
-   printf '%s\n' 'Reverse Proxy Manager' '1) Inventory (read only)' '2) Nginx configuration preview' '3) Managed profiles' '4) Managed profile wizard' '5) Managed configuration commands' '0) Back'
- else
-   printf '%s\n' 'Reverse Proxy Manager' '1) Инвентаризация (только чтение)' '2) Мастер конфигурации Nginx' '3) Управляемые профили' '4) Мастер управляемого профиля' '5) Команды управления конфигурацией' '0) Назад'
- fi
+ printf '%s\n' 'Reverse Proxy Manager'
+ rfs_submenu_option '1|Инвентаризация (только чтение)|установленные прокси'
+ rfs_submenu_option '2|Мастер конфигурации Nginx|предпросмотр'
+ rfs_submenu_option '3|Управляемые профили|список конфигураций'
+ rfs_submenu_option '4|Мастер управляемого профиля|создание и изменение'
+ rfs_submenu_option '5|Команды управления конфигурацией|справка CLI'
+ rfs_submenu_option '0|Назад'
  local choice
  read -r choice || return 0
  case "$choice" in 1) proxy inventory;; 2) proxy wizard;; 3) proxy managed list;; 4) proxy managed wizard;; 5) proxy managed --help;; 0|'') return 0;; *) return 2;; esac
 }
 monitor_menu(){
  monitor status || true
- printf '%s\n' "$(rfs_t '1 — включить / 2 — выключить / 3 — сменить токен / 0 — назад')"
+ rfs_submenu_option '1|Включить API|запуск мониторинга'
+ rfs_submenu_option '2|Выключить API|остановка мониторинга'
+ rfs_submenu_option '3|Сменить токен|новые учётные данные'
+ rfs_submenu_option '0|Назад'
  local choice
  read -r choice || return 0
  case "$choice" in
-  1) monitor enable;; 2) monitor disable;; 3) monitor token rotate;; 0) return 0;; *) return 2;;
+  1) monitor enable;; 2) monitor disable;; 3) monitor token rotate;; 0|'') return 0;; *) return 2;;
  esac
 }
 updates(){ root || return 1; ubuntu || return 1; rfs_heading 'PRECHECK / APT'; confirm 'Выполнить apt update + upgrade без вопросов?' || { info 'CANCELLED'; return; }; export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l; apt-get update && apt-get -y -o Dpkg::Options::=--force-confold upgrade; rfs_heading RESULT; info 'APT: PASS'; }
@@ -604,7 +617,7 @@ rfs_check_update(){
  rfs_update_probe
  printf '%s\n' "$(rfs_update_status_text)"
  if [[ "$RFS_UPDATE_STATE" == available ]]; then
-   info 'Новая версия доступна: пункт 10 или rfs self-update.'
+   info 'Новая версия доступна: пункт 7 главного меню или rfs self-update.'
  fi
 }
 

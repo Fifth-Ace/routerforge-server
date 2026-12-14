@@ -63,38 +63,53 @@ rfs_geometry(){
 # Action IDs are internal only; selecting a number resolves against this catalog.
 rfs_menu_entries(){
  case "$1" in
- '') printf '%s\n' '1|Система и диагностика' '2|Управление сервером' '3|SSH и защита' '4|Установка сервисов' '5|Сканирование и отчёты' '6|RouterForge Server' '7|Настройки';;
- 1) printf '%s\n' '1|Состояние VPS' '2|Обновить Ubuntu' '21|Обновить кэш APT' '18|API мониторинга';;
- 2) printf '%s\n' '20|Резервное копирование' '19|Reverse Proxy Manager';;
- 3) printf '%s\n' '3|Подготовить SSH: указать порт вручную (без рестарта)' '4|Статус UFW' '5|Разрешить действующие SSH-порты в UFW' '6|ICMP DROP (опасно — отдельно подтверждается)';;
- 4) printf '%s\n' '11|Классический 3x-ui (MHSanaei)' '12|LucX-UI (AlexeyLCP)' '13|RKN Guard (Flecksis)' '14|MTProxyL (Liafanx)';;
- 5) printf '%s\n' '7|Установить RealiTLScanner' '8|Сканировать соседнюю сеть /24 (IP + время)' '9|Посмотреть отчёты' '16|Установить / обновить базу GeoIP Country.mmdb';;
- 6) printf '%s\n' '15|Проверить обновления RFS' '10|Обновить RFS';;
- 7) printf '%s\n' '17|Язык / Language';;
+ '') printf '%s\n' '1|Система и диагностика|VPS, Ubuntu, APT, мониторинг' '2|Управление сервером|бэкапы, Reverse Proxy' '3|SSH и защита|SSH, UFW, ICMP' '4|Установка сервисов|приложения и панели' '5|Сканирование и отчёты|TLS, GeoIP, отчёты' '7|Настройки|язык, проверка версии' 'update|Обновить RFS|установка новой сборки';;
+ 1) printf '%s\n' '1|Состояние VPS|ресурсы и сеть' '2|Обновить Ubuntu|системные пакеты' '21|Обновить кэш APT|списки пакетов' '18|API мониторинга|статус и токен';;
+ 2) printf '%s\n' '20|Резервное копирование|Restic, NAS, снимки' '19|Reverse Proxy Manager|конфигурация Nginx';;
+ 3) printf '%s\n' '3|Подготовить SSH: указать порт вручную (без рестарта)|настройка порта' '4|Статус UFW|правила файрвола' '5|Разрешить действующие SSH-порты|правила UFW' '6|ICMP DROP (опасно — отдельно подтверждается)|фильтрация ICMP';;
+ 4) printf '%s\n' '11|Классический 3x-ui (MHSanaei)|установка панели' '12|LucX-UI (AlexeyLCP)|установка панели' '13|RKN Guard (Flecksis)|установка сервиса' '14|MTProxyL (Liafanx)|установка сервиса';;
+ 5) printf '%s\n' '7|Установить RealiTLScanner|TLS-сканер' '8|Сканировать соседнюю сеть /24 (IP + время)|проверка TLS' '9|Посмотреть отчёты|результаты сканирования' '16|Установить / обновить базу GeoIP Country.mmdb|база стран';;
+ 7) printf '%s\n' '17|Язык / Language|русский или английский' '15|Проверить обновления RFS|запрос версии из GitHub';;
  esac
 }
 rfs_page_title(){
- local row
- while IFS= read -r row; do
-   if [[ "${row%%|*}" == "$1" ]]; then printf '%s' "${row#*|}"; return 0; fi
+ local key label hint
+ while IFS='|' read -r key label hint; do
+   if [[ "$key" == "$1" ]]; then printf '%s' "$label"; return 0; fi
  done < <(rfs_menu_entries '')
 }
-
+# Do not wrap: the primary label has priority; hints are optional in a narrow PTY.
 rfs_menu_cell(){
- local row=$1 limit=$2 key label prefix plain shade
- key=${row%%|*}; label=${row#*|}; label=$(rfs_t "$label")
+ local row=$1 limit=$2 key label hint prefix plain shade gray='' remaining suffix
+ IFS='|' read -r key label hint <<< "$row"
+ label=$(rfs_t "$label")
  if [[ -z "$key" ]]; then prefix=''; shade=$RFS_BLUE; else prefix=" [$key] "; shade=$RFS_GREEN; [[ "$label" != *ICMP* ]] || shade=$RFS_YELLOW; fi
  plain="$prefix$label"
- if (( ${#plain}>limit )); then plain="${plain:0:limit-1}…"; fi
- # Pad by visible characters, not ANSI bytes. Titles use the same cell width.
- local pad=$((limit-${#plain}))
+ if (( limit>0 && ${#plain}>limit )); then plain="${plain:0:limit-1}…"; fi
  if [[ -z "$key" || "$label" == *ICMP* ]]; then
-   printf '%s%s%s%*s' "$shade" "$plain" "$RFS_RESET" "$pad" ''
+   printf '%s%s%s' "$shade" "$plain" "$RFS_RESET"
  else
-   printf '%s%s%s%s%*s' "$shade" "${plain:0:${#prefix}}" "$RFS_RESET" "${plain:${#prefix}}" "$pad" ''
+   printf '%s%s%s%s' "$shade" "${plain:0:${#prefix}}" "$RFS_RESET" "${plain:${#prefix}}"
+ fi
+ if [[ -n "$hint" ]]; then
+   hint=$(rfs_t "$hint"); suffix=" ($hint)"
+   if (( limit>0 )); then
+     remaining=$((limit-${#plain}))
+     if (( remaining<7 )); then return 0; fi
+     if (( ${#suffix}>remaining )); then suffix=" (${hint:0:remaining-4}…)"; fi
+   fi
+   if [[ -t 1 && -z ${NO_COLOR:-} ]] || [[ -n "$RFS_RESET" ]]; then gray=$'\033[90m'; fi
+   printf '%s%s%s' "$gray" "$suffix" "$RFS_RESET"
  fi
 }
-# Header choice depends only on terminal geometry, never on the active page.
+# The legacy operational submenus use the same numbered, one-column rows.
+rfs_submenu_option(){
+ local limit=0
+ if [[ -t 0 && -t 1 ]]; then rfs_geometry; limit=$((RFS_COLS>1?RFS_COLS-1:1)); fi
+ rfs_menu_cell "$1" "$limit"; printf '\n'
+}
+# Header geometry is independent of page. Update status is never omitted merely
+# because of width; a shorter status precedes the menu in a narrow terminal.
 rfs_menu_header(){
  local cols=${RFS_COLS:-80} rows=${RFS_ROWS:-40} revision=local channel=dev limit
  limit=$((cols>1?cols-1:1))
@@ -102,20 +117,20 @@ rfs_menu_header(){
    rfs_banner; rfs_line; rfs_update_display; return
  fi
  if (( cols>=72 && rows>=26 )); then
-   rfs_banner
-   if (( cols>=110 )); then rfs_update_display "$limit"; fi
-   rfs_line
+   rfs_banner; rfs_update_display "$limit"; rfs_line
  elif (( rows>=13 && cols>=24 )); then
    [[ ! -r "$APP_DIR/revision" ]] || read -r revision < "$APP_DIR/revision"
    [[ ! -r "$APP_DIR/channel" ]] || read -r channel < "$APP_DIR/channel"
    rfs_menu_cell "|RouterForge Server  $VERSION" "$limit"; printf '\n'
    rfs_menu_cell "|$(rfs_t 'Сборка'): ${revision:0:12}  |  $(rfs_t 'Канал'): $channel" "$limit"; printf '\n'
- elif (( rows>=11 && cols>=24 )); then
-   rfs_menu_cell "|RouterForge Server  $VERSION" "$limit"; printf '\n'
+   rfs_update_display "$limit"
+ else
+   # On short terminals reserve rows for selections and the input prompt.
+   rfs_update_display "$limit"
  fi
 }
 rfs_draw_menu(){
- local page=${RFS_MENU_PAGE:-} cols=${RFS_COLS:-80} rows=${RFS_ROWS:-40} line i width limit back='Выход' title='Главное меню'
+ local page=${RFS_MENU_PAGE:-} cols=${RFS_COLS:-80} rows=${RFS_ROWS:-40} line i limit back='Выход' title='Главное меню'
  local -a entries=() visible=()
  mapfile -t entries < <(rfs_menu_entries "$page")
  for ((i=0;i<${#entries[@]};i++)); do visible+=("$((i+1))|${entries[i]#*|}"); done
@@ -123,21 +138,12 @@ rfs_draw_menu(){
  rfs_menu_header
  if [[ "${RFS_TUI_ACTIVE:-0}" != 1 ]]; then
    rfs_title "$title"
-   for line in "${visible[@]}"; do rfs_option "${line%%|*}" "${line#*|}"; done
+   for line in "${visible[@]}"; do rfs_menu_cell "$line" 0; printf '\n'; done
    rfs_option 0 "$back"; rfs_line; return
  fi
  limit=$((cols>1?cols-1:1))
  if (( rows>=11 )); then rfs_menu_cell "|$title" "$limit"; printf '\n'; fi
- if (( cols>=100 && rows<13 )); then
-   width=$(((cols-4)/2))
-   for ((i=0;i<${#visible[@]};i+=2)); do
-     rfs_menu_cell "${visible[i]}" "$width"; printf '  '
-     if (( i+1<${#visible[@]} )); then rfs_menu_cell "${visible[i+1]}" "$width"; fi
-     printf '\n'
-   done
- else
-   for line in "${visible[@]}"; do rfs_menu_cell "$line" "$limit"; printf '\n'; done
- fi
+ for line in "${visible[@]}"; do rfs_menu_cell "$line" "$limit"; printf '\n'; done
  rfs_menu_cell "0|$back" "$limit"; printf '\n'
 }
 rfs_menu_frame(){
@@ -200,14 +206,34 @@ rfs_update_refresh(){
  fi
 }
 rfs_update_display(){
- local line state_color= limit=${1:-0}
+ local line state_color= limit=${1:-0} state=${RFS_UPDATE_STATE:-unavailable} revision=${RFS_UPDATE_REMOTE_SHA:-unknown} version=${RFS_UPDATE_REMOTE_VERSION:-unknown}
  line=$(rfs_update_status_text)
- if (( limit>2 && ${#line}+1>limit )); then line="${line:0:limit-2}…"; fi
- case "${RFS_UPDATE_STATE:-unavailable}" in
-  available) state_color="$RFS_YELLOW" ;;
-  current) state_color="$RFS_GREEN" ;;
-  *) state_color="$RFS_DIM" ;;
+ case "$state" in
+   available) state_color="$RFS_YELLOW";;
+   current) state_color="$RFS_GREEN";;
+   *) state_color="$RFS_DIM";;
  esac
+ if (( limit>0 && ${#line}+1>limit )); then
+   case "$state" in
+     available)
+       line="$(rfs_t 'Доступно обновление')"
+       if [[ "$revision" =~ ^[a-f0-9]{40}$ ]]; then line+=": ${revision:0:12}"; fi
+       if [[ "$version" != unknown ]] && (( ${#line}+${#version}+4<=limit )); then line+=" ($version)"; fi
+       ;;
+     current) line="$(rfs_t 'Версия актуальна')";;
+     *) line="$(rfs_t 'Проверка обновлений недоступна')";;
+   esac
+   if (( ${#line}+1>limit )); then
+     case "$state" in
+       available) line="$(rfs_t 'Обновление')"; if [[ "$revision" =~ ^[a-f0-9]{40}$ ]]; then line+=" ${revision:0:12}"; fi;;
+       current) line="$(rfs_t 'Актуально')";;
+       *) line="$(rfs_t 'Проверка недоступна')";;
+     esac
+   fi
+   if (( ${#line}+1>limit )); then
+     if (( limit>1 )); then line="${line:0:limit-2}…"; else line=''; fi
+   fi
+ fi
  printf ' %s%s%s\n' "$state_color" "$line" "$RFS_RESET"
 }
 rfs_menu(){
@@ -241,7 +267,10 @@ rfs_menu(){
      info 'Неизвестный пункт'; continue
    fi
    choice=${choices[choice-1]%%|*}
-   if [[ -z "$RFS_MENU_PAGE" ]]; then RFS_MENU_PAGE=$choice; continue; fi
+   if [[ -z "$RFS_MENU_PAGE" ]]; then
+     if [[ "$choice" == update ]]; then choice=10
+     else RFS_MENU_PAGE=$choice; continue; fi
+   fi
    if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then rfs_geometry; fi
    rfs_redraw
    rfs_menu_header

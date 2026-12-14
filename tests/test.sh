@@ -150,7 +150,7 @@ rfs_menu || result=$?
 [[ $result == 75 ]] || { echo "RESTART_EXPECTED_75_GOT_$result"; exit 1; }
 MOCK
 # Avoid starting any app: test only the subshell restart signal.
-printf '6\n2\n' | bash "$D/restart-fixture.sh" "$PWD/manager.sh" "$D" >/dev/null
+printf '7\n' | bash "$D/restart-fixture.sh" "$PWD/manager.sh" "$D" >/dev/null
 printf 'P8_SELF_UPDATE_REEXEC: PASS\n'
 
 # P9 regression checks: head must resolve to the system utility; report viewing is read-only.
