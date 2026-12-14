@@ -526,7 +526,9 @@ def full_server_plan(e, mountinfo=None):
 
 
 def task_backup(e, t, queued_key=None):
-    spec = e.profile(t['profile']); e.destination(spec)
+    spec = e.profile(t['profile'])
+    if t.get('format')=='rff': RFFProgress(spec.get('backend')=='sftp').begin('prepare')
+    e.destination(spec)
     mode = t['mode']; paths = t['paths']
     if mode=='full':
         plan=full_server_plan(e)
@@ -626,6 +628,18 @@ def run_status(e, ident, log=False):
         for line in reversed(r['log_tail'].replace('\r','\n').splitlines()):
             try: event=json.loads(line)
             except ValueError: continue
+            if isinstance(event,dict) and event.get('message_type')=='rff_progress':
+                phases=event.get('phases');started=event.get('phase_started')
+                if phases not in (RFFProgress(False).phases,RFFProgress(True).phases) or event.get('phase') not in phases or type(started) not in (int,float) or not 0<started<=time.time()+60:continue
+                fields=('message_type','phase','phases','phase_started','entries','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings')
+                progress={k:event[k] for k in fields if k in event}
+                end=time.time()
+                if r['state'] in TERMINAL and r.get('finished'):
+                    try: end=dt.datetime.fromisoformat(r['finished'].replace('Z','+00:00')).timestamp()
+                    except (ValueError,TypeError): pass
+                progress['phase_seconds']=max(0,int(end-progress['phase_started']))
+                progress['run_seconds']=max(0,int(end-r['created_epoch']))
+                r['progress']=progress;break
             if isinstance(event,dict) and event.get('message_type') in ('status','summary'):
                 r['progress']={k:event[k] for k in ('message_type','percent_done','total_files','files_done','total_bytes','bytes_done','seconds_elapsed','seconds_remaining','snapshot_id') if k in event}; break
     return r
@@ -1421,23 +1435,96 @@ def rff_verify(source, archive_copy, work, key):
         rff_stop(process); worker.join()
 
 
+class RFFProgress:
+    """Best-effort telemetry only. No synthetic percent or extra filesystem walk."""
+    def __init__(self, remote=False):
+        self.phases=['prepare','scan','pack','verify']+(['upload','readback','hash'] if remote else [])+['publish','rotate']
+        self.phase=None;self.started=0;self.clock=0;self.last=0;self.values={}
+    def begin(self,phase,**values):
+        self.phase=phase;self.started=time.time();self.clock=time.monotonic();self.last=0;self.values={}
+        self.report(force=True,**values)
+    def report(self,force=False,**values):
+        self.values.update(values)
+        now=time.monotonic()
+        if not force and now-self.last<1: return
+        self.last=now
+        event=dict(message_type='rff_progress',phase=self.phase,phases=self.phases,phase_started=self.started,**self.values)
+        if 'bytes_done' in self.values and now>self.clock:
+            event['rate_bytes']=int(self.values['bytes_done']/max(now-self.clock,.1))
+        try: print(json.dumps(event,separators=(',',':')),flush=True)
+        except OSError: pass
+    @contextlib.contextmanager
+    def observe_upload(self,p,alias,path,total,interval=5):
+        # SFTP batch suppresses its terminal meter. Observe the actual size of
+        # this run's unique remote staging file. A failed telemetry probe must
+        # not interrupt the transfer; the regular readback/hash still decides success.
+        import threading
+        stop=threading.Event()
+        def watch():
+            while not stop.wait(interval):
+                try:
+                    rows=sftp_batch(p,alias,['ls -ln '+path],timeout=5)
+                    size=remote_progress_size(rows,total)
+                    if size is not None and not stop.is_set():self.report(bytes_done=size)
+                except Exception: pass
+        thread=threading.Thread(target=watch,daemon=True);thread.start()
+        complete=False
+        try:
+            yield
+            complete=True
+        finally:
+            stop.set();thread.join()
+            if complete:self.report(force=True,bytes_done=total)
+    @contextlib.contextmanager
+    def observe_download(self,path,total):
+        # Observe the actual local file written by the existing SFTP client.
+        # This is not a second transfer and never changes the transfer result.
+        import threading
+        stop=threading.Event()
+        def sample():
+            try: self.report(bytes_done=min(path.stat().st_size,total))
+            except OSError: pass
+        def watch():
+            while not stop.wait(1): sample()
+        thread=threading.Thread(target=watch,daemon=True);thread.start()
+        try: yield
+        finally:
+            stop.set();thread.join();sample();self.report(force=True)
+
+
+def remote_progress_size(rows,total):
+    if len(rows)!=1:return None
+    fields=rows[0].split(None,8)
+    if len(fields)!=9 or not fields[0].startswith('-') or not fields[4].isdigit():return None
+    size=int(fields[4]);return size if 0<=size<=total else None
+
+
+class RFFProgressReader:
+    def __init__(self,source,progress):self.source=source;self.progress=progress;self.size=0
+    def read(self,n):
+        data=self.source.read(n);self.size+=len(data);self.progress.report(bytes_done=self.size);return data
+
+
 class RFFArchiveWriter:
-    def __init__(self, stream):
-        self.stream=stream; self.digest=hashlib.sha256(); self.size=0
+    def __init__(self, stream, progress=None):
+        self.stream=stream; self.digest=hashlib.sha256(); self.size=0;self.progress=progress
     def write(self,data):
         n=self.stream.write(data)
-        if n: self.digest.update(memoryview(data)[:n]); self.size+=n
+        if n:
+            self.digest.update(memoryview(data)[:n]); self.size+=n
+            if self.progress:self.progress.report(archive_bytes=self.size)
         return n
 
 
-def rff_commit(catalog, work, details, writer, storage='server', remote=None):
+def rff_commit(catalog, work, details, writer, storage='server', remote=None, progress=None):
     ident=uuid.uuid4().hex; entry=work/'entry'; archive=entry/'archive.rff'
     require(archive.stat().st_size==writer.size,'RFF_ARCHIVE_SIZE_CHANGED')
     details=dict(details,id=ident,bytes=writer.size,sha256=writer.digest.hexdigest(),storage=storage)
     atomic_json(entry/'metadata.json',details)
     # One atomic rename of an entirely completed directory on its destination.
-    if remote:remote_publish(remote,entry,details,work)
+    if remote:remote_publish(remote,entry,details,work,progress=progress)
     else:
+        if progress:progress.begin('publish',archive_size=writer.size)
         entry.rename(catalog/ident)
         fd=os.open(catalog,os.O_RDONLY|os.O_DIRECTORY)
         try:
@@ -1718,29 +1805,37 @@ def remote_catalog_ensure(remote):
         sftp_batch(p,alias,['mkdir '+base,'cd '+base])
 
 
-def file_digest(path):
+def file_digest(path,progress=None):
     h=hashlib.sha256();size=0
     with path.open('rb') as f:
         for block in iter(lambda:f.read(1024*1024),b''):
             h.update(block);size+=len(block)
+            if progress:progress.report(bytes_done=size)
+    if progress:progress.report(force=True,bytes_done=size)
     return size,h.hexdigest()
 
 
-def remote_publish(remote, entry, details, work):
+def remote_publish(remote, entry, details, work, progress=None):
+    if progress:progress.begin('upload',archive_size=details['bytes'],total_bytes=details['bytes'])
     remote_catalog_ensure(remote)
     p,alias,base=remote; ident=details['id']; partial=base+'/.partial-'+ident; final=base+'/'+ident
     sftp_batch(p,alias,['mkdir '+partial])
     try:
         print('PHASE: SFTP UPLOAD',file=sys.stderr,flush=True)
-        sftp_batch(p,alias,['put '+sftp_quote(entry/'archive.rff')+' '+partial+'/archive.rff',
-                           'put '+sftp_quote(entry/'metadata.json')+' '+partial+'/metadata.json'],timeout=None)
+        with (progress.observe_upload(p,alias,partial+'/archive.rff',details['bytes']) if progress else contextlib.nullcontext()):
+            sftp_batch(p,alias,['put '+sftp_quote(entry/'archive.rff')+' '+partial+'/archive.rff',
+                               'put '+sftp_quote(entry/'metadata.json')+' '+partial+'/metadata.json'],timeout=None)
         # Read back stored bytes, not just a successful SSH command or local hash.
         print('PHASE: SFTP VERIFY',file=sys.stderr,flush=True)
         verify=entry/'archive.rff';verify.unlink()
         sidecar=work/'remote-metadata.json'
-        sftp_batch(p,alias,['get '+partial+'/archive.rff '+sftp_quote(verify),
-                           'get '+partial+'/metadata.json '+sftp_quote(sidecar)],timeout=None)
-        require(file_digest(verify)==(details['bytes'],details['sha256']) and sidecar.read_bytes()==(entry/'metadata.json').read_bytes(),'RFF_REMOTE_VERIFY_FAILED')
+        if progress:progress.begin('readback',bytes_done=0,total_bytes=details['bytes'])
+        with (progress.observe_download(verify,details['bytes']) if progress else contextlib.nullcontext()):
+            sftp_batch(p,alias,['get '+partial+'/archive.rff '+sftp_quote(verify),
+                               'get '+partial+'/metadata.json '+sftp_quote(sidecar)],timeout=None)
+        if progress:progress.begin('hash',bytes_done=0,total_bytes=details['bytes'])
+        require(file_digest(verify,progress=progress)==(details['bytes'],details['sha256']) and sidecar.read_bytes()==(entry/'metadata.json').read_bytes(),'RFF_REMOTE_VERIFY_FAILED')
+        if progress:progress.begin('publish',archive_size=details['bytes'])
         sftp_batch(p,alias,['rename '+partial+' '+final])
     except BaseException:
         # Only the unique staging directory from this operation is eligible.
@@ -1799,7 +1894,8 @@ def direct_remove(e,storage,ident,identity):
         (target/'archive.rff').unlink();(target/'metadata.json').unlink();target.rmdir()
 
 
-def direct_rotate(e,t,new):
+def direct_rotate(e,t,new,progress=None):
+    warnings=0
     registry=direct_owned(e,t);registry.append({'id':new['id'],'storage':new['storage'],'created_epoch':new['created_epoch'],'pinned':False})
     p=direct_owned_path(e,t);atomic_json(p,registry)
     keep=t['retention']['last'];days=t.get('max_age_days',0)
@@ -1812,8 +1908,9 @@ def direct_rotate(e,t,new):
             except (Failure,RFFError,OSError,ValueError,subprocess.SubprocessError):
                 # New backup is already durable. Retain the record for retry;
                 # never turn a cleanup failure into deletion of other copies.
-                print('WARNING: RFF ROTATION FAILED '+r['id'],flush=True);continue
+                print('WARNING: RFF ROTATION FAILED '+r['id'],flush=True);warnings+=1;continue
             registry.remove(r);atomic_json(p,registry)
+    if progress:progress.report(force=True,rotation_warnings=warnings)
     return new
 
 
@@ -1852,7 +1949,7 @@ def direct_walk(source, excludes, skip_roots):
             with os.scandir(path) as children: stack.extend(Path(x.path) for x in children)
 
 
-def direct_pack(plan,work,output,compression,key):
+def direct_pack(plan,work,output,compression,key,progress=None):
     marker=work/MARKER;empty=work/'empty';empty.mkdir()
     rel=lambda p:str(p.relative_to('/'))
     # No shell interpolation. Transform only member/hardlink names, not symlink targets.
@@ -1863,6 +1960,8 @@ def direct_pack(plan,work,output,compression,key):
     boundaries={Path(p) for p in plan.get('mount_boundaries',[])}
     local_mounts={Path(p) for p in plan.get('local_mounts',[])}
     names=work/'names'
+    entries=0
+    if progress:progress.begin('scan',entries=0)
     with names.open('wb') as out:
         def add(p):out.write(os.fsencode(rel(p))+b'\0')
         add(marker)
@@ -1871,7 +1970,12 @@ def direct_pack(plan,work,output,compression,key):
             # For explicitly selected local disks beneath /mnt or /media,
             # lift only that generic mount-tree exclusion for that source.
             effective=[x for x in excludes if not (root in local_mounts and x in (Path('/mnt'),Path('/media')) and within(root,x))]
-            for path in direct_walk(root,effective,(roots|boundaries)-{root}):add(path)
+            for path in direct_walk(root,effective,(roots|boundaries)-{root}):
+                add(path);entries+=1
+                if progress:progress.report(entries=entries)
+    if progress:
+        progress.report(force=True,entries=entries)
+        progress.begin('pack',entries=entries,archive_bytes=0)
     cmd=['tar','--format=pax','--numeric-owner','--acls','--xattrs','--xattrs-include=*','--sparse','--no-recursion','--null','--verbatim-files-from','--transform='+transform,'-C','/','-cf','-','-T',str(names)]
     return rff_pack_command(cmd,output,compression,key,key is not None)
 
@@ -1879,6 +1983,7 @@ def direct_pack(plan,work,output,compression,key):
 def direct_backup(e,t,plan,queued_key=None):
     key=queued_key if queued_key is not None else direct_task_key(e,t);storage='nas:'+t['profile'];compression=t['compression']
     rff_dependencies();remote=remote_rff(e,storage)
+    progress=RFFProgress(bool(remote))
     catalog=rff_catalog(e) if remote else rff_catalog(e,storage)
     with tempfile.TemporaryDirectory(prefix='.direct-',dir=catalog) as tmp:
         work=Path(tmp);entry=work/'entry';entry.mkdir(mode=0o700)
@@ -1886,15 +1991,19 @@ def direct_backup(e,t,plan,queued_key=None):
         (work/MARKER).write_text(json.dumps(meta,ensure_ascii=False),encoding='utf-8')
         print('PHASE: DIRECT RFF CAPTURE',flush=True)
         with (entry/'archive.rff').open('xb') as out:
-            writer=RFFArchiveWriter(out);total=direct_pack(plan,work,writer,compression,key);out.flush();os.fsync(out.fileno())
+            writer=RFFArchiveWriter(out,progress);total=direct_pack(plan,work,writer,compression,key,progress);out.flush();os.fsync(out.fileno())
+        progress.report(force=True,archive_bytes=writer.size)
         print('PHASE: VERIFY RFF',flush=True)
+        progress.begin('verify',bytes_done=0,total_bytes=writer.size)
         with (entry/'archive.rff').open('rb') as src, open(os.devnull,'wb') as sink:
-            verified=rff_verify(src,sink,work,key)
+            reader=RFFProgressReader(src,progress);verified=rff_verify(reader,sink,work,key)
+            progress.report(force=True,bytes_done=reader.size)
         require(verified['snapshot']==meta,'RFF_CAPTURE_VERIFY_FAILED')
         details={'snapshot':meta,'format':{'version':2,'profile':compression,'encrypted':key is not None,'compressed_bytes':total},'task_identity':t['identity'],'task_id':t['id'],'created_epoch':time.time()}
-        result=rff_commit(catalog,work,details,writer,storage,remote=remote)
+        result=rff_commit(catalog,work,details,writer,storage,remote=remote,progress=progress)
         # Only after archive verification AND storage commit can rotation run.
-        direct_rotate(e,t,result)
+        progress.begin('rotate',archive_size=writer.size)
+        direct_rotate(e,t,result,progress=progress)
         return result['id']
 
 

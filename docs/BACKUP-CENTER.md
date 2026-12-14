@@ -131,3 +131,27 @@ W4.9D, and `bare_metal_restore` remains false.
 недостающих папок; просмотр каталогов остаётся операцией только чтения.
 Существующие файлы не изменяются. Для Restic новый репозиторий по-прежнему
 должен быть пустым, для RFF разрешено подключение существующего каталога.
+
+## Live progress / W4.13 RFF
+
+New Direct RFF worker runs emit structured `rff_progress` events to the existing
+per-run log. `run` returns the latest event with the current phase, phase list,
+phase and total elapsed time, and measured counters where available. This also
+works after reconnecting to the UI; no change to the archive format or worker
+lifecycle is required. The old Restic `status`/`summary` progress is unchanged.
+
+Local or mounted storage: preparation, file enumeration, RFF capture, archive
+verification, publication, rotation. Managed SFTP additionally reports upload,
+readback and SHA-256 comparison before publication. During file enumeration and
+compression the true final size/time is unknown, so display entries found and
+actual compressed bytes rather than a synthetic percentage. During verification
+show consumed archive bytes; SFTP upload samples the visible size of the unique
+remote staging archive with an optional read-only `ls -ln` every five seconds.
+If the NAS does not return a usable size, show the phase and elapsed time without
+inventing a percentage. The size is not a durability guarantee; the existing
+complete readback and SHA-256 comparison still determine success. Readback samples
+the actual local file size, and the final hash stage reports bytes hashed. Transfer
+and verification semantics, task scheduling and rotation policy are unchanged.
+A rotation cleanup failure is a warning, not a failure of the newly verified copy.
+Do not restart an active backup just to update the progress display; older workers
+continue to emit their original phase log messages without the new counters.

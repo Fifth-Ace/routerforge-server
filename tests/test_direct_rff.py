@@ -31,6 +31,56 @@ class DirectRFF(unittest.TestCase):
     def ids(self):return {x['id'] for x in b.rff_list(self.e,self.storage)}
     def wire(self,ident):
         out=io.BytesIO();b.rff_download(self.e,ident,out,self.storage);return out.getvalue()
+    def test_progress_events_and_terminal_history(self):
+        task=self.task()
+        with patch.object(b.subprocess,'run'):
+            queued=b.start(self.e,'backup',task['id'])
+        log=self.e.runs/(queued['id']+'.log')
+        with log.open('w') as stream,contextlib.redirect_stdout(stream):
+            b.execute(self.e,queued['id'])
+        events=[json.loads(line) for line in log.read_text().splitlines() if line.startswith('{')]
+        phases=list(dict.fromkeys(x['phase'] for x in events))
+        self.assertEqual(phases,['prepare','scan','pack','verify','publish','rotate'])
+        self.assertTrue(all(x['message_type']=='rff_progress' for x in events))
+        self.assertEqual([x['entries'] for x in events if x['phase']=='scan'][-1],4)
+        size=(self.repo/b.run_get(self.e,queued['id'])['result_archive']/'archive.rff').stat().st_size
+        self.assertEqual([x['archive_bytes'] for x in events if x['phase']=='pack'][-1],size)
+        self.assertEqual([x['bytes_done'] for x in events if x['phase']=='verify'][-1],size)
+        row=b.run_status(self.e,queued['id'],True)
+        self.assertEqual(row['state'],'success');self.assertEqual(row['progress']['phase'],'rotate')
+        self.assertEqual(row['progress']['archive_size'],size)
+        self.assertGreaterEqual(row['progress']['phase_seconds'],0)
+        # A malformed line must not break status polling or displace valid telemetry.
+        with log.open('a') as stream:stream.write('\n{"message_type":"rff_progress","phase_started":"bad"}\n')
+        self.assertEqual(b.run_status(self.e,queued['id'],True)['progress']['phase'],'rotate')
+
+    def test_upload_progress_is_optional_and_exact(self):
+        import threading
+        sample='-rw-r--r-- 1 1000 1000 125 Dec 14 12:00 archive.rff'
+        self.assertEqual(b.remote_progress_size([sample],500),125)
+        self.assertIsNone(b.remote_progress_size([sample],100))
+        self.assertIsNone(b.remote_progress_size(['not an ls record'],500))
+        progress=b.RFFProgress(True);out=io.StringIO();polled=threading.Event()
+        original_report=progress.report
+        def report(**kwargs):
+            original_report(**kwargs)
+            if kwargs.get('bytes_done')==125:polled.set()
+        progress.report=report
+        with contextlib.redirect_stdout(out),patch.object(b,'sftp_batch',return_value=[sample]):
+            progress.begin('upload',total_bytes=500,archive_size=500);progress.last=0
+            with progress.observe_upload(self.root,'fixture','/partial/archive.rff',500,interval=.01):
+                self.assertTrue(polled.wait(2))
+        events=[json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertIn(125,[x.get('bytes_done') for x in events])
+        self.assertEqual(events[-1]['bytes_done'],500)
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out),patch.object(b,'sftp_batch',side_effect=b.Failure('telemetry unavailable')):
+            progress.begin('upload',total_bytes=500,archive_size=500)
+            with self.assertRaisesRegex(RuntimeError,'transfer failed'):
+                with progress.observe_upload(self.root,'fixture','/partial/archive.rff',500,interval=.01):
+                    raise RuntimeError('transfer failed')
+        self.assertFalse(any(x.get('bytes_done')==500 for x in map(json.loads,out.getvalue().splitlines())))
+
     def test_roundtrip_optional_encryption_and_links(self):
         for encrypted in (False,True):
             key='ab'*32 if encrypted else None;t=self.task(name='encrypted' if encrypted else 'open',encrypted=encrypted,key=key,compression='maximum' if encrypted else 'fast')
