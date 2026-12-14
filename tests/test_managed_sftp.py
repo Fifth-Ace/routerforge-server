@@ -75,13 +75,26 @@ class RealSFTP(unittest.TestCase):
             try:
                 subprocess.run(['useradd','-M','-d',str(home),'-s','/bin/sh',user],check=True);created=True
                 subprocess.run(['chpasswd'],input=user+':'+password+'\n',text=True,check=True)
-                account=pwd.getpwnam(user);os.chown(home,account.pw_uid,account.pw_gid)
+                account=pwd.getpwnam(user);os.chown(home,account.pw_uid,account.pw_gid);home.chmod(0o755)
+                # Install the fixture key before sshd starts. An explicit, root-owned
+                # public-key file avoids dependence on distro-specific home defaults.
+                subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(root/'clientkey')],check=True)
+                authorized=root/'authorized_keys';authorized.write_text((root/'clientkey.pub').read_text());authorized.chmod(0o644)
                 with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
                 subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(root/'hostkey')],check=True)
                 Path('/run/sshd').mkdir(exist_ok=True)
-                config=root/'sshd_config';config.write_text(f'Port {port}\nListenAddress 127.0.0.1\nHostKey {root}/hostkey\nPidFile {root}/sshd.pid\nPasswordAuthentication yes\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin no\nAllowUsers {user}\nSubsystem sftp internal-sftp\nForceCommand internal-sftp\n')
+                config=root/'sshd_config';config.write_text(f'Port {port}\nListenAddress 127.0.0.1\nHostKey {root}/hostkey\nPidFile {root}/sshd.pid\nPasswordAuthentication yes\nPubkeyAuthentication yes\nAuthorizedKeysFile {authorized}\nStrictModes yes\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin no\nAllowUsers {user}\nLogLevel DEBUG1\nSubsystem sftp internal-sftp\nForceCommand internal-sftp\n')
+                sshd=shutil.which('sshd')
+                subprocess.run([sshd,'-t','-f',str(config)],check=True)
+                # OpenSSH >=9.8 penalizes repeated unauthenticated keyscan and
+                # failed-login connections. Exempt ONLY this loopback test server
+                # if supported; never modify the system sshd or product SSH policy.
+                exempt=['-o','PerSourcePenaltyExemptList=127.0.0.1/32']
+                support=subprocess.run([sshd,'-t','-f',str(config),*exempt],capture_output=True)
+                options=exempt if support.returncode==0 else []
+                print('FIXTURE / OpenSSH loopback penalty exemption:',bool(options),flush=True)
                 with (root/'sshd.log').open('w') as log:
-                    proc=subprocess.Popen([shutil.which('sshd'),'-D','-e','-f',str(config)],stderr=log,stdout=log)
+                    proc=subprocess.Popen([sshd,'-D','-e','-f',str(config),*options],stderr=log,stdout=log)
                     for _ in range(50):
                         try:
                             with socket.create_connection(('127.0.0.1',port),timeout=.2):break
@@ -98,18 +111,16 @@ class RealSFTP(unittest.TestCase):
                     restored=root/'restored';e.run(profile,'restore',snapshots[0]['id'],'--target',str(restored),capture=True)
                     self.assertEqual((restored/src.relative_to('/')/'payload').read_text(),'managed SFTP roundtrip')
                     e.run(profile,'check',capture=True)
-                    # No credentials are returned and wrong pin cannot create a profile.
-                    with self.assertRaisesRegex(b.Failure,'SFTP_HOST_KEY_CHANGED'):
-                        b.profile_add_rpc(e,dict(spec,id='wrong',repository=str(home/'Wrong'),credentials=dict(cred,fingerprint='SHA256:'+'Z'*43)))
-                    self.assertFalse((home/'Wrong').exists())
-                    with self.assertRaises(b.Failure):
-                        b.profile_add_rpc(e,dict(spec,id='wrongpass',repository=str(home/'WrongPass'),credentials=dict(cred,secret='wrong-password')))
-                    self.assertFalse((home/'WrongPass').exists())
                     # Key import uses the same pinned host but does not store a password.
-                    subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(root/'clientkey')],check=True)
-                    authdir=home/'.ssh';authdir.mkdir(mode=0o700);os.chown(authdir,account.pw_uid,account.pw_gid)
-                    authorized=authdir/'authorized_keys';authorized.write_text((root/'clientkey.pub').read_text());authorized.chmod(0o600);os.chown(authorized,account.pw_uid,account.pw_gid)
-                    keyengine=b.Engine(root/'key-engine');keyprofile=b.profile_add_rpc(keyengine,dict(spec,initialize=False,credentials=dict(cred,auth='key',secret=(root/'clientkey').read_text())))
+                    # Do all positive round trips before deliberately failing auth.
+                    print('FIXTURE / private-key authentication',flush=True)
+                    keyengine=b.Engine(root/'key-engine')
+                    classifier=b.sftp_failure
+                    def report_sftp_failure(stderr):
+                        print('FIXTURE / SFTP stderr: '+stderr.strip(),file=sys.stderr,flush=True)
+                        return classifier(stderr)
+                    with patch.object(b,'sftp_failure',side_effect=report_sftp_failure):
+                        keyprofile=b.profile_add_rpc(keyengine,dict(spec,initialize=False,credentials=dict(cred,auth='key',secret=(root/'clientkey').read_text())))
                     self.assertEqual(len(json.loads(keyengine.run(keyprofile,'snapshots','--json',capture=True).stdout)),1)
                     self.assertFalse((keyengine.profile_path('nas')/'sftp-password').exists())
                     # Existing repo reattaches without any manual ssh config.
@@ -139,7 +150,20 @@ class RealSFTP(unittest.TestCase):
                     self.assertEqual(output.getvalue(),(dest/third/'archive.rff').read_bytes())
                     result=b.rff_import(fresh,io.BytesIO(output.getvalue()),None,'server')
                     self.assertEqual(result['snapshot']['type'],'server-direct-backup-v1')
+                    # No credentials are returned and wrong pin cannot create a profile.
+                    with self.assertRaisesRegex(b.Failure,'SFTP_HOST_KEY_CHANGED'):
+                        b.profile_add_rpc(e,dict(spec,id='wrong',repository=str(home/'Wrong'),credentials=dict(cred,fingerprint='SHA256:'+'Z'*43)))
+                    self.assertFalse((home/'Wrong').exists())
+                    with self.assertRaises(b.Failure):
+                        b.profile_add_rpc(e,dict(spec,id='wrongpass',repository=str(home/'WrongPass'),credentials=dict(cred,secret='wrong-password')))
+                    self.assertFalse((home/'WrongPass').exists())
 
+            except BaseException:
+                # Only isolated fixture logs, never user credentials or private keys.
+                if (root/'sshd.log').is_file():
+                    print('=== ISOLATED SSHD FAILURE LOG (last 160 lines) ===',file=sys.stderr,flush=True)
+                    print('\n'.join((root/'sshd.log').read_text(errors='replace').splitlines()[-160:]),file=sys.stderr,flush=True)
+                raise
             finally:
                 if proc is not None:proc.terminate();proc.wait(timeout=10)
                 if created:subprocess.run(['userdel',user],check=True)
