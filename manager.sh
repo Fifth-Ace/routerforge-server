@@ -63,16 +63,16 @@ backup(){
 backup_install(){
  root || return 1
  ubuntu || return 1
- if command -v restic >/dev/null 2>&1; then
+ if command -v restic >/dev/null 2>&1 && command -v zstd >/dev/null 2>&1 && python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' >/dev/null 2>&1; then
    restic version
    info 'STATE: PASS / RESTIC ALREADY AVAILABLE'
    return 0
  fi
  rfs_heading 'RESTIC / INSTALL'
- info 'Restic будет установлен из настроенных репозиториев APT. Полное обновление ОС не запускается.'
+ info 'Restic, Zstd и поддержка AES-GCM будут установлены из настроенных репозиториев APT. Полное обновление ОС не запускается.'
  confirm 'Установить Restic?' || { info CANCELLED; return 0; }
  apt-get update || return 1
- DEBIAN_FRONTEND=noninteractive apt-get --no-remove --no-install-recommends install restic || return 1
+ DEBIAN_FRONTEND=noninteractive apt-get --no-remove --no-install-recommends install restic zstd python3-cryptography || return 1
  command -v restic >/dev/null 2>&1 || { die 'Restic installation not verified'; return 1; }
  restic version
  info 'STATE: PASS / RESTIC INSTALLED'

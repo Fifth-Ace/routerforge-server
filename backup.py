@@ -192,7 +192,10 @@ class Engine:
 
     def plan(self, mode, paths):
         excludes = [Path(p) for p in EXCLUDED] + [self.root, self.capture]
-        excludes += [absolute(p['repository']) for p in self.list_profiles() if p.get('backend', 'local') == 'local']
+        for profile in self.list_profiles():
+            if profile.get('backend','local')=='local':
+                repo=absolute(profile['repository']); excludes.append(repo)
+                if profile.get('mount'): excludes.append(repo.with_name(repo.name+'.routerforge-rff'))
         if mode == 'system':
             need(not paths, 'SYSTEM_MODE_TAKES_NO_PATHS')
             sources = [Path('/')]
@@ -534,7 +537,9 @@ def unit_active(ident):
 
 def run_status(e, ident, log=False):
     r = run_get(e,ident)
-    if r['state'] not in TERMINAL and time.time()-r['created_epoch'] > 30 and not unit_active(ident): r['state']='interrupted'
+    if r['state'] not in TERMINAL and time.time()-r['created_epoch'] > 30 and not unit_active(ident):
+        r['state']='interrupted'
+        if r['operation']=='portable-export': (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
     if log:
         path=e.runs/(ident+'.log')
         if path.is_file():
@@ -554,8 +559,8 @@ def runs(e):
     return sorted(data,key=lambda x:x['created_epoch'],reverse=True)
 
 
-def start(e, operation, name, snapshot=None, scheduled=False):
-    need(operation in ('backup','check','restore'), 'INVALID_OPERATION')
+def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
+    need(operation in ('backup','check','restore','portable-export'), 'INVALID_OPERATION')
     with e.lock():
         for r in runs(e):
             if r['state'] not in TERMINAL:
@@ -564,15 +569,28 @@ def start(e, operation, name, snapshot=None, scheduled=False):
         profile = t['profile'] if t else name
         spec = e.profile(profile); e.destination(spec)
         need(e.restic, 'RESTIC_NOT_INSTALLED')
-        if operation=='restore': need(isinstance(snapshot,str) and SNAPSHOT.fullmatch(snapshot),'EXACT_FULL_SNAPSHOT_ID_REQUIRED')
+        if operation in ('restore','portable-export'): need(isinstance(snapshot,str) and SNAPSHOT.fullmatch(snapshot),'EXACT_FULL_SNAPSHOT_ID_REQUIRED')
+        if operation=='portable-export':
+            need(isinstance(portable,dict),'RFF_EXPORT_REQUEST_REQUIRED')
+            storage=portable['storage']; compression=portable['compression']; key=portable['key']
+            rff_validate_export(name,snapshot,compression,key,storage)
+            rff_dependencies(); rff_catalog(e,storage,create=True)
         ident=uuid.uuid4().hex
         data={'id':ident,'operation':operation,'profile':profile,'task':t,'snapshot':snapshot,'scheduled':scheduled,'state':'queued','created_epoch':time.time(),'created':utc()}
         file=run_path(e,ident); log=e.runs/(ident+'.log')
         fd=os.open(log,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); os.close(fd)
-        atomic_json(file,data)
+        secret=e.runs/(ident+'.rff-key')
         try:
+            if operation=='portable-export':
+                data.update(storage=storage,compression=compression,encrypted=key is not None)
+                if key is not None:
+                    # Only the private worker consumes this file. Never put the key in run JSON or logs.
+                    fd=os.open(secret,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                    with os.fdopen(fd,'w',encoding='ascii') as f: f.write(key)
+            atomic_json(file,data)
             subprocess.run(['/usr/bin/systemd-run','--quiet','--unit='+unit_name(ident),'--property=Type=exec','--property=KillMode=control-group','--property=TimeoutStopSec=30s','--property=StandardOutput=append:'+str(log),'--property=StandardError=append:'+str(log),'/usr/bin/python3','-B',APP,'execute',ident],check=True,timeout=20,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         except BaseException:
+            secret.unlink(missing_ok=True)
             data['state']='failed'; data['error']='WORKER_START_FAILED'; atomic_json(file,data); raise
         return data
 
@@ -589,11 +607,18 @@ def execute(e, ident):
                     if data['operation']=='backup': data['result_snapshot']=task_backup(e,data['task'])
                     elif data['operation']=='check': e.check(e.profile(data['profile']))
                     elif data['operation']=='restore': data['result_target']=e.restore(e.profile(data['profile']),data['snapshot'])
+                    elif data['operation']=='portable-export':
+                        secret=e.runs/(ident+'.rff-key')
+                        try: key=secret.read_text(encoding='ascii') if data['encrypted'] else None
+                        finally: secret.unlink(missing_ok=True)
+                        result=rff_export(e,data['profile'],data['snapshot'],data['compression'],key,data['encrypted'],data['storage'],locked=True)
+                        data['result_archive']=result['id']
                     else: raise Failure('INVALID_OPERATION')
                     data['state']='success'
                 except BaseException as exc:
-                    data['state']='cancelled' if isinstance(exc,Cancelled) else 'failed'; data['error']=str(exc) if isinstance(exc,Failure) else type(exc).__name__; raise
+                    data['state']='cancelled' if isinstance(exc,Cancelled) else 'failed'; data['error']=str(exc) if isinstance(exc,(Failure,RFFError)) else type(exc).__name__; raise
                 finally:
+                    if data['operation']=='portable-export': (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
                     data['finished']=utc(); atomic_json(run_path(e,ident),data)
                 return
         except Failure as exc:
@@ -607,6 +632,7 @@ def cancel(e, ident):
     need(unit_active(ident),'RUN_NOT_ACTIVE')
     subprocess.run(['/usr/bin/systemctl','stop',unit_name(ident)],check=True,timeout=45,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     data=run_get(e,ident)
+    if data['operation']=='portable-export': (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
     if data['state'] not in TERMINAL:
         data['state']='cancelled'; data['finished']=utc(); atomic_json(run_path(e,ident),data)
     return data
@@ -798,7 +824,14 @@ def scheduler_status():
 def rpc(e, req):
     need(isinstance(req,dict) and isinstance(req.get('action'),str),'INVALID_RPC_REQUEST')
     action=req['action']
-    fields={'capabilities':set(),'profiles':set(),'tasks':set(),'inventory':set(),'runs':set(),'history':set(),'snapshots':{'profile'},'run':{'id'},'start':{'task'},'check':{'profile'},'restore':{'profile','snapshot'},'cancel':{'id'},'task-save':{'spec'},'profile-add':{'spec'},'scheduler-status':set(),'scheduler-set':{'enabled'},'retention-preview':{'task'}}
+    fields={'capabilities':set(),'portable-list':set(),'profiles':set(),'tasks':set(),'inventory':set(),'runs':set(),'history':set(),'snapshots':{'profile'},'run':{'id'},'start':{'task'},'check':{'profile'},'restore':{'profile','snapshot'},'cancel':{'id'},'task-save':{'spec'},'profile-add':{'spec'},'scheduler-status':set(),'scheduler-set':{'enabled'},'retention-preview':{'task'}}
+    if action=='portable-export-start':
+        need(set(req)=={'action','profile','snapshot','compression','key','storage'},'INVALID_RPC_ACTION_OR_FIELDS')
+        rff_validate_export(req['profile'],req['snapshot'],req['compression'],req['key'],req['storage'])
+        return start(e,'portable-export',req['profile'],req['snapshot'],portable={k:req[k] for k in ('compression','key','storage')})
+    if action=='portable-list':
+        need(set(req) in ({'action'},{'action','storage'}),'INVALID_RPC_ACTION_OR_FIELDS')
+        return rff_list(e,req.get('storage','server'))
     need(action in fields and set(req)==fields[action]|{'action'},'INVALID_RPC_ACTION_OR_FIELDS')
     if action=='profile-add': return profile_add_rpc(e,req['spec'])
     if action=='task-save':
@@ -808,7 +841,7 @@ def rpc(e, req):
         with e.lock(): scheduler(req['enabled'])
         return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'configuration':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore'],'task_modes':['files','config','system','applications'],'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications'],'bare_metal_restore':False,'restic_available':bool(e.restic)}
     if action=='scheduler-status': return scheduler_status()
     if action=='retention-preview':
         with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
@@ -841,7 +874,455 @@ def watch(e, ident):
         time.sleep(2)
 
 
+"""Server RFF V2 wire codec. Server payload is deliberately distinct from Entware.
+
+The record format matches RF RFF V2, including header binding, HKDF expansion,
+64 KiB records and mandatory terminal record. Streams carry compressed bytes;
+caller is responsible for Zstandard and payload type validation.
+"""
+import hashlib
+import hmac
+import os
+import struct
+
+RFF_MAGIC = b'RFRFF\n'
+ENVELOPE_MAGIC = b'RFUB-ENC-1\n'
+CHUNK = 65536
+PROFILES = {'fast': 2, 'balanced': 6, 'maximum': 17}
+SERVER_PAYLOAD = b'RF-SERVER-SNAPSHOT-v1\n'
+
+class RFFError(ValueError):
+    pass
+
+def require(ok, code):
+    if not ok:
+        raise RFFError(code)
+
+def exact(stream, n):
+    data = bytearray()
+    while len(data) < n:
+        part = stream.read(n - len(data))
+        if not part:
+            raise RFFError('RFF_TRUNCATED')
+        data.extend(part)
+    return bytes(data)
+
+def write_all(stream, data):
+    view = memoryview(data)
+    while view:
+        n = stream.write(view)
+        require(isinstance(n, int) and 0 < n <= len(view), 'RFF_WRITE_FAILED')
+        view = view[n:]
+
+def protection(key, header, binding, encrypted):
+    if not encrypted:
+        require(key is None, 'RFF_KEY_UNEXPECTED')
+        return None
+    require(isinstance(key, str) and len(key) == 64, 'RFF_KEY_INVALID')
+    try:
+        raw = bytes.fromhex(key)
+    except ValueError:
+        raise RFFError('RFF_KEY_INVALID') from None
+    require(len(raw) == 32, 'RFF_KEY_INVALID')
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        raise RFFError('RFF_CRYPTO_UNAVAILABLE: python3-cryptography required') from None
+    prk = hmac.digest(header[len(ENVELOPE_MAGIC):], raw, 'sha256')
+    derived = hmac.digest(prk, b'RouterForge UBR v1 AES-256-GCM\x01' + binding, 'sha256')
+    return AESGCM(derived)
+
+def params(header, seq, size):
+    require(seq < 2**64, 'RFF_RECORD_LIMIT')
+    index = struct.pack('>Q', seq)
+    return b'\0' * 4 + index, header + index + struct.pack('>I', size)
+
+def encode(source, destination, profile='balanced', key=None, *, encrypted=True):
+    require(profile in PROFILES, 'RFF_PROFILE_INVALID')
+    require(type(encrypted) is bool, 'RFF_PROTECTION_INVALID')
+    binding = RFF_MAGIC + bytes((2, 1, PROFILES[profile], int(encrypted)))
+    header = ENVELOPE_MAGIC + os.urandom(32)
+    cipher = protection(key, header, binding, encrypted)
+    write_all(destination, binding + header)
+    total = seq = 0
+    while True:
+        data = bytearray()
+        while len(data) < CHUNK:
+            part = source.read(CHUNK - len(data))
+            if not part:
+                break
+            data.extend(part)
+        plain = bytes(data)
+        nonce, aad = params(header, seq, len(plain))
+        if cipher is None:
+            record = plain + hashlib.sha256(binding + aad + plain).digest()
+        else:
+            record = cipher.encrypt(nonce, plain, aad)
+        write_all(destination, struct.pack('>I', len(plain)))
+        write_all(destination, record)
+        if not plain:
+            return total
+        total += len(plain)
+        seq += 1
+
+def decode(source, destination, key=None):
+    binding = exact(source, len(RFF_MAGIC) + 4)
+    require(binding.startswith(RFF_MAGIC), 'RFF_MAGIC_INVALID')
+    version, compression, level, encrypted = binding[len(RFF_MAGIC):]
+    require(version == 2 and compression == 1 and level in PROFILES.values() and encrypted in (0, 1), 'RFF_HEADER_INVALID')
+    header = exact(source, len(ENVELOPE_MAGIC) + 32)
+    require(header.startswith(ENVELOPE_MAGIC), 'RFF_ENVELOPE_INVALID')
+    cipher = protection(key, header, binding, bool(encrypted))
+    overhead = 16 if cipher is not None else 32
+    total = seq = 0
+    short = False
+    while True:
+        size = struct.unpack('>I', exact(source, 4))[0]
+        require(size <= CHUNK and (not short or size == 0), 'RFF_RECORD_SIZE_INVALID')
+        record = exact(source, size + overhead)
+        nonce, aad = params(header, seq, size)
+        if cipher is None:
+            plain, digest = record[:size], record[size:]
+            require(hmac.compare_digest(digest, hashlib.sha256(binding + aad + plain).digest()), 'RFF_INTEGRITY_FAILED')
+        else:
+            from cryptography.exceptions import InvalidTag
+            try:
+                plain = cipher.decrypt(nonce, record, aad)
+            except InvalidTag:
+                raise RFFError('RFF_KEY_OR_INTEGRITY_FAILED') from None
+        if size == 0:
+            require(source.read(1) == b'', 'RFF_TRAILING_BYTES')
+            return {'version': 2, 'profile': next(k for k, v in PROFILES.items() if v == level), 'encrypted': bool(encrypted), 'compressed_bytes': total}
+        write_all(destination, plain)
+        total += size
+        seq += 1
+        short = size < CHUNK
+
+"""RFS portable snapshot catalog (no live-system extraction)."""
+import getpass
+import json
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+
+# When embedded in backup.py, the codec above supplies encode/decode/require.
+MARKER = 'RF-SERVER-SNAPSHOT-v1.json'
+RFF_ID = re.compile(r'[0-9a-f]{32}\Z')
+RFF_SNAPSHOT = re.compile(r'[0-9a-f]{64}\Z')
+
+
+def rff_storage_valid(storage):
+    return isinstance(storage,str) and (storage=='server' or storage.startswith('nas:') and ID.fullmatch(storage[4:]) is not None)
+
+
+def rff_catalog(engine, storage='server', create=True):
+    require(rff_storage_valid(storage),'RFF_STORAGE_INVALID')
+    if storage=='server':
+        directory = engine.root / 'portable'
+        if create: directory.mkdir(mode=0o700, exist_ok=True)
+        if not directory.exists() and not directory.is_symlink(): return directory
+        st = directory.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and st.st_mode & 0o077 == 0, 'RFF_PRIVATE_CATALOG_REQUIRED')
+        return directory
+    # Use the registered NAS mount; never put portable archives inside Restic's repository.
+    # The sibling stays on the same share, including after reattaching it on another VPS.
+    spec=engine.profile(storage[4:])
+    require(spec.get('backend','local')=='local' and spec.get('mount'),'RFF_NAS_PROFILE_REQUIRED')
+    repo=engine.destination(spec)
+    mount=Path(spec['mount'])
+    directory=repo.with_name(repo.name+'.routerforge-rff')
+    require(within(directory,mount) and directory!=mount and directory.resolve()==directory,'RFF_NAS_PATH_INVALID')
+    require(not directory.is_symlink(),'RFF_NAS_PATH_INVALID')
+    if create: directory.mkdir(mode=0o700,exist_ok=True)
+    if directory.exists():
+        require(directory.is_dir() and directory.stat().st_dev==repo.stat().st_dev,'RFF_NAS_MOUNT_CHANGED')
+    return directory
+
+
+def rff_validate_export(profile,snapshot,compression,key,storage):
+    require(isinstance(profile,str) and ID.fullmatch(profile) and isinstance(snapshot,str) and RFF_SNAPSHOT.fullmatch(snapshot) and isinstance(compression,str) and compression in PROFILES and rff_storage_valid(storage),'RFF_EXPORT_REQUEST_INVALID')
+    require(key is None or isinstance(key,str),'RFF_KEY_INVALID')
+    protection(key, ENVELOPE_MAGIC+b'\0'*32,b'',key is not None)
+
+
+def rff_dependencies():
+    require(shutil.which('zstd') and shutil.which('tar'), 'RFF_DEPENDENCIES_REQUIRED: zstd and GNU tar')
+
+def rff_ready():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        return bool(shutil.which('zstd') and shutil.which('tar'))
+    except ImportError:
+        return False
+
+
+def rff_stop(process):
+    if process is not None:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+def rff_pack(stage, output, profile, key, encrypted):
+    rff_dependencies()
+    require(profile in PROFILES, 'RFF_PROFILE_INVALID')
+    # Check key before starting potentially expensive subprocesses.
+    protection(key, ENVELOPE_MAGIC + b'\0'*32, b'', encrypted)
+    tar = zstd = None
+    try:
+        tar = subprocess.Popen(['tar','--format=pax','--numeric-owner','--acls','--xattrs','--xattrs-include=*','--sparse','-C',str(stage),'-cf','-',MARKER,'payload'], stdout=subprocess.PIPE)
+        zstd = subprocess.Popen(['zstd','-q','-'+str(PROFILES[profile]),'--zstd=wlog=20','-T1','-c'], stdin=tar.stdout, stdout=subprocess.PIPE)
+        tar.stdout.close()
+        with zstd.stdout:
+            total = encode(zstd.stdout, output, profile, key, encrypted=encrypted)
+        require(zstd.wait() == 0 and tar.wait() == 0, 'RFF_CAPTURE_FAILED')
+        return total
+    finally:
+        rff_stop(zstd); rff_stop(tar)
+
+
+class RFFCopyReader:
+    def __init__(self, source, copy):
+        self.source, self.copy = source, copy
+    def read(self, n):
+        data = self.source.read(n)
+        if data:
+            write_all(self.copy, data)
+        return data
+
+
+def rff_verify(source, archive_copy, work, key):
+    # Decode and inspect the tar stream without a second full on-disk copy.
+    import tarfile
+    import threading
+    rff_dependencies()
+    result=[]; failure=[]
+    process=subprocess.Popen(['zstd','-q','-d','--memory=16MB','-c'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    def inspect_tar():
+        try:
+            with process.stdout, tarfile.open(fileobj=process.stdout,mode='r|') as tar:
+                marker=tar.next()
+                require(marker is not None and marker.name==MARKER and marker.isfile() and marker.size<=65536,'RFF_NOT_SERVER_SNAPSHOT')
+                raw=tar.extractfile(marker).read(65537)
+                meta=json.loads(raw,object_pairs_hook=unique_pairs)
+                require(isinstance(meta,dict) and set(meta)=={'type','snapshot','time','paths'} and meta['type']=='server-restic-snapshot-v1' and isinstance(meta['snapshot'],str) and RFF_SNAPSHOT.fullmatch(meta['snapshot']) and isinstance(meta['time'],str) and isinstance(meta['paths'],list) and all(isinstance(p,str) for p in meta['paths']), 'RFF_MANIFEST_INVALID')
+                root=tar.next(); require(root is not None and root.name=='payload' and root.isdir(),'RFF_NOT_SERVER_SNAPSHOT')
+                while True:
+                    member=tar.next()
+                    if member is None: break
+                    # No live extraction, and no path outside the payload namespace.
+                    parts=member.name.split('/')
+                    tar.members.clear()
+                    require(parts[0]=='payload' and len(parts)>1 and all(x not in ('','.','..') for x in parts),'RFF_PAYLOAD_PATH_INVALID')
+                # tarfile stops at the zero terminator; drain to physical EOF so
+                # the Zstd process and authenticated record stream must finish.
+                while process.stdout.read(65536): pass
+                result.append(meta)
+        except BaseException as exc:
+            failure.append(exc)
+    worker=threading.Thread(target=inspect_tar,daemon=True); worker.start()
+    try:
+        with process.stdin:
+            fmt=decode(RFFCopyReader(source,archive_copy),process.stdin,key)
+        worker.join(); require(process.wait()==0,'RFF_ZSTD_INVALID')
+        if failure: raise RFFError('RFF_TAR_INVALID') from failure[0]
+        require(len(result)==1,'RFF_TAR_INVALID')
+        return {'format':fmt,'snapshot':result[0]}
+    finally:
+        rff_stop(process); worker.join()
+
+
+class RFFArchiveWriter:
+    def __init__(self, stream):
+        self.stream=stream; self.digest=hashlib.sha256(); self.size=0
+    def write(self,data):
+        n=self.stream.write(data)
+        if n: self.digest.update(memoryview(data)[:n]); self.size+=n
+        return n
+
+
+def rff_commit(catalog, work, details, writer, storage='server'):
+    ident=uuid.uuid4().hex; entry=work/'entry'; archive=entry/'archive.rff'
+    require(archive.stat().st_size==writer.size,'RFF_ARCHIVE_SIZE_CHANGED')
+    details=dict(details,id=ident,bytes=writer.size,sha256=writer.digest.hexdigest(),storage=storage)
+    atomic_json(entry/'metadata.json',details)
+    # One atomic rename of an entirely completed directory on its destination.
+    entry.rename(catalog/ident)
+    return details
+
+
+def rff_export(engine, profile, snapshot, compression, key, encrypted, storage='server', locked=False):
+    rff_validate_export(profile,snapshot,compression,key,storage)
+    require(encrypted==(key is not None),'RFF_KEY_INVALID')
+    rff_dependencies()
+    # Existing systemd worker already holds the engine lock. CLI/stream take it here.
+    with (contextlib.nullcontext() if locked else engine.lock()):
+        catalog=rff_catalog(engine,storage)
+        local=rff_catalog(engine)
+        # Restored plaintext is staged privately on the VPS, never in the NAS catalogue.
+        with tempfile.TemporaryDirectory(prefix='.stage-',dir=local) as stage_tmp, tempfile.TemporaryDirectory(prefix='.export-',dir=catalog) as tmp:
+            work=Path(tmp); stage=Path(stage_tmp); payload=stage/'payload'; payload.mkdir()
+            spec=engine.profile(profile)
+            snapshots=json.loads(engine.run(spec,'snapshots',snapshot,'--json',capture=True).stdout)
+            require(isinstance(snapshots,list) and len(snapshots)==1 and snapshots[0]['id']==snapshot,'RFF_SNAPSHOT_NOT_FOUND')
+            meta={'type':'server-restic-snapshot-v1','snapshot':snapshot,'time':snapshots[0]['time'],'paths':snapshots[0]['paths']}
+            raw=json.dumps(meta,ensure_ascii=False).encode('utf-8')
+            require(len(raw)<=65536,'RFF_MANIFEST_TOO_LARGE')
+            (stage/MARKER).write_bytes(raw)
+            print('PHASE: RESTIC VERIFIED RESTORE',file=sys.stderr,flush=True)
+            engine.run(spec,'restore',snapshot,'--target',str(payload),'--verify',capture=True)
+            print('PHASE: RFF V2 PACK',file=sys.stderr,flush=True)
+            entry=work/'entry'; entry.mkdir(mode=0o700)
+            with os.fdopen(os.open(entry/'archive.rff',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as out:
+                writer=RFFArchiveWriter(out); total=rff_pack(stage,writer,compression,key,encrypted)
+                out.flush(); os.fsync(out.fileno())
+            return rff_commit(catalog,work,{'snapshot':meta,'format':{'version':2,'profile':compression,'encrypted':encrypted,'compressed_bytes':total}},writer,storage)
+
+
+def rff_import(engine, source, key, storage='server'):
+    with engine.lock():
+        catalog=rff_catalog(engine,storage)
+        with tempfile.TemporaryDirectory(prefix='.import-',dir=catalog) as tmp:
+            work=Path(tmp); entry=work/'entry'; entry.mkdir(mode=0o700)
+            with os.fdopen(os.open(entry/'archive.rff',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as out:
+                writer=RFFArchiveWriter(out); details=rff_verify(source,writer,work,key)
+                out.flush(); os.fsync(out.fileno())
+            return rff_commit(catalog,work,details,writer,storage)
+
+
+def rff_entry(engine, ident, storage='server'):
+    require(isinstance(ident,str) and RFF_ID.fullmatch(ident),'RFF_ID_INVALID')
+    path=rff_catalog(engine,storage,create=False)/ident/'archive.rff'
+    require(path.is_file() and not path.is_symlink() and not path.parent.is_symlink(),'RFF_ARCHIVE_NOT_FOUND')
+    info=path.parent/'metadata.json'
+    require(info.is_file() and not info.is_symlink(),'RFF_ARCHIVE_NOT_FOUND')
+    meta=json.loads(info.read_text(encoding='utf-8'))
+    require(meta.get('id')==ident and type(meta.get('bytes')) is int and meta['bytes']>0 and isinstance(meta.get('sha256'),str) and RFF_SNAPSHOT.fullmatch(meta['sha256']),'RFF_CATALOG_INVALID')
+    return path,dict(meta,storage=storage)
+
+
+def rff_download(engine, ident, destination, storage='server'):
+    path,meta=rff_entry(engine,ident,storage); digest=hashlib.sha256(); total=0
+    with path.open('rb') as src:
+        while True:
+            block=src.read(1024*1024)
+            if not block: break
+            digest.update(block); total+=len(block); write_all(destination,block)
+    require(total==meta['bytes'] and hmac.compare_digest(digest.hexdigest(),meta['sha256']),'RFF_DOWNLOAD_CHANGED')
+    destination.flush()
+
+
+def rff_list(engine, storage='server'):
+    catalog=rff_catalog(engine,storage,create=False)
+    if not catalog.exists(): return []
+    result=[]
+    for path in sorted(catalog.iterdir()):
+        if RFF_ID.fullmatch(path.name) and not path.is_symlink() and (path/'archive.rff').is_file():
+            _,record=rff_entry(engine,path.name,storage)
+            result.append(record)
+    return result
+
+
+def rff_key(a, required):
+    if a.key_file:
+        require(not getattr(a,'unencrypted',False),'RFF_KEY_UNEXPECTED')
+        st=a.key_file.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode & 0o077==0,'RFF_PRIVATE_KEY_FILE_REQUIRED')
+        with a.key_file.open('r',encoding='ascii') as f:
+            value=f.read(67).rstrip('\r\n')
+        require(len(value)==64,'RFF_KEY_INVALID')
+        return value
+    if required:
+        require(sys.stdin.isatty(),'RFF_KEY_FILE_OR_TTY_REQUIRED')
+        return getpass.getpass('RFF key (64 hex characters): ')
+    return None
+
+
+def rff_parser(sub):
+    a=sub.add_parser('portable-export'); a.add_argument('profile'); a.add_argument('snapshot'); a.add_argument('--compression',choices=tuple(PROFILES),default='balanced'); a.add_argument('--unencrypted',action='store_true'); a.add_argument('--key-file',type=Path)
+    a=sub.add_parser('portable-import'); a.add_argument('file',help='Use - for binary stdin'); a.add_argument('--key-file',type=Path)
+    a=sub.add_parser('portable-download'); a.add_argument('id')
+    sub.add_parser('portable-list'); sub.add_parser('portable-stream')
+    for command in ('portable-export','portable-import','portable-download','portable-list'):
+        sub.choices[command].add_argument('--storage',default='server',help='server or nas:<registered profile>')
+
+
+def rff_dispatch(engine,a):
+    if a.command=='portable-export':
+        print(json.dumps(rff_export(engine,a.profile,a.snapshot,a.compression,rff_key(a,not a.unencrypted),not a.unencrypted,a.storage),ensure_ascii=False))
+    elif a.command=='portable-import':
+        key=rff_key(a,False)
+        if a.file=='-':
+            result=rff_import(engine,sys.stdin.buffer,key,a.storage)
+        else:
+            with open(a.file,'rb') as src: result=rff_import(engine,src,key,a.storage)
+        print(json.dumps(result,ensure_ascii=False))
+    elif a.command=='portable-download': rff_download(engine,a.id,sys.stdout.buffer,a.storage)
+    elif a.command=='portable-list': print(json.dumps(rff_list(engine,a.storage),ensure_ascii=False))
+    elif a.command=='portable-stream':
+        def stop(signum,frame): raise Cancelled('RFF_CANCELLED')
+        signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGHUP,stop)
+        rff_stream(engine,sys.stdin.buffer,sys.stdout.buffer)
+    else: return False
+    return True
+
+
+def rff_stream(engine, source, destination):
+    # One bounded JSON line followed by exactly size bytes for import.
+    raw=source.readline(4097)
+    require(0<len(raw)<=4096 and raw.endswith(b'\n'), 'RFF_STREAM_REQUEST_INVALID')
+    req=json.loads(raw,object_pairs_hook=unique_pairs)
+    require(isinstance(req,dict), 'RFF_STREAM_REQUEST_INVALID')
+    action=req.get('action')
+    fields={'portable-export':{'action','profile','snapshot','compression','key'},
+            'portable-import':{'action','size','key'},
+            'portable-download':{'action','id'}}
+    require(isinstance(action,str) and action in fields and set(req) in (fields[action],fields[action]|{'storage'}), 'RFF_STREAM_REQUEST_INVALID')
+    storage=req.get('storage','server'); require(rff_storage_valid(storage),'RFF_STORAGE_INVALID')
+    def message(obj):
+        data=json.dumps(obj,ensure_ascii=True,separators=(',',':')).encode()+b'\n'
+        require(len(data)<=4096,'RFF_STREAM_RESPONSE_INVALID')
+        write_all(destination,data); destination.flush()
+    if action=='portable-download':
+        ident=req['id']; require(isinstance(ident,str) and RFF_ID.fullmatch(ident),'RFF_ID_INVALID')
+        path,meta=rff_entry(engine,ident,storage)
+        with path.open('rb') as f:
+            size=os.fstat(f.fileno()).st_size
+            require(meta['bytes']==size and isinstance(meta.get('sha256'),str),'RFF_DOWNLOAD_CHANGED')
+            digest=hashlib.sha256()
+            message({'size':size})
+            remaining=size
+            while remaining:
+                block=f.read(min(remaining,1024*1024))
+                require(bool(block),'RFF_DOWNLOAD_TRUNCATED')
+                digest.update(block); write_all(destination,block); remaining-=len(block)
+            require(not f.read(1) and hmac.compare_digest(digest.hexdigest(),meta['sha256']),'RFF_DOWNLOAD_CHANGED')
+        destination.flush(); return
+    key=req['key']; require(key is None or isinstance(key,str),'RFF_KEY_INVALID')
+    if action=='portable-export':
+        require(isinstance(req['profile'],str) and ID.fullmatch(req['profile']) and isinstance(req['snapshot'],str) and RFF_SNAPSHOT.fullmatch(req['snapshot']) and isinstance(req['compression'],str) and req['compression'] in PROFILES,'RFF_STREAM_REQUEST_INVALID')
+        require(source.read(1)==b'','RFF_TRAILING_BYTES')
+        result=rff_export(engine,req['profile'],req['snapshot'],req['compression'],key,key is not None,storage)
+    else:
+        size=req['size']; require(type(size) is int and 0<size<=2**53-1,'RFF_STREAM_SIZE_INVALID')
+        class Sized:
+            remaining=size
+            def read(self,n):
+                if self.remaining==0:
+                    require(source.read(1)==b'','RFF_TRAILING_BYTES'); return b''
+                data=source.read(min(n,self.remaining))
+                require(bool(data),'RFF_TRUNCATED')
+                self.remaining-=len(data); return data
+        result=rff_import(engine,Sized(),key,storage)
+    message({'id':result['id'],'bytes':result['bytes']})
+
 def extended_parser(sub):
+    rff_parser(sub)
     a=sub.add_parser('nas-add'); a.add_argument('profile'); a.add_argument('backend',choices=['smb','nfs']); a.add_argument('source'); a.add_argument('folder'); a.add_argument('--initialize',action='store_true')
     sub.add_parser('inventory'); sub.add_parser('tasks'); sub.add_parser('runs'); sub.add_parser('tick'); sub.add_parser('rpc')
     a=sub.add_parser('task-save'); a.add_argument('file',type=Path)
@@ -856,6 +1337,7 @@ def extended_parser(sub):
 
 
 def extended_dispatch(e,a):
+    if rff_dispatch(e,a): return True
     c=a.command
     if c=='nas-add': output(nas_cli(e,a))
     elif c=='inventory': output(application_inventory())
@@ -885,7 +1367,7 @@ def extended_dispatch(e,a):
             raw=sys.stdin.buffer.read(32769); need(0<len(raw)<=32768,'RPC_REQUEST_SIZE')
             response={'ok':True,'result':rpc(e,json.loads(raw,object_pairs_hook=unique_pairs))}
         except (Failure,OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError) as exc:
-            response={'ok':False,'error':str(exc) if isinstance(exc,Failure) else type(exc).__name__}
+            response={'ok':False,'error':str(exc) if isinstance(exc,(Failure,RFFError)) else type(exc).__name__}
         encoded=json.dumps(response,ensure_ascii=False)
         need(len(encoded.encode())<=256*1024,'RPC_RESPONSE_SIZE'); print(encoded)
     else: return False

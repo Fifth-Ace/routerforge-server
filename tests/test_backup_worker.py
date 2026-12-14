@@ -47,6 +47,18 @@ class RealWorker(unittest.TestCase):
                     restored=wait(b.start(e,'restore','local',snapshot));target=Path(restored['result_target'])
                     with contextlib.closing(sqlite3.connect(target/(e.capture/task['identity']).relative_to('/')/'sqlite-000.db')) as copy:
                         self.assertEqual(copy.execute('SELECT v FROM t').fetchall(),[('worker',)])
+                    deadline=time.monotonic()+10
+                    while e.busy() and time.monotonic()<deadline: time.sleep(.1)
+                    key='ab'*32
+                    queued=b.rpc(e,{'action':'portable-export-start','profile':'local','snapshot':snapshot,'compression':'fast','key':key,'storage':'server'})
+                    self.assertNotIn(key,__import__('json').dumps(queued));self.assertNotIn(key,(e.runs/(queued['id']+'.json')).read_text())
+                    exported=wait(queued)
+                    self.assertFalse((e.runs/(queued['id']+'.rff-key')).exists())
+                    catalog=b.rff_list(e);self.assertEqual(len(catalog),1);self.assertEqual(catalog[0]['id'],exported['result_archive'])
+                    archive=b.rff_catalog(e)/catalog[0]['id']/'archive.rff'
+                    with archive.open('rb') as f:
+                        other=b.Engine(base/'fresh-engine'); imported=b.rff_import(other,f,key)
+                    self.assertEqual(imported['sha256'],catalog[0]['sha256'])
             finally:
                 for ident in created: subprocess.run(['/usr/bin/systemctl','stop',b.unit_name(ident)],capture_output=True,timeout=45)
 
