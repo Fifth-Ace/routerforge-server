@@ -1,0 +1,14 @@
+[Unit]
+Description=RouterForge management native tool socket
+
+[Socket]
+ListenStream=/run/routerforge-management-native.sock
+SocketUser=root
+SocketGroup=routerforge-management
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

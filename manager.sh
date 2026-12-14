@@ -161,13 +161,17 @@ monitor_menu(){
  rfs_submenu_option '4|Включить управление|резервное копирование через API'
  rfs_submenu_option '5|Выключить управление|мониторинг сохранится'
  rfs_submenu_option '6|Сменить токен управления|новые учётные данные'
+ rfs_submenu_option '7|Включить полный доступ|терминал root и файлы через API'
+ rfs_submenu_option '8|Выключить полный доступ|бэкапы и управление сохранятся'
  rfs_submenu_option '0|Назад'
  local choice
  read -r choice || return 0
  case "$choice" in
   1) monitor enable;; 2) monitor disable;; 3) monitor token rotate;;
   4) confirm 'Включить управление резервными копиями через API?' && management enable;;
-  5) management disable;; 6) management rotate;; 0|'') return 0;; *) return 2;;
+  5) management disable;; 6) management rotate;;
+  7) confirm 'Разрешить текущему токену управления полный root-доступ?' && management full-enable;;
+  8) management full-disable;; 0|'') return 0;; *) return 2;;
  esac
 }
 updates(){ root || return 1; ubuntu || return 1; rfs_heading 'PRECHECK / APT'; confirm 'Выполнить apt update + upgrade без вопросов?' || { info 'CANCELLED'; return; }; export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l; apt-get update && apt-get -y -o Dpkg::Options::=--force-confold upgrade; rfs_heading RESULT; info 'APT: PASS'; }
@@ -710,13 +714,13 @@ help_text(){
  if [[ "$RFS_LANG" == en ]]; then
   cat <<'TXT'
 RouterForge Server
-Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
 TXT
  else
   cat <<'TXT'
 RouterForge Server
-Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
 TXT
  fi

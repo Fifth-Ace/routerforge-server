@@ -1,0 +1,14 @@
+[Unit]
+Description=RouterForge management native tool broker
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -B /opt/routerforge-server/management.py broker-native
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStopSec=5s

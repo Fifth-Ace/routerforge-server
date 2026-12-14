@@ -27,3 +27,37 @@ Send `POST /api/v1/manage/backup` with `Authorization: Bearer <management-token>
 Use a trusted HTTPS reverse proxy forwarding this path and Authorization to the existing `127.0.0.1:18765` gateway with a read timeout of at least 100 seconds. No external ports, firewall, or SSH settings are changed. Installation never enables management automatically. W4.12B adds native RF Backup Center transport and binary archive transfer on the same origin. Save the separate management token in the existing RFS connection; monitoring credentials remain unchanged. No SSH profile is required for Backup Center. An explicit SSH fallback remains available; do not retry an uncertain mutation through another channel before reconciling its state.
 
 `POST /api/v1/manage/backup/download` accepts archive id/storage JSON and returns an HTTP attachment. `POST /api/v1/manage/backup/import` accepts application/octet-stream with Content-Length, X-RFS-RFF-Storage and optional X-RFS-RFF-Key. Both use the management token. A separate local socket broker streams bounded chunks without the JSON broker's 100-second total timeout; an idle timeout of 300 seconds remains. Forward both routes and RFF headers, disable proxy request/response buffering for them and configure upload size and timeouts for your archives. Run `rfs management enable` again after updating from W4.12A to install the new socket; the existing token is preserved. No new external port. Native terminal, files and other management domains remain future stages. Use the regular CLI self-update for this changed installation manifest.
+
+
+## Native tools (W4.12C–E)
+
+After updating, run `rfs management enable` once to install the new native socket
+and reload the unprivileged gateway. The existing management token is preserved.
+The monitoring token never authorizes these routes. The default management scope
+includes typed proxy/software RPC, but not a shell or the general file manager.
+
+To grant the existing **management token full root access**, explicitly use
+`rfs management full-enable` (or the corresponding local RFS menu action).
+This elevates every holder of that token; keep it private and rotate if needed.
+`rfs management full-disable` revokes the terminal/file scope and closes active
+sessions. `rfs management rotate` revokes the previous credential. Monitoring and
+backup RPC do not require full access. No SSH or firewall change is made.
+
+The native routes are authenticated HTTP/1.1 WebSocket upgrades at
+`/api/v1/manage/native/{terminal,files,proxy}?cols=80&rows=24`. The HTTPS proxy
+must forward Upgrade/Connection headers and allow long-lived WebSocket sessions.
+No external port or browser-visible token is added. A separate local socket
+activates each worker and keeps archive streaming separate. Terminal uses a
+real login Bash PTY with resize, control characters, UTF-8 and standard terminal
+output. Files tunnel the existing SFTP wire protocol to the local
+`/usr/lib/openssh/sftp-server` executable (package `openssh-sftp-server`), **not**
+an SSH connection or a running sshd. The existing file manager operations and
+limits remain unchanged. Proxy and software operations use the existing typed
+RPC and its transaction/worker contracts; no arbitrary command parameter.
+Terminal and file sessions inherit the current 30-minute session limit. Existing
+SSH transport remains selectable. No automatic replay of uncertain mutations.
+
+For this transition from W4.12B, use the existing local `rfs self-update` on an
+installed DEV server: the installation manifest has new unit files and the old
+GUI software updater does not know those paths. Check the installed channel
+before updating. Do not switch production channels for this migration.

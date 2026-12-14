@@ -161,8 +161,9 @@ class Server(http.server.ThreadingHTTPServer):
         if address[0] != '127.0.0.1' or not re.fullmatch(r'[0-9a-f]{64}', digest):
             raise ValueError('invalid monitoring configuration')
         self.digest, self.cache = digest, cache or Cache()
-        self.slots, self.rate_lock = threading.BoundedSemaphore(4), threading.Lock()
+        self.slots, self.rate_lock = threading.BoundedSemaphore(8), threading.Lock()
         self.stream_slots=threading.BoundedSemaphore(2)
+        self.native_slots=threading.BoundedSemaphore(4)
         self.limit, self.remaining, self.window = limit, limit, time.monotonic()
         super().__init__(address, Handler)
 
@@ -238,6 +239,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.reply(405 if code == 501 else code, {'error':'METHOD_NOT_ALLOWED' if code == 501 else 'INVALID_REQUEST'})
 
     def do_GET(self):
+        if self.path.startswith(management.NATIVE_PATH):return self.native_upgrade()
         if not self.server.admit():
             return self.reply(429, {'error':'RATE_LIMIT'})
         if self.headers.get('Transfer-Encoding') or self.headers.get_all('Content-Length', []) not in ([], ['0']):
@@ -255,6 +257,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             return self.reply(503, {'error':'COLLECTOR_UNAVAILABLE'})
         return self.reply(200, data)
+
+    def native_upgrade(self):
+        import base64,select,time,urllib.parse
+        if not self.server.admit():return self.reply(429,management.error('RATE_LIMIT'))
+        u=urllib.parse.urlsplit(self.path);mode=u.path.removeprefix(management.NATIVE_PATH)
+        auth=self.headers.get_all('Authorization',[]);keys=self.headers.get_all('Sec-WebSocket-Key',[])
+        if len(auth)!=1 or not auth[0].startswith('Bearer ') or not management.TOKEN.fullmatch(auth[0][7:]):
+            return self.reply(401,management.error('MANAGEMENT_UNAUTHORIZED'))
+        try:
+            if mode not in management.NATIVE_MODES or u.fragment or self.headers.get('Transfer-Encoding') or self.headers.get_all('Content-Length',[]) not in ([],['0']):raise ValueError()
+            if len(keys)!=1 or len(base64.b64decode(keys[0],validate=True))!=16 or self.headers.get('Sec-WebSocket-Version')!='13' or self.headers.get('Upgrade','').lower()!='websocket' or 'upgrade' not in [v.strip().lower() for v in self.headers.get('Connection','').split(',')] or self.headers.get('Sec-WebSocket-Protocol') or self.headers.get('Sec-WebSocket-Extensions'):raise ValueError()
+            q=urllib.parse.parse_qs(u.query,strict_parsing=True)
+            if set(q)!={'cols','rows'} or any(len(v)!=1 or not re.fullmatch('[0-9]{1,3}',v[0]) for v in q.values()):raise ValueError()
+            spec=management.native_spec({'mode':mode,'cols':int(q['cols'][0]),'rows':int(q['rows'][0])})
+        except (ValueError,TypeError):return self.reply(400,management.error('NATIVE_REQUEST_INVALID'))
+        if not self.server.native_slots.acquire(blocking=False):return self.reply(409,management.error('NATIVE_BUSY'))
+        upgraded=False
+        try:
+            self.connection.settimeout(15)
+            with management.native_connect(auth[0][7:],spec) as upstream:
+                with upstream.makefile('rb',buffering=0) as source:status,result=management.stream_reply(source)
+                if status!=200 or result!={'ready':True}:
+                    if status not in (400,401,403,503):raise ValueError()
+                    return self.reply(status,result)
+                accept=base64.b64encode(hashlib.sha1((keys[0]+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode('ascii')).digest()).decode('ascii')
+                self.protocol_version='HTTP/1.1';self.send_response(101);self.send_header('Connection','Upgrade');self.send_header('Upgrade','websocket');self.send_header('Sec-WebSocket-Accept',accept);self.end_headers();self.wfile.flush();upgraded=True;self.close_connection=True
+                upstream.settimeout(15);end=time.monotonic()+1800
+                # The client waits for 101 before sending frames, so rfile has
+                # no buffered frame data. Both peers implement RFC6455 framing.
+                while time.monotonic()<end:
+                    readable,_,_=select.select([self.connection,upstream],[],[],1)
+                    for src in readable:
+                        data=src.recv(65536)
+                        if not data:return
+                        (upstream if src is self.connection else self.connection).sendall(data)
+        except (OSError,ValueError,TypeError):
+            if not upgraded:return self.reply(503,management.error('RFS_NATIVE_UNAVAILABLE'))
+        finally:self.server.native_slots.release()
 
     def do_HEAD(self):
         self.reply(405, {'error':'METHOD_NOT_ALLOWED'})

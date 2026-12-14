@@ -271,6 +271,192 @@ def stream_connect(token,req,path=None):
     except BaseException:conn.close();raise
 
 
+# Native tool sessions are independent of archive transfers. The gateway only
+# relays an authenticated WebSocket; the local broker owns PTY/process lifetime.
+NATIVE_SOCKET = '/run/routerforge-management-native.sock'
+NATIVE_UNIT = 'routerforge-management-native.socket'
+NATIVE_SERVICE = 'routerforge-management-native@.service'
+NATIVE_PATH = '/api/v1/manage/native/'
+NATIVE_MODES = ('terminal','files','proxy')
+FULL_ACCESS = 'full-access'
+
+
+def native_spec(req):
+    if not isinstance(req,dict) or set(req)!={'mode','cols','rows'} or req['mode'] not in NATIVE_MODES:
+        raise ValueError('NATIVE_REQUEST_INVALID')
+    if type(req['cols']) is not int or type(req['rows']) is not int or not 2<=req['cols']<=300 or not 2<=req['rows']<=150:
+        raise ValueError('NATIVE_REQUEST_INVALID')
+    return req
+
+
+def native_full_enabled():
+    try:
+        fd=os.open(CONF/FULL_ACCESS,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,'rb') as f:
+            st=os.fstat(f.fileno())
+            return stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_mode&0o077==0 and f.read(16)==b'enabled\n'
+    except OSError:return False
+
+
+def native_authorized(token,mode):
+    try:return bool(TOKEN.fullmatch(token)) and hmac.compare_digest(digest_token(token),load_digest(CONF/'token.sha256')) and (mode=='proxy' or native_full_enabled())
+    except (OSError,ValueError,TypeError):return False
+
+
+def native_read_exact(conn,n):
+    data=bytearray()
+    while len(data)<n:
+        part=conn.recv(n-len(data))
+        if not part:raise EOFError()
+        data.extend(part)
+    return bytes(data)
+
+
+def native_read_frame(conn):
+    first,second=native_read_exact(conn,2);op=first&15;n=second&127
+    if first&0xf0!=0x80 or not second&128 or op not in (1,2,8,9,10):raise ValueError('NATIVE_FRAME_INVALID')
+    if n==126:
+        n=int.from_bytes(native_read_exact(conn,2),'big')
+        if n<126:raise ValueError('NATIVE_FRAME_INVALID')
+    elif n==127:
+        n=int.from_bytes(native_read_exact(conn,8),'big')
+        if n<65536:raise ValueError('NATIVE_FRAME_INVALID')
+    if n>65536 or op>=8 and n>125 or op==8 and n==1:raise ValueError('NATIVE_FRAME_INVALID')
+    mask=native_read_exact(conn,4);payload=native_read_exact(conn,n)
+    return op,bytes(v^mask[i%4] for i,v in enumerate(payload))
+
+
+def native_frame(conn,op,data=b''):
+    n=len(data);header=bytes((128|op,n)) if n<126 else bytes((128|op,126))+n.to_bytes(2,'big') if n<65536 else bytes((128|op,127))+n.to_bytes(8,'big')
+    conn.sendall(header+data)
+
+
+def native_state(conn,state,code=''):
+    native_frame(conn,1,encoded({'state':state,'error':code}))
+
+
+def native_size(fd,cols,rows):
+    import termios,struct
+    fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',rows,cols,0,0))
+
+
+def native_child_stop(pid):
+    import signal,time
+    try:os.killpg(pid,signal.SIGHUP)
+    except ProcessLookupError:pass
+    deadline=time.monotonic()+1
+    while time.monotonic()<deadline:
+        try:
+            if os.waitpid(pid,os.WNOHANG)[0]:return
+        except ChildProcessError:return
+        time.sleep(.025)
+    try:os.killpg(pid,signal.SIGKILL)
+    except ProcessLookupError:pass
+    try:os.waitpid(pid,0)
+    except ChildProcessError:pass
+
+
+def native_io(conn,readfd,writefd,token,req):
+    import select,time,errno
+    mode=req['mode'];pending=bytearray();last_ping=time.monotonic();end=last_ping+1800
+    os.set_blocking(readfd,False);os.set_blocking(writefd,False)
+    if mode=='terminal':native_state(conn,'connected')
+    while time.monotonic()<end and native_authorized(token,mode):
+        readers=[readfd]
+        if len(pending)<1024*1024:readers.append(conn)
+        readable,writable,_=select.select(readers,[writefd] if pending else [],[],1)
+        if conn in readable:
+            op,data=native_read_frame(conn)
+            if op==8:return
+            if op==9:native_frame(conn,10,data)
+            elif op==2:pending.extend(data)
+            elif op==1 and mode=='terminal':
+                value=decode(data)
+                if not isinstance(value,dict) or set(value)!={'type','cols','rows'} or value['type']!='resize':raise ValueError('NATIVE_RESIZE_INVALID')
+                size=native_spec({'mode':mode,'cols':value['cols'],'rows':value['rows']});native_size(readfd,size['cols'],size['rows'])
+            elif op!=10:raise ValueError('NATIVE_FRAME_INVALID')
+        if writefd in writable and pending:
+            try:n=os.write(writefd,pending);del pending[:n]
+            except BlockingIOError:pass
+        if readfd in readable:
+            try:data=os.read(readfd,32768)
+            except BlockingIOError:continue
+            except OSError as exc:
+                if exc.errno==errno.EIO:break
+                raise
+            if not data:break
+            native_frame(conn,2,data)
+        if time.monotonic()-last_ping>=20:native_frame(conn,9);last_ping=time.monotonic()
+    if mode=='terminal':native_state(conn,'closed')
+    native_frame(conn,8,b'\x03\xe8')
+
+
+def native_proxy(conn,token):
+    native_state(conn,'connected')
+    op,raw=native_read_frame(conn)
+    if op!=1 or not 0<len(raw)<=REQUEST_MAX or not native_authorized(token,'proxy'):raise ValueError('NATIVE_REQUEST_INVALID')
+    # The existing RPC is the only executor. It owns operation validation,
+    # plans, confirmations, transaction locks and background workers.
+    env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/root','LC_ALL':'C.UTF-8'}
+    cmd=[sys.executable,'-B','-c','import proxy_rpc,sys;sys.exit(proxy_rpc.main([]))']
+    result=subprocess.run(cmd,cwd=APP,input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=230)
+    if result.returncode or len(result.stdout)>RESPONSE_MAX:raise ValueError('NATIVE_PROXY_OUTCOME_UNKNOWN')
+    for i in range(0,len(result.stdout),32768):native_frame(conn,2,result.stdout[i:i+32768])
+    native_state(conn,'closed');native_frame(conn,8,b'\x03\xe8')
+
+
+def native_broker(conn):
+    import pty
+    ready=False;pid=None;master=None;proc=None
+    try:
+        conn.settimeout(10)
+        # Do not buffer bytes past the initial JSON line before the WebSocket.
+        with conn.makefile('rb',buffering=0) as source:
+            raw=source.readline(4097)
+        if len(raw)>4096 or not raw.endswith(b'\n'):raise ValueError('NATIVE_REQUEST_INVALID')
+        frame=decode(raw)
+        if not isinstance(frame,dict) or set(frame)!={'token','request'}:raise ValueError('NATIVE_REQUEST_INVALID')
+        token=frame['token'];req=native_spec(frame['request']);mode=req['mode']
+        if not isinstance(token,str) or not native_authorized(token,'proxy'):
+            conn.sendall(encoded({'status':401,'response':error('MANAGEMENT_UNAUTHORIZED')})+b'\n');return
+        if not native_authorized(token,mode):
+            conn.sendall(encoded({'status':403,'response':error('RFS_FULL_ACCESS_DISABLED')})+b'\n');return
+        env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/root','USER':'root','LOGNAME':'root','SHELL':'/bin/bash','TERM':'xterm-256color','LANG':'C.UTF-8'}
+        if mode=='terminal':
+            pid,master=pty.fork()
+            if pid==0:
+                try:
+                    os.chdir('/root');os.execve('/bin/bash',['-bash'],env)
+                finally:os._exit(127)
+            native_size(master,req['cols'],req['rows'])
+        elif mode=='files':
+            executable='/usr/lib/openssh/sftp-server'
+            if not os.path.isfile(executable):
+                conn.sendall(encoded({'status':503,'response':error('RFS_NATIVE_SFTP_REQUIRED')})+b'\n');return
+            proc=subprocess.Popen([executable,'-d','/root'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,start_new_session=True)
+        conn.sendall(encoded({'status':200,'response':{'ready':True}})+b'\n');ready=True
+        if mode=='terminal':native_io(conn,master,master,token,req)
+        elif mode=='files':native_io(conn,proc.stdout.fileno(),proc.stdin.fileno(),token,req)
+        else:native_proxy(conn,token)
+    except (OSError,ValueError,TypeError,KeyError,EOFError,subprocess.SubprocessError):
+        try:
+            if ready:native_state(conn,'error','RFS_NATIVE_SESSION_FAILED')
+            else:conn.sendall(encoded({'status':400,'response':error('NATIVE_REQUEST_INVALID')})+b'\n')
+        except OSError:pass
+    finally:
+        if master is not None:os.close(master)
+        if pid: native_child_stop(pid)
+        if proc is not None:
+            proc.stdin.close();proc.stdout.close();native_child_stop(proc.pid);proc.poll()
+
+
+def native_connect(token,req,path=None):
+    conn=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+    try:
+        conn.settimeout(10);conn.connect(path or NATIVE_SOCKET);conn.sendall(encoded({'token':token,'request':native_spec(req)})+b'\n');return conn
+    except BaseException:conn.close();raise
+
+
 def systemctl(*args, check=True):
     return subprocess.run(['/usr/bin/systemctl', *args], check=check)
 
@@ -314,6 +500,8 @@ def control(action):
     if action == 'status':
         systemctl('is-active', SOCKET_UNIT, check=False)
         systemctl('is-active', STREAM_UNIT, check=False)
+        systemctl('is-active', NATIVE_UNIT, check=False)
+        print('FULL ACCESS: '+('enabled' if native_full_enabled() else 'disabled'))
         print('MANAGEMENT TOKEN: '+('configured' if HASH.is_file() else 'not configured'))
         return
     safe_dir(CONF, 0o700)
@@ -325,8 +513,19 @@ def control(action):
 
 
 def configure(action):
+    if action in ('full-enable','full-disable'):
+        flag=CONF/FULL_ACCESS
+        if action=='full-disable':
+            flag.unlink(missing_ok=True);print('FULL ACCESS: DISABLED');return
+        load_digest(CONF/'token.sha256')
+        systemctl('is-active','--quiet',NATIVE_UNIT)
+        if not native_full_enabled():
+            fd=os.open(flag,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'wb') as f:f.write(b'enabled\n');f.flush();os.fsync(f.fileno())
+        print('FULL ACCESS: ENABLED / MANAGEMENT TOKEN NOW GRANTS ROOT TERMINAL AND FILES');return
     if action == 'disable':
-        for name in (SOCKET_UNIT,STREAM_UNIT):
+        (CONF/FULL_ACCESS).unlink(missing_ok=True)
+        for name in (SOCKET_UNIT,STREAM_UNIT,NATIVE_UNIT):
             if (SYSTEMD/name).is_file():systemctl('disable','--now',name)
         print('MANAGEMENT: DISABLED / MONITORING UNTOUCHED')
         return
@@ -341,20 +540,22 @@ def configure(action):
     try:grp.getgrnam(GROUP)
     except KeyError:subprocess.run(['/usr/sbin/groupadd','--system',GROUP],check=True)
     safe_dir(SYSTEMD,0o755)
-    for name in (SOCKET_UNIT,SERVICE_UNIT,STREAM_UNIT,STREAM_SERVICE):install_config(SYSTEMD/name,(APP/name).read_bytes())
+    for name in (SOCKET_UNIT,SERVICE_UNIT,STREAM_UNIT,STREAM_SERVICE,NATIVE_UNIT,NATIVE_SERVICE):install_config(SYSTEMD/name,(APP/name).read_bytes())
     drop = SYSTEMD/(MONITOR_UNIT+'.d');safe_dir(drop,0o755)
     dropfile=drop/'40-routerforge-management.conf'
     new_drop=not dropfile.exists() and not dropfile.is_symlink()
     was_active=systemctl('is-active','--quiet',SOCKET_UNIT,check=False).returncode==0
     stream_active=systemctl('is-active','--quiet',STREAM_UNIT,check=False).returncode==0
+    native_active=systemctl('is-active','--quiet',NATIVE_UNIT,check=False).returncode==0
     install_config(dropfile,('[Service]\nSupplementaryGroups='+GROUP+'\n').encode())
     token = rotate_token() if not HASH.exists() else None
     try:
         systemctl('daemon-reload')
-        systemctl('enable','--now',SOCKET_UNIT,STREAM_UNIT)
+        systemctl('enable','--now',SOCKET_UNIT,STREAM_UNIT,NATIVE_UNIT)
         systemctl('restart',MONITOR_UNIT)
         systemctl('is-active','--quiet',SOCKET_UNIT)
         systemctl('is-active','--quiet',STREAM_UNIT)
+        systemctl('is-active','--quiet',NATIVE_UNIT)
         # Verify both the real broker and the unprivileged HTTP frontend after activation.
         import urllib.request
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -369,6 +570,8 @@ def configure(action):
             systemctl('disable','--now',SOCKET_UNIT,check=False)
         if not stream_active:
             systemctl('disable','--now',STREAM_UNIT,check=False)
+        if not native_active:
+            systemctl('disable','--now',NATIVE_UNIT,check=False)
         if new_drop:
             dropfile.unlink(missing_ok=True)
             systemctl('daemon-reload',check=False)
@@ -381,7 +584,7 @@ def configure(action):
 
 def main():
     parser=argparse.ArgumentParser(description='RFS management API')
-    parser.add_argument('action',choices=('broker','broker-stream','enable','disable','status','rotate'))
+    parser.add_argument('action',choices=('broker','broker-stream','broker-native','enable','disable','status','rotate','full-enable','full-disable'))
     action=parser.parse_args().action
     if action=='broker':
         if os.geteuid()!=0:raise ValueError('ROOT_REQUIRED')
@@ -392,6 +595,9 @@ def main():
         with socket.socket(fileno=os.dup(0)) as conn:
             conn.settimeout(300)
             with conn.makefile('rb') as src,conn.makefile('wb') as dst:stream_broker(src,dst,load_digest())
+    elif action=='broker-native':
+        if os.geteuid()!=0:raise ValueError('ROOT_REQUIRED')
+        with socket.socket(fileno=os.dup(0)) as conn:native_broker(conn)
     else:control(action)
 
 
