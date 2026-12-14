@@ -392,7 +392,7 @@ class PackageTransactionTests(unittest.TestCase):
 class PreBetaSafetyTests(unittest.TestCase):
     def test_package_mutation_disabled(self):
         from unittest.mock import patch
-        with patch.object(s,'update_root') as root:
+        with patch.object(s,'update_root') as root,patch.object(s,'PACKAGE_INSTALL_ENABLED',False):
             with self.assertRaisesRegex(s.SoftwareError,'PACKAGE_INSTALL_DISABLED_PREBETA'):
                 s.package_start('nginx','a'*64,True)
             root.assert_not_called()

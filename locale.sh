@@ -9,6 +9,16 @@ fi
 export RFS_LANG
 
 declare -A RFS_EN=()
+RFS_EN['Резервное копирование']='Backup Center'
+RFS_EN['Установить / проверить Restic']='Install / check Restic'
+RFS_EN['Установить Restic?']='Install Restic?'
+RFS_EN['Restic будет установлен из настроенных репозиториев APT. Полное обновление ОС не запускается.']='Restic will be installed from configured APT repositories. No full OS upgrade is started.'
+RFS_EN['Статус резервирования']='Backup status'
+RFS_EN['Хранилища']='Repositories'
+RFS_EN['Команды Backup Center']='Backup Center commands'
+RFS_EN['Обновить кэш APT']='Refresh APT cache'
+RFS_EN['Обновить индексы APT без установки пакетов?']='Refresh APT indices without installing packages?'
+
 RFS_EN['СИСТЕМА И ДИАГНОСТИКА']='SYSTEM AND DIAGNOSTICS'
 RFS_EN['SSH И ЗАЩИТА']='SSH AND SECURITY'
 RFS_EN['СКАНИРОВАНИЕ И ОТЧЁТЫ']='SCANNING AND REPORTS'

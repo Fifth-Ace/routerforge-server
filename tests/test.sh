@@ -262,3 +262,4 @@ for alias in rfs vps-manager; do
 done
 printf 'W46CD_PROXY_RPC: PASS\n'
 python3 -B tests/test_software_inventory.py
+python3 -B tests/test_apt_catalog.py

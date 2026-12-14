@@ -10,7 +10,7 @@ APPS={
  'Hysteria 2':('hysteria','hysteria2'), 'Nginx':('nginx','nginx-core','nginx-full'), 'Caddy':('caddy',),
  'HAProxy':('haproxy',), 'Docker':('docker','docker-ce','docker.io'), 'AmneziaWG':('amneziawg','awg-quick'),
  'WireGuard':('wireguard','wireguard-tools','wg-quick'), 'nfqws2 / Zapret2':('nfqws2','zapret2','zapret'),
- 'Fail2ban':('fail2ban',), 'CrowdSec':('crowdsec',), 'Forgejo':('forgejo',), 'RouterForge Server':('routerforge-monitor','routerforge-server')}
+ 'Restic':('restic',), 'Fail2ban':('fail2ban',), 'CrowdSec':('crowdsec',), 'Forgejo':('forgejo',), 'RouterForge Server':('routerforge-monitor','routerforge-server')}
 BIN={'systemctl':'/usr/bin/systemctl','dpkg-query':'/usr/bin/dpkg-query','apt-cache':'/usr/bin/apt-cache','dpkg':'/usr/bin/dpkg','docker':'/usr/bin/docker','curl':'/usr/bin/curl'}
 SAFE=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.@:+~/-]{0,159}\Z')
 UNIT=re.compile(r'[A-Za-z0-9_.@:-]{1,120}\.service\Z')
@@ -209,7 +209,7 @@ def scan(call=None,online=False):
         if r['kind']=='application':r['adapter']=adapter_metadata(r,call or run,adapter_deadline,probe=call is None)
         for p in r['packages']:p['installSupported']=PACKAGE_INSTALL_ENABLED and pkg_available and p['name'] in PACKAGE_UNITS and p['update']=='available_cache'
     ordered=sorted(rows.values(),key=lambda x:({'application':0,'container':1,'service':2}.get(x['kind'],3),x['name'].lower()))
-    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation,'updateEngineVersion':1,'updateAvailable':update_available,'rfsUpdate':update,'rfsUpdateHistory':history,'packageEngineVersion':1,'packageInstallEnabled':PACKAGE_INSTALL_ENABLED,'packageAvailable':pkg_available,'packageJob':pkg_job}
+    return {'schemaVersion':1,'mode':'read_only','scannedAt':datetime.now(timezone.utc).isoformat(),'rows':ordered[:MAX_ROWS],'truncated':len(ordered)>MAX_ROWS,'sources':sources,'warnings':sorted(set(warnings)),'updateSource':'local_apt_cache','mutationsSupported':False,'managementVersion':1,'lastOperation':operation,'updateEngineVersion':1,'updateAvailable':update_available,'rfsUpdate':update,'rfsUpdateHistory':history,'aptCatalogVersion':1,'packageEngineVersion':1,'packageInstallEnabled':PACKAGE_INSTALL_ENABLED,'packageAvailable':pkg_available,'packageJob':pkg_job}
 
 
 # W4.7SM. Read-only inspection and one explicitly supported service adapter.
@@ -343,11 +343,63 @@ def journal(name,call=run):
     text=re.sub(r'(?i)\b(authorization|password|passwd|token|secret|api[_-]?key)\s*[:=]\s*[^\r\n]+',r'\1=[REDACTED]',text)
     return {'name':name,'text':text[-12000:],'limited':True,'sensitive':True}
 
+# W4.10: complete, paged dpkg inventory. Candidates are from the local APT cache.
+APT_NAME=re.compile(r'[a-z0-9][a-z0-9+.-]{0,119}(?::[a-z0-9][a-z0-9-]{0,31})?\Z')
+APT_QUERY=re.compile(r'[a-z0-9+.:\-]{0,64}\Z')
+APT_PAGE_SIZE=40
+
+
+def valid_apt_name(name):
+    return isinstance(name,str) and len(name)<=120 and bool(APT_NAME.fullmatch(name))
+
+
+def apt_catalog(query='',page=0,call=run):
+    require(isinstance(query,str) and bool(APT_QUERY.fullmatch(query)) and type(page) is int and 0<=page<=9999,'APT_CATALOG_REQUEST_INVALID')
+    deadline=time.monotonic()+25
+    text=command_result(call,'dpkg-query',['-W','-f=${binary:Package}\t${Version}\t${Architecture}\t${db:Status-Status}\n'],deadline,'APT_CATALOG_UNAVAILABLE')
+    records={}; skipped=0
+    for line in text.splitlines():
+        f=line.split('\t')
+        if len(f)!=4: skipped+=1; continue
+        name,version,arch,state=f
+        if state!='installed':continue
+        if not valid_apt_name(name) or not VERSION.fullmatch(version) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,31}',arch): skipped+=1;continue
+        if query not in name:continue
+        records[name]={'name':name,'installed':version,'architecture':arch}
+    names=sorted(records);total=len(names)
+    selected=names[page*APT_PAGE_SIZE:(page+1)*APT_PAGE_SIZE]
+    candidates={};current=None;cache_available=True
+    if selected:
+        text,rc=call('apt-cache',['policy',*selected],deadline)
+        cache_available=rc==0 and text is not None
+        if cache_available:
+            for line in text.splitlines():
+                if line and not line[0].isspace():
+                    header=line[:-1] if line.endswith(':') else ''
+                    current=header if header in selected else None
+                    if current is None and header and ':' not in header:
+                        matches=[n for n in selected if n.split(':')[0]==header]
+                        if len(matches)==1:current=matches[0]
+                elif current and line.strip().startswith('Candidate:'):
+                    candidate=line.strip().split(':',1)[1].strip()
+                    if VERSION.fullmatch(candidate):candidates[current]=candidate
+    rows=[]
+    for name in selected:
+        row=records[name];candidate=candidates.get(name);update='unknown'
+        if candidate==row['installed']:update='current_cache'
+        elif candidate:
+            _,rc=call('dpkg',['--compare-versions',row['installed'],'lt',candidate],deadline)
+            update='available_cache' if rc==0 else 'not_newer_cache' if rc==1 else 'unknown'
+        row.update(candidate=candidate,update=update,preview=update=='available_cache',installSupported=PACKAGE_INSTALL_ENABLED and name in PACKAGE_UNITS and update=='available_cache')
+        rows.append(row)
+    return {'schemaVersion':1,'page':page,'pageSize':APT_PAGE_SIZE,'total':total,'rows':rows,'skipped':skipped,'cacheAvailable':cache_available,'updateSource':'local_apt_cache'}
+
+
 def apt_plan(name,call=run):
-    require(name in supported_packages(),'SOFTWARE_PACKAGE_UNSUPPORTED')
+    require(valid_apt_name(name),'SOFTWARE_PACKAGE_UNSUPPORTED')
     deadline=time.monotonic()+15
     installed=command_result(call,'dpkg-query',['-W','-f=${Package}\t${Version}\t${db:Status-Status}\n',name],deadline,'SOFTWARE_PACKAGE_NOT_INSTALLED').strip().split('\t')
-    require(len(installed)==3 and installed[0]==name and installed[2]=='installed' and VERSION.fullmatch(installed[1]),'SOFTWARE_PACKAGE_NOT_INSTALLED')
+    require(len(installed)==3 and installed[0]==name.split(':')[0] and installed[2]=='installed' and VERSION.fullmatch(installed[1]),'SOFTWARE_PACKAGE_NOT_INSTALLED')
     policy=command_result(call,'apt-cache',['policy',name],deadline,'SOFTWARE_APT_CACHE_UNAVAILABLE')
     matches=re.findall(r'^\s*Candidate:\s*(\S+)\s*$',policy,re.M)
     require(len(matches)==1 and VERSION.fullmatch(matches[0]),'SOFTWARE_APT_CANDIDATE_UNKNOWN')
@@ -361,7 +413,7 @@ def apt_plan(name,call=run):
             # Return package names, not repository credentials/URLs or arbitrary output.
             f=line.split();require(len(f)>=2 and re.fullmatch(r'[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?',f[1]),'SOFTWARE_APT_PLAN_INVALID')
             changes.append({'operation':f[0],'package':f[1]});require(len(changes)<=100,'SOFTWARE_APT_PLAN_LIMIT')
-    require(any(x['operation']=='Inst' and x['package'].split(':')[0]==name for x in changes),'SOFTWARE_APT_PLAN_INVALID')
+    require(any(x['operation']=='Inst' and x['package'].split(':')[0]==name.split(':')[0] for x in changes),'SOFTWARE_APT_PLAN_INVALID')
     return {'name':name,'installed':installed[1],'candidate':candidate,'changes':changes,'simulationOnly':True}
 
 # W4.7SU: source-only self update, detached systemd worker, durable bounded state.
@@ -742,14 +794,15 @@ def update_worker(ident,recover=False):
 # W4.7SA — final bounded package adapter. APT resolves and authenticates archives;
 # dpkg installs exactly one selected package, never resolves extra dependencies.
 # Package scripts are not reversible: recovery is explicit, never automatic.
-# W4.8-S: actual package mutation is not accepted on a live disposable host.
-# No environment override or remote flag. Plans/status/reconciliation stay usable.
-PACKAGE_INSTALL_ENABLED=False
-PACKAGE_UNITS={'nginx':'nginx.service','nginx-common':'nginx.service','nginx-core':'nginx.service','nginx-full':'nginx.service','caddy':'caddy.service','haproxy':'haproxy.service'}
+# W4.10 DEV: explicitly confirmed, exact single-package upgrades.
+# No bulk upgrades, dependency installation, removal or arbitrary commands.
+PACKAGE_INSTALL_ENABLED=True
+PACKAGE_UNITS={'nginx':'nginx.service','nginx-common':'nginx.service','nginx-core':'nginx.service','nginx-full':'nginx.service','caddy':'caddy.service','haproxy':'haproxy.service','restic':''}
 PACKAGE_TERMINAL=('applied','failed','acknowledged')
 PACKAGE_PHASES=('queued','download','backup','installing','verify','applied','failed','recovery_required','acknowledged')
 PACKAGE_ACTIVE=('queued','download','backup','installing','verify')
 BIN['dpkg-deb']='/usr/bin/dpkg-deb'
+BIN['restic']='/usr/bin/restic'
 
 
 def package_root(root=UPDATE_ROOT):return root/'apt'
@@ -803,6 +856,7 @@ def package_audit(call=run):
 
 
 def package_service(name,call=run):
+    if name=='restic':return 'inactive' # CLI package, no managed daemon
     text=command_result(call,'systemctl',['--no-pager','show','--property=LoadState','--property=ActiveState','--property=SubState','--property=Job',PACKAGE_UNITS[name]],time.monotonic()+5,'PACKAGE_SERVICE_UNKNOWN')
     p=dict(line.split('=',1) for line in text.splitlines() if '=' in line)
     require(p.get('LoadState')=='loaded' and p.get('ActiveState') in ('active','inactive') and p.get('Job','0') in ('','0') and (p['ActiveState']!='active' or p.get('SubState')=='running'),'PACKAGE_SERVICE_UNSTABLE')
@@ -891,6 +945,7 @@ def package_verify(plan,expected,call=run):
     package_audit(call);version,arch=package_installed(plan['name'],call)
     require(version==expected and arch==plan['architecture'],'PACKAGE_VERSION_VERIFY_FAILED')
     require(package_service(plan['name'],call)==plan['serviceState'],'PACKAGE_SERVICE_VERIFY_FAILED')
+    if plan['name']=='restic':command_result(call,'restic',['version'],time.monotonic()+5,'PACKAGE_RESTIC_VERSION_FAILED')
     if plan['name'].startswith('nginx'):command_result(call,'nginx',['-t','-q'],time.monotonic()+5,'PACKAGE_NGINX_CONFIG_FAILED')
     return version
 
@@ -942,7 +997,18 @@ def package_worker(ident):
                 last=last_operation();require(not last or last.get('state') not in ('pending','outcome_unknown','verification_failed'),'PACKAGE_SERVICE_RECONCILIATION_REQUIRED')
                 previous=update_state(root);require(previous is None or previous['phase'] in UPDATE_TERMINAL,'PACKAGE_RFS_JOB_PENDING')
                 require(PACKAGE_INSTALL_ENABLED,'PACKAGE_INSTALL_DISABLED_PREBETA')
-                package_transaction(plan,d,root)
+                if plan['name']=='restic':
+                    # No update while a backup, restore or repository operation is in flight.
+                    from backup import Engine, runs, run_status, TERMINAL, Failure
+                    e=Engine()
+                    try:
+                        with e.lock():
+                            require(all(run_status(e,r['id'])['state'] in TERMINAL for r in runs(e)), 'PACKAGE_BACKUP_ENGINE_BUSY')
+                            package_transaction(plan,d,root)
+                    except Failure as exc:
+                        raise SoftwareError('PACKAGE_BACKUP_ENGINE_BUSY') from exc
+                else:
+                    package_transaction(plan,d,root)
         except BaseException as e:
             if d['phase']!='queued':raise
             d.update(phase='failed',updatedAt=time.time(),error=str(e) if isinstance(e,SoftwareError) and re.fullmatch(r'PACKAGE_[A-Z_]{1,80}',str(e)) else 'PACKAGE_PRECHECK_FAILED');update_json(p/'state.json',d)

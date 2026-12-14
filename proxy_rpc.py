@@ -49,10 +49,16 @@ def list_profiles(m):
 
 def handle(req,m=None):
     public.keys(req,('op',),('action','name','profile','token','confirm','ackFullReload','ackPublicListener'))
-    op=req['op'];need(op in ('inventory','list','plan','apply','recover','software-inventory','software-check-updates','software-journal','software-apt-plan','software-service-plan','software-service-apply','software-service-reconcile','software-update-plan','software-update-start','software-update-status','software-package-plan','software-package-start','software-package-status','software-package-reconcile'),'UNSUPPORTED_RPC_OPERATION')
+    op=req['op'];need(op in ('inventory','list','plan','apply','recover','software-inventory','software-check-updates','software-journal','software-apt-plan','software-service-plan','software-service-apply','software-service-reconcile','software-update-plan','software-update-start','software-update-status','software-package-plan','software-package-start','software-package-status','software-package-reconcile','software-apt-catalog'),'UNSUPPORTED_RPC_OPERATION')
     if op=='inventory':
         public.keys(req,('op',));return {'inventory':proxy.inventory()}
     need(os.name=='posix' and os.geteuid()==0,'ROOT_LINUX_REQUIRED')
+    if op=='software-apt-catalog':
+        public.keys(req,('op','action'),('name',))
+        page=req['action'];query=req.get('name','')
+        need(isinstance(page,str) and re.fullmatch(r'0|[1-9][0-9]{0,3}',page),'APT_CATALOG_REQUEST_INVALID')
+        try:return {'aptCatalog':software_inventory.apt_catalog(query,int(page))}
+        except software_inventory.SoftwareError as e:raise Invalid(str(e)) from None
     if op in ('software-inventory','software-check-updates'):
         public.keys(req,('op',));return {'inventory':software_inventory.scan(online=op=='software-check-updates')}
     if op in ('software-journal','software-apt-plan','software-service-plan','software-service-apply','software-service-reconcile'):
