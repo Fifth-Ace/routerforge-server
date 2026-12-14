@@ -178,8 +178,8 @@ printf 'P9_REPORTS_AND_PROGRESS: PASS\n'
 # P10: RU/EN, GeoIP schema, controlled output and install source safety.
 bash -n locale.sh
 RFS_LANG=en bash manager.sh help >/dev/null
-[[ $(printf '\n' | RFS_LANG=en NO_COLOR=1 bash manager.sh menu | grep -c 'SYSTEM AND DIAGNOSTICS') -ge 1 ]]
-[[ $(printf '\n' | RFS_LANG=ru NO_COLOR=1 bash manager.sh menu | grep -c 'СИСТЕМА И ДИАГНОСТИКА') -ge 1 ]]
+[[ $(printf '\n' | RFS_LANG=en NO_COLOR=1 bash manager.sh menu | grep -c 'System and diagnostics') -ge 1 ]]
+[[ $(printf '\n' | RFS_LANG=ru NO_COLOR=1 bash manager.sh menu | grep -c 'Система и диагностика') -ge 1 ]]
 grep -q 'maxlen=limit' manager.sh
 grep -q 'max(3,min(30' manager.sh
 grep -q 'RFS_SCAN_PREV_LINES' manager.sh

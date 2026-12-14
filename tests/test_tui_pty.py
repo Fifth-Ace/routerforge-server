@@ -2,6 +2,9 @@
 import errno, fcntl, os, pty, select, signal, struct, termios, time, unittest
 from pathlib import Path
 UI=Path(__file__).resolve().parents[1]/'ui.sh'
+ROOT_PROMPT='Выбор [0 / Enter — выход]: '
+BACK_PROMPT='Выбор [0 / Enter — назад]: '
+CLEAR=b'\x1b[0m\x1b[H\x1b[2J\x1b[H'
 HARNESS=r'''
 set -Eeuo pipefail
 export NO_COLOR=1 TERM=xterm RFS_LANG=ru LC_ALL=C.UTF-8
@@ -23,7 +26,7 @@ class TUI(unittest.TestCase):
     def setUp(self):
         self.pid,self.fd=pty.fork();self.buf=b''
         if self.pid==0:os.execlp('bash','bash','-c',HARNESS,'fixture',str(UI))
-        self.resize(40,132);self.wait_for('Выбор [0 — назад/выход]: ')
+        self.resize(40,132);self.initial=self.wait_for(ROOT_PROMPT)
     def tearDown(self):
         try:os.kill(self.pid,signal.SIGTERM)
         except ProcessLookupError:pass
@@ -45,44 +48,77 @@ class TUI(unittest.TestCase):
                     raise
                 self.buf+=data
         pos=self.buf.index(target)+len(target);previous=self.buf[:pos];self.buf=self.buf[pos:];return previous
+    def frame(self,prompt=BACK_PROMPT,timeout=10):
+        data=self.wait_for(prompt,timeout)
+        self.assertIn(CLEAR,data,'every frame must clear the full screen before rendering')
+        return data.rsplit(CLEAR,1)[-1]
     def test_resize_preserves_choice_and_exit(self):
-        self.send('6\n');self.wait_for('[2] Обновить RFS');self.wait_for('Выбор [0 — назад/выход]: ')
+        self.send('6\n');self.frame()
         self.send('2');time.sleep(.12);self.resize(18,60)
-        self.wait_for('Выбор [0 — назад/выход]: 2')
-        self.send('\n');self.wait_for('MOCK_UPDATE');self.wait_for('Выбор [0 — назад/выход]: ')
-        self.resize(12,40);self.wait_for('RFS> ')
-        self.send('0\n');self.wait_for('[2] УПРАВЛЕНИЕ СЕРВЕРОМ');self.wait_for('RFS> ')
-        self.send('2\n');self.wait_for('[1] Резервное копирование');self.wait_for('[2] Reverse Proxy Manager');self.wait_for('RFS> ')
-        self.send('1\n');self.wait_for('MOCK_BACKUP');self.wait_for('RFS> ')
-        self.send('0\n');self.wait_for('RFS> ')
-        self.send('0\n');data=self.wait_for('CLEAN_EXIT');self.assertIn(b'\x1b[?1049l',data)
+        self.wait_for(BACK_PROMPT+'2')
+        self.send('\n');self.wait_for('MOCK_UPDATE');self.frame()
+        self.resize(12,40);self.frame('RFS> ')
+        self.send('\n');self.frame('RFS> ')
+        self.send('2\n');data=self.frame('RFS> ');self.assertIn('[1] Резервное копирование'.encode(),data)
+        self.send('1\n');self.wait_for('MOCK_BACKUP');self.frame('RFS> ')
+        self.send('0\n');self.frame('RFS> ')
+        self.send('\n');data=self.wait_for('CLEAN_EXIT');self.assertIn(b'\x1b[?1049l',data)
     def test_idle_repaint_and_no_redraw_during_action(self):
-        data=self.wait_for('Выбор [0 — назад/выход]: ',timeout=9);self.assertIn(b'\x1b[H',data)
-        self.send('1\n');self.wait_for('[1] Состояние VPS');self.wait_for('Выбор [0 — назад/выход]: ')
+        self.frame(ROOT_PROMPT,timeout=9)
+        self.send('1\n');self.frame()
         self.send('1\n');self.wait_for('MOCK_STATUS_START');self.resize(20,60)
         data=self.wait_for('MOCK_STATUS_END');self.assertNotIn(b'\x1b[H',data)
-        self.wait_for('Выбор [0 — назад/выход]: ')
-        self.send('\n');data=self.wait_for('Выбор [0 — назад/выход]: ');self.assertIn(b'\x1b[H',data)
-        self.send('0\n');self.wait_for('Выбор [0 — назад/выход]: ')
-        self.send('0\n');self.wait_for('CLEAN_EXIT')
+        self.frame()
+        self.send('\n');self.frame(ROOT_PROMPT)
+        self.send('\n');self.wait_for('CLEAN_EXIT')
     def test_main_numbers_and_mapping_are_stable(self):
-        self.resize(20,70)
-        data=self.wait_for('Выбор [0 — назад/выход]: ')
+        self.resize(20,70);data=self.frame(ROOT_PROMPT)
         for number in range(1,8):self.assertIn(f'[{number}]'.encode(),data)
         self.assertNotIn(b'[S]',data);self.assertNotIn(b'[31]',data)
-        self.send('b\n');self.wait_for('Выбор [0 — назад/выход]: ')
-        self.send('2\n');self.wait_for('[1] Резервное копирование');self.wait_for('[2] Reverse Proxy Manager');self.wait_for('Выбор [0 — назад/выход]: ')
-        self.resize(40,132);self.wait_for('[1] Резервное копирование');self.wait_for('[2] Reverse Proxy Manager');self.wait_for('Выбор [0 — назад/выход]: ')
-        self.send('2\n');self.wait_for('MOCK_PROXY');self.wait_for('Выбор [0 — назад/выход]: ')
-        self.send('0\n');self.wait_for('Выбор [0 — назад/выход]: ')
+        self.send('b\n');self.frame(ROOT_PROMPT)
+        self.send('2\n');data=self.frame();self.assertIn('[1] Резервное копирование'.encode(),data)
+        self.resize(40,132);data=self.frame();self.assertIn('[2] Reverse Proxy Manager'.encode(),data)
+        self.send('2\n');self.wait_for('MOCK_PROXY');self.frame()
+        self.send('0\n');self.frame(ROOT_PROMPT)
         self.send('0\n');self.wait_for('CLEAN_EXIT')
-    def test_all_sections_restart_at_one(self):
+    def test_all_sections_restart_at_one_and_share_header(self):
+        import re
         expected=[4,2,4,4,4,2,1]
+        names=['Система и диагностика','Управление сервером','SSH и защита','Установка сервисов','Сканирование и отчёты','RouterForge Server','Настройки']
+        self.assertIn(CLEAR,self.initial)
+        initial=self.initial.rsplit(CLEAR,1)[-1]
+        header=initial.split('Главное меню'.encode(),1)[0]
+        self.assertIn('RouterForge Server'.encode(),header)
+        self.assertIn('████'.encode(),header)
         for page,count in enumerate(expected,1):
-            self.send(f'{page}\n')
-            data=self.wait_for('Выбор [0 — назад/выход]: ')
-            import re
-            self.assertEqual([int(x) for x in re.findall(rb'\[([0-9]+)\] ',data)],list(range(1,count+1))+[0])
-            self.send('0\n');self.wait_for('Выбор [0 — назад/выход]: ')
-        self.send('0\n');self.wait_for('CLEAN_EXIT')
+            self.send(f'{page}\n');data=self.frame()
+            self.assertTrue(data.startswith(header),'header changed between pages')
+            body=data[len(header):]
+            self.assertTrue(body.startswith(names[page-1].encode()))
+            self.assertEqual([int(x) for x in re.findall(rb'\[([0-9]+)\] ',body)],list(range(1,count+1))+[0])
+            self.send('\n');root=self.frame(ROOT_PROMPT);self.assertTrue(root.startswith(header))
+        self.send('\n');self.wait_for('CLEAN_EXIT')
+    def test_full_frame_overwrites_old_glyphs_after_resize(self):
+        # Seed old logo glyphs. Overwrite alone would leave them to the right.
+        import re
+        self.send('3\n');self.frame()
+        self.resize(20,70);data=self.wait_for(BACK_PROMPT)
+        screen=[['█']*70 for _ in range(20)];row=col=0
+        for token in re.split(r'(\x1b\[[0-9;?]*[A-Za-z])',data.decode('utf-8')):
+            if token=='\x1b[2J':screen=[[' ']*70 for _ in range(20)]
+            elif token=='\x1b[H':row=col=0
+            elif token.startswith('\x1b['):continue
+            else:
+                for c in token:
+                    if c=='\r':col=0
+                    elif c=='\n':row=min(19,row+1)
+                    elif ord(c)>=32:
+                        if col>=70:row=min(19,row+1);col=0
+                        screen[row][col]=c;col+=1
+        self.assertFalse(any('█' in line for line in screen),'old logo pixels remain')
+        self.assertIn('RouterForge Server',''.join(screen[0]))
+        self.assertIn('SSH и защита','\n'.join(''.join(line) for line in screen))
+        self.send('\n');self.frame(ROOT_PROMPT)
+        self.send('\n');self.wait_for('CLEAN_EXIT')
+
 if __name__=='__main__':unittest.main()

@@ -63,7 +63,7 @@ rfs_geometry(){
 # Action IDs are internal only; selecting a number resolves against this catalog.
 rfs_menu_entries(){
  case "$1" in
- '') printf '%s\n' '1|СИСТЕМА И ДИАГНОСТИКА' '2|УПРАВЛЕНИЕ СЕРВЕРОМ' '3|SSH И ЗАЩИТА' '4|УСТАНОВКА СЕРВИСОВ' '5|СКАНИРОВАНИЕ И ОТЧЁТЫ' '6|ROUTERFORGE SERVER' '7|НАСТРОЙКИ';;
+ '') printf '%s\n' '1|Система и диагностика' '2|Управление сервером' '3|SSH и защита' '4|Установка сервисов' '5|Сканирование и отчёты' '6|RouterForge Server' '7|Настройки';;
  1) printf '%s\n' '1|Состояние VPS' '2|Обновить Ubuntu' '21|Обновить кэш APT' '18|API мониторинга';;
  2) printf '%s\n' '20|Резервное копирование' '19|Reverse Proxy Manager';;
  3) printf '%s\n' '3|Подготовить SSH: указать порт вручную (без рестарта)' '4|Статус UFW' '5|Разрешить действующие SSH-порты в UFW' '6|ICMP DROP (опасно — отдельно подтверждается)';;
@@ -94,33 +94,41 @@ rfs_menu_cell(){
    printf '%s%s%s%s%*s' "$shade" "${plain:0:${#prefix}}" "$RFS_RESET" "${plain:${#prefix}}" "$pad" ''
  fi
 }
+# Header choice depends only on terminal geometry, never on the active page.
+rfs_menu_header(){
+ local cols=${RFS_COLS:-80} rows=${RFS_ROWS:-40} revision=local channel=dev limit
+ limit=$((cols>1?cols-1:1))
+ if [[ "${RFS_TUI_ACTIVE:-0}" != 1 ]]; then
+   rfs_banner; rfs_line; rfs_update_display; return
+ fi
+ if (( cols>=72 && rows>=26 )); then
+   rfs_banner
+   if (( cols>=110 )); then rfs_update_display "$limit"; fi
+   rfs_line
+ elif (( rows>=13 && cols>=24 )); then
+   [[ ! -r "$APP_DIR/revision" ]] || read -r revision < "$APP_DIR/revision"
+   [[ ! -r "$APP_DIR/channel" ]] || read -r channel < "$APP_DIR/channel"
+   rfs_menu_cell "|RouterForge Server  $VERSION" "$limit"; printf '\n'
+   rfs_menu_cell "|$(rfs_t 'Сборка'): ${revision:0:12}  |  $(rfs_t 'Канал'): $channel" "$limit"; printf '\n'
+ elif (( rows>=11 && cols>=24 )); then
+   rfs_menu_cell "|RouterForge Server  $VERSION" "$limit"; printf '\n'
+ fi
+}
 rfs_draw_menu(){
- local page=${RFS_MENU_PAGE:-} cols=${RFS_COLS:-80} rows=${RFS_ROWS:-40} line i width channel=unknown label back='Выход' title
+ local page=${RFS_MENU_PAGE:-} cols=${RFS_COLS:-80} rows=${RFS_ROWS:-40} line i width limit back='Выход' title='Главное меню'
  local -a entries=() visible=()
  mapfile -t entries < <(rfs_menu_entries "$page")
  for ((i=0;i<${#entries[@]};i++)); do visible+=("$((i+1))|${entries[i]#*|}"); done
- [[ -z "$page" ]] || back='Назад'
+ if [[ -n "$page" ]]; then back='Назад'; title=$(rfs_page_title "$page"); fi
+ rfs_menu_header
  if [[ "${RFS_TUI_ACTIVE:-0}" != 1 ]]; then
-   rfs_banner; rfs_line; rfs_update_display
-   if [[ -n "$page" ]]; then title=$(rfs_page_title "$page"); rfs_title "$title"; fi
+   rfs_title "$title"
    for line in "${visible[@]}"; do rfs_option "${line%%|*}" "${line#*|}"; done
    rfs_option 0 "$back"; rfs_line; return
  fi
- # Do not let the header consume the menu in a short terminal. Geometry only
- # changes presentation, never the number-to-action mapping.
- if (( cols>=72 && rows>=26 )) && [[ -z "$page" ]]; then
-   rfs_banner
-   if (( cols>=110 )); then rfs_update_display; fi
- elif (( rows>=13 && cols>=24 )); then
-   printf '%s%s%s  %s\n' "$RFS_BOLD" 'RF SERVER' "$RFS_RESET" "$VERSION"
-   [[ ! -r "$APP_DIR/channel" ]] || read -r channel < "$APP_DIR/channel"
-   if (( cols>=110 )); then rfs_update_display
-   else printf '%s%s%s\n' "$RFS_DIM" "$(rfs_t 'Канал'): $channel" "$RFS_RESET"; fi
- fi
- if [[ -n "$page" ]] && (( rows>=9 )); then
-   title=$(rfs_page_title "$page"); rfs_menu_cell "|$title" "$((cols-1))"; printf '\n'
- fi
- if (( cols>=100 )); then
+ limit=$((cols>1?cols-1:1))
+ if (( rows>=11 )); then rfs_menu_cell "|$title" "$limit"; printf '\n'; fi
+ if (( cols>=100 && rows<13 )); then
    width=$(((cols-4)/2))
    for ((i=0;i<${#visible[@]};i+=2)); do
      rfs_menu_cell "${visible[i]}" "$width"; printf '  '
@@ -128,20 +136,23 @@ rfs_draw_menu(){
      printf '\n'
    done
  else
-   for line in "${visible[@]}"; do rfs_menu_cell "$line" "$((cols>1?cols-1:1))"; printf '\n'; done
+   for line in "${visible[@]}"; do rfs_menu_cell "$line" "$limit"; printf '\n'; done
  fi
- rfs_menu_cell "0|$back" "$((cols>1?cols-1:1))"; printf '\n'
+ rfs_menu_cell "0|$back" "$limit"; printf '\n'
+}
+rfs_menu_frame(){
+ # Render first, then replace the complete screen in a single printf. Clearing
+ # from the bottom after printing leaves old glyphs on overwritten short rows.
+ local frame prompt
+ if [[ -n "${RFS_MENU_PAGE:-}" ]]; then prompt='Выбор [0 / Enter — назад]: '
+ else prompt='Выбор [0 / Enter — выход]: '; fi
+ if (( RFS_COLS<50 || RFS_ROWS<12 )); then prompt='RFS> '; fi
+ frame=$(rfs_draw_menu; printf '%s%s' "$(rfs_t "$prompt")" "$1")
+ printf '\033[0m\033[H\033[2J\033[H%s' "$frame"
 }
 
-rfs_menu_frame(){
- # Erase only while the menu owns the terminal; never clear a running command.
- printf '\033[H'; rfs_draw_menu; printf '\033[J'
- if (( RFS_COLS>=50 && RFS_ROWS>=12 )); then
-   printf '%s%s' "$(rfs_t 'Выбор [0 — назад/выход]: ')" "$1"
- else printf 'RFS> %s' "$1"; fi
-}
 rfs_read_menu(){
- local buffer='' ch rc size oldsize='' last=$SECONDS escape=0
+ local buffer='' ch rc size oldsize='' last=$SECONDS escape=0 invalid=0
  RFS_MENU_DIRTY=1
  trap 'RFS_MENU_DIRTY=1' WINCH
  while :; do
@@ -168,9 +179,12 @@ rfs_read_menu(){
    fi
    case "$ch" in
      $'\e') escape=1;;
-     ''|$'\r') RFS_MENU_CHOICE=$buffer; trap - WINCH; printf '\n'; return 0;;
-     $'\177'|$'\b') buffer=${buffer%?}; RFS_MENU_DIRTY=1;;
-     [0-9]) if [[ "$buffer" =~ ^[0-9]{0,1}$ ]]; then buffer+="$ch"; printf '%s' "$ch"; fi;;
+     ''|$'\r')
+       if (( invalid )); then buffer=''; invalid=0; RFS_MENU_DIRTY=1; continue; fi
+       RFS_MENU_CHOICE=$buffer; trap - WINCH; printf '\n'; return 0;;
+     $'\177'|$'\b') buffer=${buffer%?}; invalid=0; RFS_MENU_DIRTY=1;;
+     [0-9]) if [[ "$buffer" =~ ^[0-9]{0,1}$ ]]; then buffer+="$ch"; printf '%s' "$ch"; else invalid=1; fi;;
+     *) invalid=1;;
    esac
  done
 }
@@ -186,8 +200,9 @@ rfs_update_refresh(){
  fi
 }
 rfs_update_display(){
- local line state_color=
+ local line state_color= limit=${1:-0}
  line=$(rfs_update_status_text)
+ if (( limit>2 && ${#line}+1>limit )); then line="${line:0:limit-2}…"; fi
  case "${RFS_UPDATE_STATE:-unavailable}" in
   available) state_color="$RFS_YELLOW" ;;
   current) state_color="$RFS_GREEN" ;;
@@ -214,8 +229,7 @@ rfs_menu(){
      if read -r -p "$(rfs_t 'Выбор [0 — выход]: ')" choice; then rc=0; else rc=$?; fi
    fi
    [[ "$rc" == 0 ]] || break
-   # Empty Enter redraws on a TTY, but retains the non-TTY exit contract.
-   if [[ "${RFS_TUI_ACTIVE:-0}" == 1 && -z "$choice" ]]; then continue; fi
+   # Empty Enter and 0 both mean Back (or Exit at the root).
    choice=${choice:-0}
    if [[ "$choice" == 0 ]]; then
      if [[ -n "$RFS_MENU_PAGE" ]]; then RFS_MENU_PAGE=''; continue; fi
@@ -228,9 +242,9 @@ rfs_menu(){
    fi
    choice=${choices[choice-1]%%|*}
    if [[ -z "$RFS_MENU_PAGE" ]]; then RFS_MENU_PAGE=$choice; continue; fi
+   if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then rfs_geometry; fi
    rfs_redraw
-   rfs_banner
-   rfs_line
+   rfs_menu_header
    case "$choice" in
     1) status || true;; 2) updates || true;; 3) ssh_prepare || true;;
     4) ufw_status || true;; 5) ufw_ssh || true;; 6) ufw_icmp || true;;
