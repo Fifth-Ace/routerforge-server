@@ -97,7 +97,9 @@ backup_install_nas(){
 backup_connect_nas(){
  local name protocol source folder create
  read -r -p "$(rfs_t 'Имя профиля: ')" name || return 1
- read -r -p 'SMB / NFS [smb/nfs]: ' protocol || return 1
+ printf '%s\n' '1) SMB / CIFS' '2) NFS' "0) $(rfs_t 'Назад')"
+ read -r -p "$(rfs_t 'Выбор [0 — назад/выход]: ')" protocol || return 0
+ case "$protocol" in 1) protocol=smb;; 2) protocol=nfs;; 0|'') return 0;; *) die 'INVALID_NAS_PROTOCOL'; return 1;; esac
  protocol=${protocol,,}
  [[ "$protocol" == smb || "$protocol" == nfs ]] || { die 'INVALID_NAS_PROTOCOL'; return 1; }
  read -r -p "$(rfs_t 'Адрес NAS: ')" source || return 1

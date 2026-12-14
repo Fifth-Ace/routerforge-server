@@ -59,77 +59,85 @@ rfs_geometry(){
    RFS_ROWS=24; RFS_COLS=80
  fi
 }
+# One canonical catalog. Visible numbering restarts at 1 on every page.
+# Action IDs are internal only; selecting a number resolves against this catalog.
 rfs_menu_entries(){
- # Existing numbers are stable, even in the grouped/narrow view.
- # Rows consist of type/key/text. A title has an empty key.
  case "$1" in
- s) printf '%s\n' '|СИСТЕМА И ДИАГНОСТИКА' '1|Состояние VPS' '2|Обновить Ubuntu' '21|Обновить кэш APT' '18|API мониторинга';;
- b) printf '%s\n' '|УПРАВЛЕНИЕ СЕРВЕРОМ' '20|Резервное копирование' '19|Reverse Proxy Manager';;
- h) printf '%s\n' '|SSH И ЗАЩИТА' '3|Подготовить SSH: указать порт вручную (без рестарта)' '4|Статус UFW' '5|Разрешить действующие SSH-порты в UFW' '6|ICMP DROP (опасно — отдельно подтверждается)';;
- a) printf '%s\n' '|УСТАНОВКА СЕРВИСОВ' '11|Классический 3x-ui (MHSanaei)' '12|LucX-UI (AlexeyLCP)' '13|RKN Guard (Flecksis)' '14|MTProxyL (Liafanx)';;
- t) printf '%s\n' '|СКАНИРОВАНИЕ И ОТЧЁТЫ' '7|Установить RealiTLScanner' '8|Сканировать соседнюю сеть /24 (IP + время)' '9|Посмотреть отчёты' '16|Установить / обновить базу GeoIP Country.mmdb';;
- u) printf '%s\n' '|ROUTERFORGE SERVER' '15|Проверить обновления RFS' '10|Обновить RFS' '|НАСТРОЙКИ' '17|Язык / Language';;
+ '') printf '%s\n' '1|СИСТЕМА И ДИАГНОСТИКА' '2|УПРАВЛЕНИЕ СЕРВЕРОМ' '3|SSH И ЗАЩИТА' '4|УСТАНОВКА СЕРВИСОВ' '5|СКАНИРОВАНИЕ И ОТЧЁТЫ' '6|ROUTERFORGE SERVER' '7|НАСТРОЙКИ';;
+ 1) printf '%s\n' '1|Состояние VPS' '2|Обновить Ubuntu' '21|Обновить кэш APT' '18|API мониторинга';;
+ 2) printf '%s\n' '20|Резервное копирование' '19|Reverse Proxy Manager';;
+ 3) printf '%s\n' '3|Подготовить SSH: указать порт вручную (без рестарта)' '4|Статус UFW' '5|Разрешить действующие SSH-порты в UFW' '6|ICMP DROP (опасно — отдельно подтверждается)';;
+ 4) printf '%s\n' '11|Классический 3x-ui (MHSanaei)' '12|LucX-UI (AlexeyLCP)' '13|RKN Guard (Flecksis)' '14|MTProxyL (Liafanx)';;
+ 5) printf '%s\n' '7|Установить RealiTLScanner' '8|Сканировать соседнюю сеть /24 (IP + время)' '9|Посмотреть отчёты' '16|Установить / обновить базу GeoIP Country.mmdb';;
+ 6) printf '%s\n' '15|Проверить обновления RFS' '10|Обновить RFS';;
+ 7) printf '%s\n' '17|Язык / Language';;
  esac
 }
+rfs_page_title(){
+ local row
+ while IFS= read -r row; do
+   if [[ "${row%%|*}" == "$1" ]]; then printf '%s' "${row#*|}"; return 0; fi
+ done < <(rfs_menu_entries '')
+}
+
 rfs_menu_cell(){
  local row=$1 limit=$2 key label prefix plain shade
  key=${row%%|*}; label=${row#*|}; label=$(rfs_t "$label")
- if [[ -z "$key" ]]; then prefix=''; shade=$RFS_BLUE; else prefix=" [$key] "; shade=$RFS_GREEN; [[ "$key" != 6 ]] || shade=$RFS_YELLOW; fi
+ if [[ -z "$key" ]]; then prefix=''; shade=$RFS_BLUE; else prefix=" [$key] "; shade=$RFS_GREEN; [[ "$label" != *ICMP* ]] || shade=$RFS_YELLOW; fi
  plain="$prefix$label"
  if (( ${#plain}>limit )); then plain="${plain:0:limit-1}…"; fi
  # Pad by visible characters, not ANSI bytes. Titles use the same cell width.
  local pad=$((limit-${#plain}))
- if [[ -z "$key" || "$key" == 6 ]]; then
+ if [[ -z "$key" || "$label" == *ICMP* ]]; then
    printf '%s%s%s%*s' "$shade" "$plain" "$RFS_RESET" "$pad" ''
  else
    printf '%s%s%s%s%*s' "$shade" "${plain:0:${#prefix}}" "$RFS_RESET" "${plain:${#prefix}}" "$pad" ''
  fi
 }
 rfs_draw_menu(){
- local page=${RFS_MENU_PAGE:-} cols=${RFS_COLS:-80} rows=${RFS_ROWS:-40} key key2 label line i left right width channel=unknown
+ local page=${RFS_MENU_PAGE:-} cols=${RFS_COLS:-80} rows=${RFS_ROWS:-40} line i width channel=unknown label back='Выход' title
+ local -a entries=() visible=()
+ mapfile -t entries < <(rfs_menu_entries "$page")
+ for ((i=0;i<${#entries[@]};i++)); do visible+=("$((i+1))|${entries[i]#*|}"); done
+ [[ -z "$page" ]] || back='Назад'
  if [[ "${RFS_TUI_ACTIVE:-0}" != 1 ]]; then
    rfs_banner; rfs_line; rfs_update_display
-   for key in s b h a t u; do while IFS='|' read -r key2 label; do
-     if [[ -z "$key2" ]]; then rfs_title "$label"; else rfs_option "$key2" "$label"; fi
-   done < <(rfs_menu_entries "$key"); done
-   rfs_option 0 'Выход'; rfs_line; return
+   if [[ -n "$page" ]]; then title=$(rfs_page_title "$page"); rfs_title "$title"; fi
+   for line in "${visible[@]}"; do rfs_option "${line%%|*}" "${line#*|}"; done
+   rfs_option 0 "$back"; rfs_line; return
  fi
- # Very small windows retain a usable prompt; resize restores full menu.
- if (( cols<20 || rows<12 )); then
-   printf 'RFS %s\n' "$VERSION"
-   if (( cols>=20 && rows>=4 )); then printf 'S B H A T U / 0\n'; fi
-   return
+ # Do not let the header consume the menu in a short terminal. Geometry only
+ # changes presentation, never the number-to-action mapping.
+ if (( cols>=72 && rows>=26 )) && [[ -z "$page" ]]; then
+   rfs_banner
+   if (( cols>=110 )); then rfs_update_display; fi
+ elif (( rows>=13 && cols>=24 )); then
+   printf '%s%s%s  %s\n' "$RFS_BOLD" 'RF SERVER' "$RFS_RESET" "$VERSION"
+   [[ ! -r "$APP_DIR/channel" ]] || read -r channel < "$APP_DIR/channel"
+   if (( cols>=110 )); then rfs_update_display
+   else printf '%s%s%s\n' "$RFS_DIM" "$(rfs_t 'Канал'): $channel" "$RFS_RESET"; fi
  fi
- # Use a compact header if the pixel logo would consume valuable lines.
- if (( cols>=72 && rows>=33 )) && [[ -z "$page" ]]; then rfs_banner
- else printf '%s%s%s  %s\n' "$RFS_BOLD" 'RF SERVER' "$RFS_RESET" "$VERSION"; fi
- [[ ! -r "$APP_DIR/channel" ]] || read -r channel < "$APP_DIR/channel"
- if (( cols>=110 )); then rfs_update_display
- else printf '%s%s%s\n' "$RFS_DIM" "$(rfs_t 'Канал'): $channel" "$RFS_RESET"; fi
- if [[ -n "$page" ]]; then
-   while IFS= read -r line; do rfs_menu_cell "$line" "$((cols-1))"; printf '\n'; done < <(rfs_menu_entries "$page")
-   rfs_menu_cell '0|Назад' "$((cols-1))"; printf '\n'
- elif (( cols>=108 && rows>=30 )); then
-   local -a l=() r=()
-   mapfile -t l < <(for key in s h t; do rfs_menu_entries "$key"; printf '|\n'; done)
-   mapfile -t r < <(for key in b a u; do rfs_menu_entries "$key"; printf '|\n'; done)
+ if [[ -n "$page" ]] && (( rows>=9 )); then
+   title=$(rfs_page_title "$page"); rfs_menu_cell "|$title" "$((cols-1))"; printf '\n'
+ fi
+ if (( cols>=100 )); then
    width=$(((cols-4)/2))
-   for ((i=0;i<${#l[@]} || i<${#r[@]};i++)); do
-     left=${l[i]:-|}; right=${r[i]:-|}; rfs_menu_cell "$left" "$width"; printf '  '; rfs_menu_cell "$right" "$width"; printf '\n'
+   for ((i=0;i<${#visible[@]};i+=2)); do
+     rfs_menu_cell "${visible[i]}" "$width"; printf '  '
+     if (( i+1<${#visible[@]} )); then rfs_menu_cell "${visible[i+1]}" "$width"; fi
+     printf '\n'
    done
-   rfs_option 0 'Выход'
  else
-   # Grouped view fits a short terminal. Legacy numeric shortcuts still work.
-   for line in 'S|СИСТЕМА И ДИАГНОСТИКА' 'B|УПРАВЛЕНИЕ СЕРВЕРОМ' 'H|SSH И ЗАЩИТА' 'A|УСТАНОВКА СЕРВИСОВ' 'T|СКАНИРОВАНИЕ И ОТЧЁТЫ' 'U|ROUTERFORGE SERVER' '0|Выход'; do
-     rfs_menu_cell "$line" "$((cols-1))"; printf '\n'
-   done
+   for line in "${visible[@]}"; do rfs_menu_cell "$line" "$((cols>1?cols-1:1))"; printf '\n'; done
  fi
+ rfs_menu_cell "0|$back" "$((cols>1?cols-1:1))"; printf '\n'
 }
+
 rfs_menu_frame(){
  # Erase only while the menu owns the terminal; never clear a running command.
  printf '\033[H'; rfs_draw_menu; printf '\033[J'
  if (( RFS_COLS>=50 && RFS_ROWS>=12 )); then
-   printf '%s%s' "$(rfs_t 'Выбор [0 — выход, R — экран]: ')" "$1"
+   printf '%s%s' "$(rfs_t 'Выбор [0 — назад/выход]: ')" "$1"
  else printf 'RFS> %s' "$1"; fi
 }
 rfs_read_menu(){
@@ -162,9 +170,7 @@ rfs_read_menu(){
      $'\e') escape=1;;
      ''|$'\r') RFS_MENU_CHOICE=$buffer; trap - WINCH; printf '\n'; return 0;;
      $'\177'|$'\b') buffer=${buffer%?}; RFS_MENU_DIRTY=1;;
-     r|R) buffer=''; RFS_MENU_DIRTY=1;;
      [0-9]) if [[ "$buffer" =~ ^[0-9]{0,1}$ ]]; then buffer+="$ch"; printf '%s' "$ch"; fi;;
-     [sSbBhHaAtTuU]) if [[ -z "$buffer" ]]; then buffer=${ch,,}; printf '%s' "$ch"; fi;;
    esac
  done
 }
@@ -208,13 +214,20 @@ rfs_menu(){
      if read -r -p "$(rfs_t 'Выбор [0 — выход]: ')" choice; then rc=0; else rc=$?; fi
    fi
    [[ "$rc" == 0 ]] || break
-   # Empty Enter exits the main menu; timeout/EOF above never implies selection.
+   # Empty Enter redraws on a TTY, but retains the non-TTY exit contract.
+   if [[ "${RFS_TUI_ACTIVE:-0}" == 1 && -z "$choice" ]]; then continue; fi
    choice=${choice:-0}
-   if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then
-     case "$choice" in s|b|h|a|t|u) RFS_MENU_PAGE=$choice; continue;; esac
-     if [[ "$choice" == 0 && -n "${RFS_MENU_PAGE:-}" ]]; then RFS_MENU_PAGE=''; continue; fi
+   if [[ "$choice" == 0 ]]; then
+     if [[ -n "$RFS_MENU_PAGE" ]]; then RFS_MENU_PAGE=''; continue; fi
+     break
    fi
-   [[ "$choice" == 0 ]] && break
+   local -a choices=()
+   mapfile -t choices < <(rfs_menu_entries "$RFS_MENU_PAGE")
+   if ! [[ "$choice" =~ ^[1-9][0-9]?$ ]] || (( choice > ${#choices[@]} )); then
+     info 'Неизвестный пункт'; continue
+   fi
+   choice=${choices[choice-1]%%|*}
+   if [[ -z "$RFS_MENU_PAGE" ]]; then RFS_MENU_PAGE=$choice; continue; fi
    rfs_redraw
    rfs_banner
    rfs_line

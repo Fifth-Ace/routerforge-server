@@ -28,7 +28,7 @@ grep -q 'lucx-ui)' ui.sh
 grep -q 'check-update)' manager.sh
 ! grep -q 'SSH_TARGET_PORT=2202' manager.sh
 ! grep -q 'Подготовить SSH 2202' ui.sh
-[[ $(printf '0\n' | NO_COLOR=1 bash manager.sh menu | grep -c 'LucX-UI') -ge 1 ]]
+[[ $(printf '4\n0\n0\n' | NO_COLOR=1 bash manager.sh menu | grep -c 'LucX-UI') -ge 1 ]]
 printf 'P5_STATIC: PASS\n'
 
 # P6: target IP selection and time validation, all read-only fixtures.
@@ -150,7 +150,7 @@ rfs_menu || result=$?
 [[ $result == 75 ]] || { echo "RESTART_EXPECTED_75_GOT_$result"; exit 1; }
 MOCK
 # Avoid starting any app: test only the subshell restart signal.
-printf '10\n' | bash "$D/restart-fixture.sh" "$PWD/manager.sh" "$D" >/dev/null
+printf '6\n2\n' | bash "$D/restart-fixture.sh" "$PWD/manager.sh" "$D" >/dev/null
 printf 'P8_SELF_UPDATE_REEXEC: PASS\n'
 
 # P9 regression checks: head must resolve to the system utility; report viewing is read-only.

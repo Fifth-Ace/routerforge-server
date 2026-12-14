@@ -10,7 +10,7 @@ export RFS_LANG
 
 declare -A RFS_EN=()
 RFS_EN['УПРАВЛЕНИЕ СЕРВЕРОМ']='SERVER MANAGEMENT'
-RFS_EN['Выбор [0 — выход, R — экран]: ']='Choice [0 - exit, R - redraw]: '
+RFS_EN['Выбор [0 — назад/выход]: ']='Choice [0 - back/exit]: '
 RFS_EN['Установить поддержку SMB / NFS?']='Install SMB / NFS support?'
 RFS_EN['Установить поддержку SMB / NFS']='Install SMB / NFS support'
 RFS_EN['Подключить NAS']='Connect NAS'
