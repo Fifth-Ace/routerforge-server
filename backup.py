@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """RFS backup engine: local or mounted Restic repositories. No service changes."""
 import argparse
+import base64
+import hashlib
 import contextlib
 import datetime as dt
 import fcntl
@@ -112,6 +114,7 @@ class Engine:
         return repo
 
     def run(self, spec, *args, capture=False, check=True):
+        need(not direct_profile(spec),'RESTIC_REPOSITORY_REQUIRED')
         need(self.restic, 'RESTIC_NOT_INSTALLED: install explicitly with apt install restic')
         repo = self.destination(spec)
         pw = self.profile_path(spec['id']) / 'password'
@@ -125,7 +128,13 @@ class Engine:
             env.update(credentials(self.profile_path(spec['id']) / 'credentials.json'))
             env['AWS_EC2_METADATA_DISABLED'] = 'true'
         elif spec.get('backend') == 'sftp':
-            options = ['-o', 'sftp.args=-oBatchMode=yes -oStrictHostKeyChecking=yes']
+            if spec.get('sftp'):
+                p=self.profile_path(spec['id'])
+                alias=str(repo).split(':',2)[1]
+                env=sftp_env(p,env)
+                options=['-o','sftp.command=ssh -F '+str(p/'sftp-config')+' -s '+alias+' sftp']
+            else:
+                options = ['-o', 'sftp.args=-oBatchMode=yes -oStrictHostKeyChecking=yes']
         cmd = [self.restic, '--repo', str(repo), '--no-cache', *options, *args]
         res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else None, text=True, check=False)
         if check: need(res.returncode == 0, 'RESTIC_EXIT_' + str(res.returncode))
@@ -195,7 +204,7 @@ class Engine:
         for profile in self.list_profiles():
             if profile.get('backend','local')=='local':
                 repo=absolute(profile['repository']); excludes.append(repo)
-                if profile.get('mount'): excludes.append(repo.with_name(repo.name+'.routerforge-rff'))
+                if not direct_profile(profile):excludes.append(repo.with_name(repo.name+'.routerforge-rff'))
         if mode == 'system':
             need(not paths, 'SYSTEM_MODE_TAKES_NO_PATHS')
             sources = [Path('/')]
@@ -343,11 +352,14 @@ def string_list(value, limit=64):
 
 
 def task_save(e, raw):
-    keys = {'id','profile','mode','paths','sqlite','postgresql','mysql','schedule','retention'}
+    keys = {'id','profile','mode','paths','sqlite','postgresql','mysql','schedule','retention','format','compression','encrypted','key','max_age_days'}
     need(isinstance(raw, dict) and {'id','profile','mode'} <= set(raw) <= keys, 'INVALID_TASK_FIELDS')
     name = raw['id']; p = task_path(e, name)
     need(isinstance(raw['profile'], str), 'INVALID_PROFILE_ID')
     spec = e.profile(raw['profile']); e.destination(spec)
+    fmt=raw.get('format','restic');need(fmt in ('restic','rff'),'INVALID_BACKUP_FORMAT')
+    need(fmt=='rff' or not set(raw)&{'compression','encrypted','key','max_age_days'},'RFF_TASK_FIELDS_UNEXPECTED')
+    need(direct_supported(spec) if fmt=='rff' else not direct_profile(spec),'BACKUP_STORAGE_FORMAT_UNSUPPORTED')
     mode = raw['mode']; need(mode in ('files','config','system','applications'), 'INVALID_TASK_MODE')
     paths = string_list(raw.get('paths', [])); dbs = string_list(raw.get('sqlite', []), 32)
     pg = string_list(raw.get('postgresql', []), 32); my = string_list(raw.get('mysql', []), 32)
@@ -359,16 +371,29 @@ def task_save(e, raw):
     for path in paths + dbs: e.plan('files', [path])
     for path in dbs: need(absolute(path).is_file(), 'SQLITE_SOURCE_NOT_FILE')
     schedule = raw.get('schedule', 'manual'); need(schedule in ('manual', *INTERVAL), 'INVALID_SCHEDULE')
-    retention = raw.get('retention', {'last': 1})
-    need(isinstance(retention, dict) and set(retention) <= {'last','hourly','daily','weekly','monthly'} and type(retention.get('last')) is int and retention['last'] >= 1 and all(type(v) is int and 0 <= v <= 10000 for v in retention.values()), 'INVALID_RETENTION')
+    retention = raw.get('retention', {'last': 7 if fmt=='rff' else 1})
+    need(isinstance(retention, dict) and set(retention) <= {'last','hourly','daily','weekly','monthly'} and type(retention.get('last')) is int and retention['last'] >= (0 if fmt=='rff' else 1) and all(type(v) is int and 0 <= v <= 10000 for v in retention.values()), 'INVALID_RETENTION')
     old = task_get(e, name) if p.exists() else None
     # Changing source or repository creates a fresh retention namespace.
     result = {'id':name,'profile':raw['profile'],'mode':mode,'paths':paths,'sqlite':dbs,'postgresql':pg,'mysql':my,'schedule':schedule,'retention':retention}
     selection = ('profile','mode','paths','sqlite','postgresql','mysql')
-    same = old and all(old.get(k) == result[k] for k in selection)
+    same = old and old.get('format','restic')==fmt and all(old.get(k) == result[k] for k in selection)
     result['identity'] = old['identity'] if same else uuid.uuid4().hex
     result['schedule_since'] = old['schedule_since'] if same and old['schedule'] == schedule else time.time()
+    if fmt=='rff':
+        compression=raw.get('compression','balanced');encrypted=raw.get('encrypted',False);days=raw.get('max_age_days',0)
+        need(compression in PROFILES and type(encrypted) is bool and type(days) is int and 0<=days<=36500 and set(retention)=={'last'},'INVALID_RFF_TASK_SETTINGS')
+        result.update(format='rff',compression=compression,encrypted=encrypted,max_age_days=days)
+        key=raw.get('key');need(encrypted or key is None,'RFF_KEY_UNEXPECTED')
+        if encrypted:
+            if key is None:
+                need(same and old.get('encrypted'),'RFF_KEY_REQUIRED');key=direct_task_key(e,old)
+            protection(key,ENVELOPE_MAGIC+b'\0'*32,b'',True)
+            path=direct_key_path(e,result);tmp=path.with_name('.'+uuid.uuid4().hex)
+            sftp_private(tmp,key);os.replace(tmp,path)
     atomic_json(p, result)
+    if fmt=='rff' and not result['encrypted'] and same and old.get('encrypted'):
+        direct_key_path(e,result).unlink(missing_ok=True)
     return result
 
 
@@ -456,7 +481,7 @@ def application_inventory():
     return result
 
 
-def task_backup(e, t):
+def task_backup(e, t, queued_key=None):
     spec = e.profile(t['profile']); e.destination(spec)
     mode = t['mode']; paths = t['paths']
     if mode in ('config','system'):
@@ -472,7 +497,8 @@ def task_backup(e, t):
     plan['mode'] = mode
     for source in t['sqlite']: e.plan('files',[source])
     capture_needed = mode == 'system' or bool(t['sqlite'] or t['postgresql'] or t['mysql'])
-    if not capture_needed: return e.backup(spec, mode, paths, plan, 'rfs-task-' + t['identity'])
+    sink=lambda p:direct_backup(e,t,p,queued_key) if t.get('format')=='rff' else e.backup(spec,mode,paths,p,'rfs-task-'+t['identity'])
+    if not capture_needed: return sink(plan)
     private_dir(e.capture)
     stage = e.capture / t['identity']
     if stage.exists() or stage.is_symlink():
@@ -501,11 +527,13 @@ def task_backup(e, t):
         plan['excludes'].extend(str(p) for p in e.capture.iterdir() if p != stage)
         plan['sources'].append(str(stage)); plan['excludes'] = sorted(set(plan['excludes']))
         plan['consistency'] = manifest['consistency']
-        return e.backup(spec, mode, paths, plan, 'rfs-task-' + t['identity'])
+        return sink(plan)
     finally: shutil.rmtree(stage)
 
 
 def retention(e, t, apply=False, capture=False):
+    if t.get('format')=='rff':
+        need(not apply,'RFF_ROTATION_RUNS_AFTER_SUCCESS');return direct_rotation_preview(e,t)['preview']
     spec = e.profile(t['profile'])
     args = ['forget','--tag','rfs-task-'+t['identity'],'--host',socket.gethostname(),'--group-by','host,paths']
     for k,v in sorted(t['retention'].items()):
@@ -539,7 +567,7 @@ def run_status(e, ident, log=False):
     r = run_get(e,ident)
     if r['state'] not in TERMINAL and time.time()-r['created_epoch'] > 30 and not unit_active(ident):
         r['state']='interrupted'
-        if r['operation']=='portable-export': (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
+        (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
     if log:
         path=e.runs/(ident+'.log')
         if path.is_file():
@@ -568,13 +596,17 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
         t = task_get(e,name) if operation=='backup' else None
         profile = t['profile'] if t else name
         spec = e.profile(profile); e.destination(spec)
-        need(e.restic, 'RESTIC_NOT_INSTALLED')
+        if t and t.get('format')=='rff':rff_dependencies()
+        else:
+            need(not direct_profile(spec),'RESTIC_REPOSITORY_REQUIRED')
+            need(e.restic,'RESTIC_NOT_INSTALLED')
         if operation in ('restore','portable-export'): need(isinstance(snapshot,str) and SNAPSHOT.fullmatch(snapshot),'EXACT_FULL_SNAPSHOT_ID_REQUIRED')
         if operation=='portable-export':
             need(isinstance(portable,dict),'RFF_EXPORT_REQUEST_REQUIRED')
             storage=portable['storage']; compression=portable['compression']; key=portable['key']
             rff_validate_export(name,snapshot,compression,key,storage)
-            rff_dependencies(); rff_catalog(e,storage,create=True)
+            rff_dependencies()
+            if not remote_rff(e,storage):rff_catalog(e,storage,create=True)
         ident=uuid.uuid4().hex
         data={'id':ident,'operation':operation,'profile':profile,'task':t,'snapshot':snapshot,'scheduled':scheduled,'state':'queued','created_epoch':time.time(),'created':utc()}
         file=run_path(e,ident); log=e.runs/(ident+'.log')
@@ -587,6 +619,8 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
                     # Only the private worker consumes this file. Never put the key in run JSON or logs.
                     fd=os.open(secret,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
                     with os.fdopen(fd,'w',encoding='ascii') as f: f.write(key)
+            if t and t.get('format')=='rff' and t.get('encrypted'):
+                sftp_private(secret,direct_task_key(e,t))
             atomic_json(file,data)
             subprocess.run(['/usr/bin/systemd-run','--quiet','--unit='+unit_name(ident),'--property=Type=exec','--property=KillMode=control-group','--property=TimeoutStopSec=30s','--property=StandardOutput=append:'+str(log),'--property=StandardError=append:'+str(log),'/usr/bin/python3','-B',APP,'execute',ident],check=True,timeout=20,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         except BaseException:
@@ -604,7 +638,13 @@ def execute(e, ident):
                 data=run_get(e,ident); need(data['state']=='queued','RUN_NOT_QUEUED')
                 data['state']='running'; data['started']=utc(); atomic_json(run_path(e,ident),data)
                 try:
-                    if data['operation']=='backup': data['result_snapshot']=task_backup(e,data['task'])
+                    if data['operation']=='backup':
+                        if data['task'].get('format')=='rff' and data['task'].get('encrypted'):
+                            secret=e.runs/(ident+'.rff-key');key=secret.read_text(encoding='ascii');secret.unlink()
+                            result=task_backup(e,data['task'],key)
+                        else:result=task_backup(e,data['task'])
+                        if data['task'].get('format')=='rff':data.update(result_archive=result,storage='nas:'+data['profile'])
+                        else:data['result_snapshot']=result
                     elif data['operation']=='check': e.check(e.profile(data['profile']))
                     elif data['operation']=='restore': data['result_target']=e.restore(e.profile(data['profile']),data['snapshot'])
                     elif data['operation']=='portable-export':
@@ -618,7 +658,7 @@ def execute(e, ident):
                 except BaseException as exc:
                     data['state']='cancelled' if isinstance(exc,Cancelled) else 'failed'; data['error']=str(exc) if isinstance(exc,(Failure,RFFError)) else type(exc).__name__; raise
                 finally:
-                    if data['operation']=='portable-export': (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
+                    (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
                     data['finished']=utc(); atomic_json(run_path(e,ident),data)
                 return
         except Failure as exc:
@@ -632,7 +672,7 @@ def cancel(e, ident):
     need(unit_active(ident),'RUN_NOT_ACTIVE')
     subprocess.run(['/usr/bin/systemctl','stop',unit_name(ident)],check=True,timeout=45,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     data=run_get(e,ident)
-    if data['operation']=='portable-export': (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
+    (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
     if data['state'] not in TERMINAL:
         data['state']='cancelled'; data['finished']=utc(); atomic_json(run_path(e,ident),data)
     return data
@@ -766,7 +806,7 @@ def nas_add(e,spec):
         need(repo.resolve()==repo,'NAS_REPOSITORY_SYMLINK')
         if spec['initialize']:repo.mkdir(parents=True,exist_ok=True)
         need(repo.is_dir(),'NAS_REPOSITORY_NOT_FOUND')
-        result=e.add(name,str(repo),str(target),spec['password'],spec['initialize'])
+        result=direct_local_add(e,name,str(repo),str(target),spec['initialize']) if spec.get('format')=='rff' else e.add(name,str(repo),str(target),spec['password'],spec['initialize'])
         # The existing local profile works unchanged. The mount record is authoritative.
         result['nas']=record;atomic_json(e.profile_path(name)/'profile.json',result)
         return result
@@ -794,14 +834,180 @@ def nas_cli(e,a):
     return profile_add_rpc(e,{'id':a.profile,'repository':a.source,'mount':a.folder,'backend':a.backend,'password':pw,'initialize':a.initialize,'credentials':secret})
 
 
+# Managed SFTP: private per-profile SSH configuration; no global SSH changes.
+def sftp_endpoint(spec):
+    need(isinstance(spec,dict), 'SFTP_ENDPOINT_INVALID')
+    host=spec.get('host'); port=spec.get('port')
+    need(isinstance(host,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',host) and '..' not in host and not host.endswith('.'), 'SFTP_HOST_INVALID')
+    need(type(port) is int and 1<=port<=65535, 'SFTP_PORT_INVALID')
+    return host.lower(),port
+
+
+def sftp_keys(spec):
+    host,port=sftp_endpoint(spec)
+    need(shutil.which('ssh-keyscan') is not None, 'SFTP_OPENSSH_CLIENT_REQUIRED')
+    try:
+        p=subprocess.run(['ssh-keyscan','-T','5','-p',str(port),'-t','ed25519,ecdsa,rsa',host],capture_output=True,text=True,timeout=18)
+    except subprocess.TimeoutExpired: raise Failure('SFTP_CONNECTION_TIMEOUT') from None
+    keys={}
+    for line in p.stdout.splitlines():
+        parts=line.split()
+        if len(parts)!=3 or parts[1] not in ('ssh-ed25519','ecdsa-sha2-nistp256','ecdsa-sha2-nistp384','ecdsa-sha2-nistp521','ssh-rsa'): continue
+        try: raw=base64.b64decode(parts[2],validate=True)
+        except ValueError: continue
+        if not raw or len(raw)>16384: continue
+        fp='SHA256:'+base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip('=')
+        keys[fp]={'algorithm':parts[1],'fingerprint':fp,'key':parts[2]}
+    need(keys,'SFTP_HOST_UNREACHABLE_OR_NO_HOST_KEY')
+    return sorted(keys.values(),key=lambda x:(x['algorithm']!='ssh-ed25519',x['algorithm'],x['fingerprint']))
+
+
+def sftp_probe(spec):
+    need(isinstance(spec,dict) and set(spec)=={'host','port'}, 'SFTP_ENDPOINT_INVALID')
+    return [{'algorithm':x['algorithm'],'fingerprint':x['fingerprint']} for x in sftp_keys(spec)]
+
+
+def sftp_credentials(spec):
+    need(isinstance(spec,dict) and set(spec)=={'host','port','username','auth','secret','fingerprint'}, 'SFTP_CREDENTIALS_INVALID')
+    host,port=sftp_endpoint(spec); user=spec['username']; secret=spec['secret']; auth=spec['auth']; fp=spec['fingerprint']
+    need(isinstance(user,str) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}',user), 'SFTP_USERNAME_INVALID')
+    need(auth in ('password','key') and isinstance(secret,str) and 0<len(secret)<=16000 and '\x00' not in secret, 'SFTP_CREDENTIALS_INVALID')
+    if auth=='password': need(len(secret)<=1024 and '\n' not in secret and '\r' not in secret, 'SFTP_PASSWORD_INVALID')
+    else: need(secret.startswith('-----BEGIN ') and 'PRIVATE KEY-----' in secret.split('\n')[0], 'SFTP_PRIVATE_KEY_INVALID')
+    need(isinstance(fp,str) and re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}',fp), 'SFTP_CONFIRM_HOST_KEY_REQUIRED')
+    alias='rfs-'+hashlib.sha256(f'{user}@{host}:{port}'.encode()).hexdigest()[:32]
+    return host,port,user,auth,secret,fp,alias
+
+
+def sftp_path(path, root=False):
+    if root and path=='/': return path
+    remote_repository('sftp','sftp:storage:'+path if isinstance(path,str) else '')
+    return path
+
+
+def sftp_private(path, data, mode=0o600):
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,mode)
+    with os.fdopen(fd,'w',encoding='utf-8') as f: f.write(data)
+
+
+def sftp_configure(p, spec):
+    host,port,user,auth,secret,fp,alias=sftp_credentials(spec)
+    key=next((x for x in sftp_keys(spec) if x['fingerprint']==fp),None)
+    need(key is not None,'SFTP_HOST_KEY_CHANGED')
+    sftp_private(p/'sftp-known-hosts',f"{alias} {key['algorithm']} {key['key']}\n")
+    lines=[f'Host {alias}',f'    HostName {host}',f'    Port {port}',f'    User {user}',f'    HostKeyAlias {alias}',
+        f'    UserKnownHostsFile {p}/sftp-known-hosts','    GlobalKnownHostsFile /dev/null','    StrictHostKeyChecking yes','    UpdateHostKeys no',
+        '    CheckHostIP no','    ConnectTimeout 8','    ConnectionAttempts 1','    ServerAliveInterval 30','    ServerAliveCountMax 3',
+        '    IdentitiesOnly yes','    IdentityAgent none','    ForwardAgent no','    ClearAllForwardings yes','    NumberOfPasswordPrompts 1']
+    if auth=='password':
+        sftp_private(p/'sftp-password',secret+'\n')
+        sftp_private(p/'sftp-askpass','#!/bin/sh\nexec /bin/cat -- "${0%/*}/sftp-password"\n',0o700)
+        lines+=['    BatchMode no','    PreferredAuthentications password,keyboard-interactive','    PubkeyAuthentication no']
+    else:
+        sftp_private(p/'sftp-key',secret.rstrip('\n')+'\n')
+        result=subprocess.run(['ssh-keygen','-y','-P','','-f',str(p/'sftp-key')],stdin=subprocess.DEVNULL,capture_output=True,timeout=8)
+        need(result.returncode==0,'SFTP_PRIVATE_KEY_INVALID_OR_ENCRYPTED')
+        lines+=['    BatchMode yes','    PreferredAuthentications publickey',f'    IdentityFile {p}/sftp-key','    PasswordAuthentication no','    KbdInteractiveAuthentication no']
+    sftp_private(p/'sftp-config','\n'.join(lines)+'\n')
+    return alias,{'host':host,'port':port,'username':user,'auth':auth,'fingerprint':fp}
+
+
+def sftp_env(p, base=None):
+    env={k:v for k,v in (base if base is not None else os.environ).items() if not k.startswith('SSH_')}
+    if (p/'sftp-askpass').is_file():
+        env.update(SSH_ASKPASS=str(p/'sftp-askpass'),SSH_ASKPASS_REQUIRE='force',DISPLAY='rfs:0')
+    return env
+
+
+def sftp_failure(stderr):
+    msg=stderr.lower()
+    if 'host key verification failed' in msg or 'remote host identification has changed' in msg: return 'SFTP_HOST_KEY_CHANGED'
+    if 'permission denied' in msg and ('publickey' in msg or 'password' in msg or 'authentication' in msg): return 'SFTP_AUTH_FAILED'
+    if 'permission denied' in msg: return 'SFTP_PATH_PERMISSION_DENIED'
+    if 'no such file' in msg or 'not found' in msg: return 'SFTP_DIRECTORY_NOT_FOUND'
+    if 'connection refused' in msg: return 'SFTP_CONNECTION_REFUSED'
+    if 'timed out' in msg: return 'SFTP_CONNECTION_TIMEOUT'
+    return 'SFTP_OPERATION_FAILED'
+
+
+def sftp_batch(p, alias, commands, timeout=25):
+    need(shutil.which('sftp') is not None,'SFTP_OPENSSH_CLIENT_REQUIRED')
+    # BatchMode is explicitly set before -b: password mode uses askpass, not a TTY.
+    batch='no' if (p/'sftp-password').is_file() else 'yes'
+    try:
+        result=subprocess.run(['sftp','-F',str(p/'sftp-config'),'-oBatchMode='+batch,'-b','-',alias],input='\n'.join(commands)+'\n',capture_output=True,text=True,env=sftp_env(p),timeout=timeout)
+    except subprocess.TimeoutExpired: raise Failure('SFTP_CONNECTION_TIMEOUT') from None
+    need(result.returncode==0,sftp_failure(result.stderr))
+    return [x for x in result.stdout.splitlines() if x.strip() and not x.startswith('sftp>')]
+
+
+def sftp_browse(e, spec):
+    need(isinstance(spec,dict) and set(spec)=={'credentials','path'},'SFTP_BROWSE_INVALID')
+    path=sftp_path(spec['path'],root=True)
+    with tempfile.TemporaryDirectory(prefix='.sftp-',dir=e.root) as tmp:
+        p=Path(tmp); alias,_=sftp_configure(p,spec['credentials'])
+        rows=sftp_batch(p,alias,['cd '+path,'ls -la'])
+    dirs=[]
+    for row in rows:
+        fields=row.split(None,8)
+        if len(fields)!=9 or not fields[0].startswith('d'): continue
+        name=fields[8]
+        if name in ('.','..') or not re.fullmatch(r'[A-Za-z0-9_.-]+',name): continue
+        dirs.append(name)
+    return {'path':path,'directories':sorted(set(dirs))[:500]}
+
+
+def sftp_prepare_repository(p,alias,path,initialize):
+    try: rows=sftp_batch(p,alias,['cd '+path,'ls -1a'])
+    except Failure as exc:
+        if not initialize or str(exc)!='SFTP_DIRECTORY_NOT_FOUND': raise
+        parent=str(Path(path).parent)
+        sftp_batch(p,alias,['cd '+parent,'mkdir '+path])
+        rows=sftp_batch(p,alias,['cd '+path,'ls -1a'])
+    if initialize:
+        need(not any(x.strip() not in ('.','..','./','../') for x in rows),'INIT_REQUIRES_EMPTY_DIRECTORY')
+
+
+def sftp_add(e,spec):
+    name=spec['id']; path=sftp_path(spec['repository']); secret=spec['credentials']
+    need(spec['mount'] is None,'REMOTE_MOUNT_NOT_SUPPORTED')
+    *_,alias=sftp_credentials(secret)
+    repo='sftp:'+alias+':'+path
+    need(not any(x['repository']==repo for x in e.list_profiles()),'REPOSITORY_ALREADY_REGISTERED')
+    p=e.profile_path(name); need(not p.exists(),'PROFILE_ALREADY_EXISTS'); private_dir(p)
+    try:
+        alias,meta=sftp_configure(p,secret)
+        sftp_prepare_repository(p,alias,path,spec['initialize'])
+        sftp_private(p/'password',spec['password']+'\n')
+        record={'id':name,'repository':repo,'backend':'sftp','mount':None,'sftp':meta}
+        e.run(record,'init' if spec['initialize'] else 'snapshots',*([] if spec['initialize'] else ['--json']),capture=True)
+        atomic_json(p/'profile.json',record)
+        return record
+    except BaseException:
+        # Only private profile files are removed. Never delete remote NAS data.
+        for f in p.iterdir(): f.unlink()
+        p.rmdir()
+        raise
+
+
 def profile_add_rpc(e, spec):
     fields={'id','repository','mount','backend','password','initialize','credentials'}
-    need(isinstance(spec,dict) and set(spec)==fields,'INVALID_PROFILE_FIELDS')
+    need(isinstance(spec,dict) and set(spec) in (fields,fields|{'format'}),'INVALID_PROFILE_FIELDS')
+    fmt=spec.get('format','restic');need(fmt in ('rff','restic'),'INVALID_BACKUP_FORMAT')
     name=spec['id']; repo=spec['repository']; mount=spec['mount']; backend=spec['backend']; pw=spec['password']; init=spec['initialize']; secret=spec['credentials']
     need(isinstance(name,str) and ID.fullmatch(name) and isinstance(repo,str) and 0<len(repo)<=1024 and (mount is None or isinstance(mount,str) and len(mount)<=1024),'INVALID_PROFILE_SPEC')
-    need(backend in ('local','sftp','s3','smb','nfs') and type(init) is bool and isinstance(pw,str) and 0<len(pw)<=1024 and not any(ord(c)<32 for c in pw),'INVALID_PROFILE_SPEC')
+    need(backend in ('local','sftp','s3','smb','nfs') and type(init) is bool and isinstance(pw,str) and (0<len(pw)<=1024 if fmt=='restic' else pw=='') and not any(ord(c)<32 for c in pw),'INVALID_PROFILE_SPEC')
+    if fmt=='rff':
+        need(backend in ('local','smb','nfs','sftp'),'RFF_STORAGE_UNSUPPORTED')
+        need(not e.profile_path(name).exists(),'PROFILE_ALREADY_EXISTS')
+        with e.lock():
+            if backend=='sftp':return direct_sftp_add(e,spec)
+            if backend in ('smb','nfs'):return nas_add(e,spec)
+            need(secret is None,'INVALID_LOCAL_CREDENTIALS');return direct_local_add(e,name,repo,mount,init)
     if backend in ('smb','nfs'):
         with e.lock():return nas_add(e,spec)
+    if backend=='sftp' and secret is not None:
+        with e.lock(): return sftp_add(e,spec)
     need((isinstance(secret,dict) if backend=='s3' else secret is None),'INVALID_S3_CREDENTIALS')
     with e.lock():
         if secret is None: return e.add(name,repo,mount,pw,init,backend)
@@ -824,7 +1030,10 @@ def scheduler_status():
 def rpc(e, req):
     need(isinstance(req,dict) and isinstance(req.get('action'),str),'INVALID_RPC_REQUEST')
     action=req['action']
-    fields={'capabilities':set(),'portable-list':set(),'profiles':set(),'tasks':set(),'inventory':set(),'runs':set(),'history':set(),'snapshots':{'profile'},'run':{'id'},'start':{'task'},'check':{'profile'},'restore':{'profile','snapshot'},'cancel':{'id'},'task-save':{'spec'},'profile-add':{'spec'},'scheduler-status':set(),'scheduler-set':{'enabled'},'retention-preview':{'task'}}
+    fields={'capabilities':set(),'portable-list':set(),'profiles':set(),'tasks':set(),'inventory':set(),'runs':set(),'history':set(),'snapshots':{'profile'},'run':{'id'},'start':{'task'},'check':{'profile'},'restore':{'profile','snapshot'},'cancel':{'id'},'task-save':{'spec'},'profile-add':{'spec'},'sftp-probe':{'spec'},'sftp-browse':{'spec'},'scheduler-status':set(),'scheduler-set':{'enabled'},'retention-preview':{'task'}}
+    if action in ('rff-pin','rff-unpin','rff-delete'):
+        need(set(req)=={'action','storage','id'},'INVALID_RPC_ACTION_OR_FIELDS')
+        with e.lock():return direct_archive_action(e,req['storage'],req['id'],action[4:])
     if action=='portable-export-start':
         need(set(req)=={'action','profile','snapshot','compression','key','storage'},'INVALID_RPC_ACTION_OR_FIELDS')
         rff_validate_export(req['profile'],req['snapshot'],req['compression'],req['key'],req['storage'])
@@ -833,6 +1042,8 @@ def rpc(e, req):
         need(set(req) in ({'action'},{'action','storage'}),'INVALID_RPC_ACTION_OR_FIELDS')
         return rff_list(e,req.get('storage','server'))
     need(action in fields and set(req)==fields[action]|{'action'},'INVALID_RPC_ACTION_OR_FIELDS')
+    if action=='sftp-probe': return sftp_probe(req['spec'])
+    if action=='sftp-browse': return sftp_browse(e,req['spec'])
     if action=='profile-add': return profile_add_rpc(e,req['spec'])
     if action=='task-save':
         with e.lock(): return task_save(e,req['spec'])
@@ -841,7 +1052,7 @@ def rpc(e, req):
         with e.lock(): scheduler(req['enabled'])
         return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications'],'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications'],'bare_metal_restore':False,'restic_available':bool(e.restic)}
     if action=='scheduler-status': return scheduler_status()
     if action=='retention-preview':
         with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
@@ -1032,11 +1243,12 @@ def rff_catalog(engine, storage='server', create=True):
     # Use the registered NAS mount; never put portable archives inside Restic's repository.
     # The sibling stays on the same share, including after reattaching it on another VPS.
     spec=engine.profile(storage[4:])
-    require(spec.get('backend','local')=='local' and spec.get('mount'),'RFF_NAS_PROFILE_REQUIRED')
+    require(spec.get('backend','local')=='local','RFF_LOCAL_PROFILE_REQUIRED')
     repo=engine.destination(spec)
-    mount=Path(spec['mount'])
-    directory=repo.with_name(repo.name+'.routerforge-rff')
-    require(within(directory,mount) and directory!=mount and directory.resolve()==directory,'RFF_NAS_PATH_INVALID')
+    directory=repo if direct_profile(spec) else repo.with_name(repo.name+'.routerforge-rff')
+    if spec.get('mount'):
+        mount=Path(spec['mount']);require(within(directory,mount) and directory!=mount,'RFF_NAS_PATH_INVALID')
+    require(directory.resolve()==directory,'RFF_NAS_PATH_INVALID')
     require(not directory.is_symlink(),'RFF_NAS_PATH_INVALID')
     if create: directory.mkdir(mode=0o700,exist_ok=True)
     if directory.exists():
@@ -1071,11 +1283,18 @@ def rff_stop(process):
 def rff_pack(stage, output, profile, key, encrypted):
     rff_dependencies()
     require(profile in PROFILES, 'RFF_PROFILE_INVALID')
+    cmd=['tar','--format=pax','--numeric-owner','--acls','--xattrs','--xattrs-include=*','--sparse','-C',str(stage),'-cf','-',MARKER,'payload']
+    return rff_pack_command(cmd,output,profile,key,encrypted)
+
+
+def rff_pack_command(cmd,output,profile,key,encrypted):
+    rff_dependencies()
+    require(profile in PROFILES,'RFF_PROFILE_INVALID')
     # Check key before starting potentially expensive subprocesses.
     protection(key, ENVELOPE_MAGIC + b'\0'*32, b'', encrypted)
     tar = zstd = None
     try:
-        tar = subprocess.Popen(['tar','--format=pax','--numeric-owner','--acls','--xattrs','--xattrs-include=*','--sparse','-C',str(stage),'-cf','-',MARKER,'payload'], stdout=subprocess.PIPE)
+        tar = subprocess.Popen(cmd, stdout=subprocess.PIPE)
         zstd = subprocess.Popen(['zstd','-q','-'+str(PROFILES[profile]),'--zstd=wlog=20','-T1','-c'], stdin=tar.stdout, stdout=subprocess.PIPE)
         tar.stdout.close()
         with zstd.stdout:
@@ -1110,7 +1329,7 @@ def rff_verify(source, archive_copy, work, key):
                 require(marker is not None and marker.name==MARKER and marker.isfile() and marker.size<=65536,'RFF_NOT_SERVER_SNAPSHOT')
                 raw=tar.extractfile(marker).read(65537)
                 meta=json.loads(raw,object_pairs_hook=unique_pairs)
-                require(isinstance(meta,dict) and set(meta)=={'type','snapshot','time','paths'} and meta['type']=='server-restic-snapshot-v1' and isinstance(meta['snapshot'],str) and RFF_SNAPSHOT.fullmatch(meta['snapshot']) and isinstance(meta['time'],str) and isinstance(meta['paths'],list) and all(isinstance(p,str) for p in meta['paths']), 'RFF_MANIFEST_INVALID')
+                require(isinstance(meta,dict) and set(meta)=={'type','snapshot','time','paths'} and meta['type'] in ('server-restic-snapshot-v1','server-direct-backup-v1') and isinstance(meta['snapshot'],str) and RFF_SNAPSHOT.fullmatch(meta['snapshot']) and isinstance(meta['time'],str) and isinstance(meta['paths'],list) and all(isinstance(p,str) for p in meta['paths']), 'RFF_MANIFEST_INVALID')
                 root=tar.next(); require(root is not None and root.name=='payload' and root.isdir(),'RFF_NOT_SERVER_SNAPSHOT')
                 while True:
                     member=tar.next()
@@ -1146,13 +1365,22 @@ class RFFArchiveWriter:
         return n
 
 
-def rff_commit(catalog, work, details, writer, storage='server'):
+def rff_commit(catalog, work, details, writer, storage='server', remote=None):
     ident=uuid.uuid4().hex; entry=work/'entry'; archive=entry/'archive.rff'
     require(archive.stat().st_size==writer.size,'RFF_ARCHIVE_SIZE_CHANGED')
     details=dict(details,id=ident,bytes=writer.size,sha256=writer.digest.hexdigest(),storage=storage)
     atomic_json(entry/'metadata.json',details)
     # One atomic rename of an entirely completed directory on its destination.
-    entry.rename(catalog/ident)
+    if remote:remote_publish(remote,entry,details,work)
+    else:
+        entry.rename(catalog/ident)
+        fd=os.open(catalog,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            try:os.fsync(fd)
+            except OSError as exc:
+                import errno
+                if exc.errno not in (errno.EINVAL,errno.EOPNOTSUPP):raise
+        finally:os.close(fd)
     return details
 
 
@@ -1162,7 +1390,7 @@ def rff_export(engine, profile, snapshot, compression, key, encrypted, storage='
     rff_dependencies()
     # Existing systemd worker already holds the engine lock. CLI/stream take it here.
     with (contextlib.nullcontext() if locked else engine.lock()):
-        catalog=rff_catalog(engine,storage)
+        remote=remote_rff(engine,storage);catalog=rff_catalog(engine) if remote else rff_catalog(engine,storage)
         local=rff_catalog(engine)
         # Restored plaintext is staged privately on the VPS, never in the NAS catalogue.
         with tempfile.TemporaryDirectory(prefix='.stage-',dir=local) as stage_tmp, tempfile.TemporaryDirectory(prefix='.export-',dir=catalog) as tmp:
@@ -1181,18 +1409,18 @@ def rff_export(engine, profile, snapshot, compression, key, encrypted, storage='
             with os.fdopen(os.open(entry/'archive.rff',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as out:
                 writer=RFFArchiveWriter(out); total=rff_pack(stage,writer,compression,key,encrypted)
                 out.flush(); os.fsync(out.fileno())
-            return rff_commit(catalog,work,{'snapshot':meta,'format':{'version':2,'profile':compression,'encrypted':encrypted,'compressed_bytes':total}},writer,storage)
+            return rff_commit(catalog,work,{'snapshot':meta,'format':{'version':2,'profile':compression,'encrypted':encrypted,'compressed_bytes':total}},writer,storage,remote=remote)
 
 
 def rff_import(engine, source, key, storage='server'):
     with engine.lock():
-        catalog=rff_catalog(engine,storage)
+        remote=remote_rff(engine,storage);catalog=rff_catalog(engine) if remote else rff_catalog(engine,storage)
         with tempfile.TemporaryDirectory(prefix='.import-',dir=catalog) as tmp:
             work=Path(tmp); entry=work/'entry'; entry.mkdir(mode=0o700)
             with os.fdopen(os.open(entry/'archive.rff',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as out:
                 writer=RFFArchiveWriter(out); details=rff_verify(source,writer,work,key)
                 out.flush(); os.fsync(out.fileno())
-            return rff_commit(catalog,work,details,writer,storage)
+            return rff_commit(catalog,work,details,writer,storage,remote=remote)
 
 
 def rff_entry(engine, ident, storage='server'):
@@ -1206,9 +1434,22 @@ def rff_entry(engine, ident, storage='server'):
     return path,dict(meta,storage=storage)
 
 
+@contextlib.contextmanager
+def rff_open(engine,ident,storage):
+    require(isinstance(ident,str) and RFF_ID.fullmatch(ident),'RFF_ID_INVALID')
+    remote=remote_rff(engine,storage)
+    if not remote:
+        yield rff_entry(engine,ident,storage);return
+    with tempfile.TemporaryDirectory(prefix='.download-',dir=rff_catalog(engine)) as d:
+        work=Path(d);meta=remote_metadata(remote,ident,work);p,alias,base=remote;path=work/'archive.rff'
+        sftp_batch(p,alias,['get '+base+'/'+ident+'/archive.rff '+sftp_quote(path)],timeout=None)
+        require(meta.get('id')==ident and file_digest(path)==(meta.get('bytes'),meta.get('sha256')),'RFF_DOWNLOAD_CHANGED')
+        yield path,dict(meta,storage=storage)
+
+
 def rff_download(engine, ident, destination, storage='server'):
-    path,meta=rff_entry(engine,ident,storage); digest=hashlib.sha256(); total=0
-    with path.open('rb') as src:
+    with rff_open(engine,ident,storage) as (path,meta), path.open('rb') as src:
+        digest=hashlib.sha256();total=0
         while True:
             block=src.read(1024*1024)
             if not block: break
@@ -1218,6 +1459,17 @@ def rff_download(engine, ident, destination, storage='server'):
 
 
 def rff_list(engine, storage='server'):
+    remote=remote_rff(engine,storage)
+    if remote:
+        p,alias,base=remote
+        try:rows=sftp_batch(p,alias,['cd '+base,'ls -la'])
+        except Failure as exc:
+            if str(exc)=='SFTP_DIRECTORY_NOT_FOUND':return []
+            raise
+        ids=sorted({x.split(None,8)[8] for x in rows if x.startswith('d') and len(x.split(None,8))==9 and RFF_ID.fullmatch(x.split(None,8)[8])})
+        with tempfile.TemporaryDirectory(prefix='.list-',dir=engine.root) as d:
+            result=[dict(remote_metadata(remote,i,Path(d)),storage=storage) for i in ids]
+        return rff_owned_labels(engine,result,storage)
     catalog=rff_catalog(engine,storage,create=False)
     if not catalog.exists(): return []
     result=[]
@@ -1225,7 +1477,15 @@ def rff_list(engine, storage='server'):
         if RFF_ID.fullmatch(path.name) and not path.is_symlink() and (path/'archive.rff').is_file():
             _,record=rff_entry(engine,path.name,storage)
             result.append(record)
-    return result
+    return rff_owned_labels(engine,result,storage)
+
+
+def rff_owned_labels(engine,result,storage):
+    owned={}
+    for p in (engine.root/'rff-rotation').glob('*.json'):
+        for row in json.loads(p.read_text(encoding='utf-8')):
+            if row['storage']==storage:owned[row['id']]=row
+    return [dict(row,owned=row.get('id') in owned,pinned=bool(owned.get(row.get('id'),{}).get('pinned'))) for row in result]
 
 
 def rff_key(a, required):
@@ -1290,8 +1550,7 @@ def rff_stream(engine, source, destination):
         write_all(destination,data); destination.flush()
     if action=='portable-download':
         ident=req['id']; require(isinstance(ident,str) and RFF_ID.fullmatch(ident),'RFF_ID_INVALID')
-        path,meta=rff_entry(engine,ident,storage)
-        with path.open('rb') as f:
+        with rff_open(engine,ident,storage) as (path,meta),path.open('rb') as f:
             size=os.fstat(f.fileno()).st_size
             require(meta['bytes']==size and isinstance(meta.get('sha256'),str),'RFF_DOWNLOAD_CHANGED')
             digest=hashlib.sha256()
@@ -1320,6 +1579,253 @@ def rff_stream(engine, source, destination):
                 self.remaining-=len(data); return data
         result=rff_import(engine,Sized(),key,storage)
     message({'id':result['id'],'bytes':result['bytes']})
+
+# Direct RFF storage and tasks. A managed SFTP profile is not a Restic repo.
+def direct_profile(spec):
+    return spec.get('format') == 'rff'
+
+
+def direct_supported(spec):
+    return spec.get('backend','local') == 'local' or (spec.get('backend') == 'sftp' and bool(spec.get('sftp')))
+
+
+def direct_local_add(e, name, repository, mount, create):
+    repo=absolute(repository); mp=absolute(mount) if mount else None
+    need(repo!=Path('/') and not any(within(repo,x) or within(x,repo) for x in (e.root,e.capture)), 'INVALID_REPOSITORY_LOCATION')
+    need(mp or not any(within(repo,Path(x)) for x in ('/mnt','/media')), 'MOUNT_REQUIRED_FOR_NAS_PATH')
+    if mp: need(mp!=Path('/') and os.path.ismount(mp) and within(repo,mp) and repo!=mp,'REQUIRED_MOUNT_UNAVAILABLE')
+    for old in e.list_profiles():
+        if old.get('backend','local')!='local': continue
+        other=absolute(old['repository'])
+        need(not within(repo,other) and not within(other,repo),'OVERLAPPING_REPOSITORIES')
+    if create: repo.mkdir(parents=True,exist_ok=True)
+    record={'id':name,'repository':str(repo),'mount':str(mp) if mp else None,'format':'rff'}
+    # The standard destination gate also checks filesystem identity.
+    e.destination(record)
+    p=private_dir(e.profile_path(name));atomic_json(p/'profile.json',record)
+    return record
+
+
+def direct_sftp_add(e,spec):
+    name=spec['id']; path=sftp_path(spec['repository']); secret=spec['credentials']
+    need(spec['mount'] is None,'REMOTE_MOUNT_NOT_SUPPORTED')
+    *_,alias=sftp_credentials(secret); repo='sftp:'+alias+':'+path
+    need(not any(x['repository']==repo for x in e.list_profiles()),'REPOSITORY_ALREADY_REGISTERED')
+    p=e.profile_path(name);need(not p.exists(),'PROFILE_ALREADY_EXISTS');private_dir(p)
+    try:
+        alias,meta=sftp_configure(p,secret)
+        try: sftp_batch(p,alias,['cd '+path,'ls -1a'])
+        except Failure as exc:
+            if not spec['initialize'] or str(exc)!='SFTP_DIRECTORY_NOT_FOUND': raise
+            sftp_batch(p,alias,['mkdir '+path,'cd '+path])
+        probe=path+'/.rfs-probe-'+uuid.uuid4().hex
+        sftp_batch(p,alias,['mkdir '+probe,'rmdir '+probe])
+        record={'id':name,'repository':repo,'backend':'sftp','mount':None,'sftp':meta,'format':'rff'}
+        atomic_json(p/'profile.json',record);return record
+    except BaseException:
+        for f in p.iterdir():f.unlink()
+        p.rmdir();raise
+
+
+def remote_rff(engine, storage):
+    require(rff_storage_valid(storage),'RFF_STORAGE_INVALID')
+    if not storage.startswith('nas:'): return None
+    spec=engine.profile(storage[4:])
+    if spec.get('backend')!='sftp': return None
+    require(spec.get('sftp'),'RFF_MANAGED_SFTP_REQUIRED')
+    _,alias,path=spec['repository'].split(':',2)
+    # Keep archives outside any existing Restic repository.
+    base=path if direct_profile(spec) else path+'.routerforge-rff'
+    return engine.profile_path(spec['id']),alias,sftp_path(base)
+
+
+def sftp_quote(path):
+    # OpenSSH's batch parser interprets double quotes and backslashes.
+    return '"'+str(path).replace('\\','\\\\').replace('"','\\"')+'"'
+
+
+def remote_catalog_ensure(remote):
+    p,alias,base=remote
+    try: sftp_batch(p,alias,['cd '+base])
+    except Failure as exc:
+        if str(exc)!='SFTP_DIRECTORY_NOT_FOUND':raise
+        sftp_batch(p,alias,['mkdir '+base,'cd '+base])
+
+
+def file_digest(path):
+    h=hashlib.sha256();size=0
+    with path.open('rb') as f:
+        for block in iter(lambda:f.read(1024*1024),b''):
+            h.update(block);size+=len(block)
+    return size,h.hexdigest()
+
+
+def remote_publish(remote, entry, details, work):
+    remote_catalog_ensure(remote)
+    p,alias,base=remote; ident=details['id']; partial=base+'/.partial-'+ident; final=base+'/'+ident
+    sftp_batch(p,alias,['mkdir '+partial])
+    try:
+        print('PHASE: SFTP UPLOAD',file=sys.stderr,flush=True)
+        sftp_batch(p,alias,['put '+sftp_quote(entry/'archive.rff')+' '+partial+'/archive.rff',
+                           'put '+sftp_quote(entry/'metadata.json')+' '+partial+'/metadata.json'],timeout=None)
+        # Read back stored bytes, not just a successful SSH command or local hash.
+        print('PHASE: SFTP VERIFY',file=sys.stderr,flush=True)
+        verify=entry/'archive.rff';verify.unlink()
+        sidecar=work/'remote-metadata.json'
+        sftp_batch(p,alias,['get '+partial+'/archive.rff '+sftp_quote(verify),
+                           'get '+partial+'/metadata.json '+sftp_quote(sidecar)],timeout=None)
+        require(file_digest(verify)==(details['bytes'],details['sha256']) and sidecar.read_bytes()==(entry/'metadata.json').read_bytes(),'RFF_REMOTE_VERIFY_FAILED')
+        sftp_batch(p,alias,['rename '+partial+' '+final])
+    except BaseException:
+        # Only the unique staging directory from this operation is eligible.
+        try:sftp_batch(p,alias,['-rm '+partial+'/archive.rff','-rm '+partial+'/metadata.json','-rmdir '+partial])
+        except (Failure,OSError,subprocess.SubprocessError):pass
+        raise
+
+
+def remote_metadata(remote, ident, work):
+    p,alias,base=remote; require(RFF_ID.fullmatch(ident),'RFF_ID_INVALID')
+    dst=work/(ident+'.json')
+    sftp_batch(p,alias,['get '+base+'/'+ident+'/metadata.json '+sftp_quote(dst)])
+    require(dst.stat().st_size<=65536,'RFF_CATALOG_INVALID')
+    meta=json.loads(dst.read_text(encoding='utf-8'),object_pairs_hook=unique_pairs)
+    require(isinstance(meta,dict) and meta.get('id')==ident and type(meta.get('bytes')) is int and meta['bytes']>0 and isinstance(meta.get('sha256'),str) and RFF_SNAPSHOT.fullmatch(meta['sha256']) and isinstance(meta.get('snapshot'),dict) and isinstance(meta.get('format'),dict),'RFF_CATALOG_INVALID')
+    return meta
+
+
+def direct_key_path(e,t):
+    return private_dir(e.root/'rff-task-keys')/(t['identity']+'.key')
+
+
+def direct_task_key(e,t):
+    if not t.get('encrypted'):return None
+    p=direct_key_path(e,t);st=p.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode&0o077==0,'RFF_KEY_FILE_INVALID')
+    key=p.read_text(encoding='ascii');protection(key,ENVELOPE_MAGIC+b'\0'*32,b'',True);return key
+
+
+def direct_owned_path(e,t):
+    return private_dir(e.root/'rff-rotation')/(t['identity']+'.json')
+
+
+def direct_owned(e,t):
+    p=direct_owned_path(e,t)
+    return json.loads(p.read_text(encoding='utf-8')) if p.exists() else []
+
+
+def direct_remove(e,storage,ident,identity):
+    # Compare immutable task identity before deleting any archive. Only known
+    # archive and sidecar filenames are removed; never recursive remote delete.
+    remote=remote_rff(e,storage)
+    if remote:
+        with tempfile.TemporaryDirectory(prefix='.metadata-',dir=e.root) as d:
+            meta=remote_metadata(remote,ident,Path(d))
+        require(meta.get('id')==ident and meta.get('task_identity')==identity,'RFF_ROTATION_OWNERSHIP_CHANGED')
+        p,alias,base=remote;path=base+'/'+ident;retired=base+'/.retired-'+ident
+        sftp_batch(p,alias,['rename '+path+' '+retired])
+        sftp_batch(p,alias,['rm '+retired+'/archive.rff','rm '+retired+'/metadata.json','rmdir '+retired])
+    else:
+        archive,meta=rff_entry(e,ident,storage)
+        require(meta.get('task_identity')==identity,'RFF_ROTATION_OWNERSHIP_CHANGED')
+        require(set(p.name for p in archive.parent.iterdir())=={'archive.rff','metadata.json'},'RFF_ROTATION_UNRELATED_FILES')
+        # Rename out of the public catalogue before unlinking the two owned files.
+        target=archive.parent.with_name('.retired-'+ident);archive.parent.rename(target)
+        (target/'archive.rff').unlink();(target/'metadata.json').unlink();target.rmdir()
+
+
+def direct_rotate(e,t,new):
+    registry=direct_owned(e,t);registry.append({'id':new['id'],'storage':new['storage'],'created_epoch':new['created_epoch'],'pinned':False})
+    p=direct_owned_path(e,t);atomic_json(p,registry)
+    keep=t['retention']['last'];days=t.get('max_age_days',0)
+    ordinary=sorted((r for r in registry if not r.get('pinned') and r['id']!=new['id']),key=lambda r:r['created_epoch'],reverse=True)
+    for index,r in enumerate(ordinary):
+        expired=days>0 and r['created_epoch']<new['created_epoch']-days*86400
+        if (keep>0 and index>=keep-1) or expired:
+            try:
+                direct_remove(e,r['storage'],r['id'],t['identity'])
+            except (Failure,RFFError,OSError,ValueError,subprocess.SubprocessError):
+                # New backup is already durable. Retain the record for retry;
+                # never turn a cleanup failure into deletion of other copies.
+                print('WARNING: RFF ROTATION FAILED '+r['id'],flush=True);continue
+            registry.remove(r);atomic_json(p,registry)
+    return new
+
+
+def direct_rotation_preview(e,t):
+    rows=direct_owned(e,t)
+    return {'preview':json.dumps({'keep':t['retention']['last'],'max_age_days':t.get('max_age_days',0),'owned_archives':len(rows),'pinned':sum(bool(x.get('pinned')) for x in rows)},ensure_ascii=False,indent=2),'applied':False}
+
+
+def direct_archive_action(e,storage,ident,action):
+    require(rff_storage_valid(storage) and RFF_ID.fullmatch(ident),'RFF_ID_INVALID')
+    root=private_dir(e.root/'rff-rotation')
+    for p in root.glob('*.json'):
+        if not RFF_ID.fullmatch(p.stem):continue
+        rows=json.loads(p.read_text(encoding='utf-8'))
+        row=next((x for x in rows if x['id']==ident and x['storage']==storage),None)
+        if row is None:continue
+        if action=='delete':
+            require(not row.get('pinned'),'RFF_ARCHIVE_PINNED')
+            direct_remove(e,storage,ident,p.stem);rows.remove(row)
+        else:row['pinned']=action=='pin'
+        atomic_json(p,rows);return {'id':ident,'action':action}
+    raise Failure('RFF_ARCHIVE_NOT_OWNED_BY_TASK')
+
+
+def direct_walk(source, excludes, skip_roots):
+    # List exact entries, without following symlinks or crossing mount devices.
+    # GNU tar then preserves sparse files, hard links, ACLs and xattrs.
+    root=Path(source);dev=root.lstat().st_dev;stack=[root]
+    while stack:
+        path=stack.pop()
+        if any(within(path,x) for x in excludes) or path!=root and path in skip_roots:continue
+        st=path.lstat()
+        if stat.S_ISSOCK(st.st_mode):continue
+        yield path
+        if stat.S_ISDIR(st.st_mode) and st.st_dev==dev:
+            with os.scandir(path) as children: stack.extend(Path(x.path) for x in children)
+
+
+def direct_pack(plan,work,output,compression,key):
+    marker=work/MARKER;empty=work/'empty';empty.mkdir()
+    rel=lambda p:str(p.relative_to('/'))
+    # No shell interpolation. Transform only member/hardlink names, not symlink targets.
+    def escape(v):return re.sub(r'([\\.^$*\[\],])',r'\\\1',v)
+    transform='flags=rh;s,^,payload/,;s,^payload/'+escape(rel(marker))+'$,'+MARKER+',;s,^payload/'+escape(rel(empty))+r'/*$,payload,;s,^payload/\.$,payload,'
+    sources=list(dict.fromkeys(Path(p) for p in plan['sources'])); roots=set(sources)
+    excludes=[Path(p) for p in plan['excludes']]
+    names=work/'names'
+    with names.open('wb') as out:
+        def add(p):out.write(os.fsencode(rel(p))+b'\0')
+        add(marker)
+        if Path('/') not in roots:add(empty)
+        for root in sorted(sources,key=lambda p:(len(p.parts),str(p))):
+            for path in direct_walk(root,excludes,roots-{root}):add(path)
+    cmd=['tar','--format=pax','--numeric-owner','--acls','--xattrs','--xattrs-include=*','--sparse','--no-recursion','--null','--verbatim-files-from','--transform='+transform,'-C','/','-cf','-','-T',str(names)]
+    return rff_pack_command(cmd,output,compression,key,key is not None)
+
+
+def direct_backup(e,t,plan,queued_key=None):
+    key=queued_key if queued_key is not None else direct_task_key(e,t);storage='nas:'+t['profile'];compression=t['compression']
+    rff_dependencies();remote=remote_rff(e,storage)
+    catalog=rff_catalog(e) if remote else rff_catalog(e,storage)
+    with tempfile.TemporaryDirectory(prefix='.direct-',dir=catalog) as tmp:
+        work=Path(tmp);entry=work/'entry';entry.mkdir(mode=0o700)
+        meta={'type':'server-direct-backup-v1','snapshot':uuid.uuid4().hex+uuid.uuid4().hex,'time':utc(),'paths':plan['sources']}
+        (work/MARKER).write_text(json.dumps(meta,ensure_ascii=False),encoding='utf-8')
+        print('PHASE: DIRECT RFF CAPTURE',flush=True)
+        with (entry/'archive.rff').open('xb') as out:
+            writer=RFFArchiveWriter(out);total=direct_pack(plan,work,writer,compression,key);out.flush();os.fsync(out.fileno())
+        print('PHASE: VERIFY RFF',flush=True)
+        with (entry/'archive.rff').open('rb') as src, open(os.devnull,'wb') as sink:
+            verified=rff_verify(src,sink,work,key)
+        require(verified['snapshot']==meta,'RFF_CAPTURE_VERIFY_FAILED')
+        details={'snapshot':meta,'format':{'version':2,'profile':compression,'encrypted':key is not None,'compressed_bytes':total},'task_identity':t['identity'],'task_id':t['id'],'created_epoch':time.time()}
+        result=rff_commit(catalog,work,details,writer,storage,remote=remote)
+        # Only after archive verification AND storage commit can rotation run.
+        direct_rotate(e,t,result)
+        return result['id']
+
 
 def extended_parser(sub):
     rff_parser(sub)

@@ -3,7 +3,7 @@
 The existing `rfs backup rpc` remains a bounded JSON request/response over a trusted SSH session (no new HTTP service). The `capabilities` result includes `configuration: 1` for the extended management contract. W4.9B clients remain compatible.
 
 New actions:
-- `profile-add` with a `spec` containing `id`, `repository`, `mount` (null if unused), `backend`, `password`, `initialize` and `credentials` (null except for S3). Local/NAS directories must already exist; NAS must be mounted. SFTP requires an administrator-configured SSH alias, key and verified host key. Secrets are written only into the private RFS profile, never returned. Retain the Restic password independently of the server.
+- `profile-add` with a `spec` containing `id`, `repository`, `mount` (null if unused), `backend`, `password`, `initialize` and `credentials` (null except for S3). Local/NAS directories must already exist; NAS must be mounted. SFTP can use a managed connection (server, port, user, password or an unencrypted private key, verified host fingerprint) or an existing administrator-configured SSH alias. Secrets are written only into the private RFS profile, never returned. Retain the Restic password independently of the server.
 - `task-save` with the same `spec` accepted by the existing task-save CLI. The task is validated by the engine before storage. Scheduled execution is enabled separately.
 - `scheduler-status` and `scheduler-set` with boolean `enabled`. A timer is activated only after an explicit request.
 - `retention-preview` with `task`. Returns the output of the dry run and `applied: false`. Destructive retention is still CLI-only (`rfs backup retention ID --apply`); no automatic deletion.
@@ -51,3 +51,63 @@ Clean-VPS application recovery is a separate acceptance scenario.
 штатный HTTPS attachment без File System Access API и фиксированного
 30-минутного лимита интерактивной SSH-сессии. Импорт проверяет и регистрирует
 архив, не перезаписывает ОС. Восстановление чистого VPS — отдельный этап.
+
+## Managed SFTP / Подключение SFTP из интерфейса
+
+Choose SFTP, enter the host and TCP port, username and authentication. Get
+the host fingerprint and compare it with the NAS before selecting it. Test
+the connection and browse the existing directory; for initialization a
+new final directory may be created under an existing parent. Existing
+nonempty directories cannot be initialized. The Restic password is separate.
+Managed SSH credentials and the pinned host key are stored in the private
+root-owned profile on the VPS (not in global SSH config); password mode uses
+OpenSSH askpass and does not send the password in arguments or API results.
+Use a dedicated NAS user and HTTPS or a trusted LAN for the management UI.
+Existing aliases continue to work. SFTP is a Restic backend, not a mounted
+NAS target for portable RFF archives.
+
+В интерфейсе указываются сервер, порт, пользователь, пароль либо приватный
+ключ, подтверждается отпечаток NAS и выбирается каталог. Подготовка SSH
+alias не требуется. Пароль Restic отдельный. Для нового репозитория
+выбирайте пустой каталог или новый подкаталог. Секреты сохраняются только
+в закрытом профиле root на VPS, не в глобальной конфигурации SSH.
+
+## Direct RFF V2 tasks (W4.11)
+
+The Backup Center defaults new supported storage profiles and new tasks to RFF V2.
+A new RFF profile is a normal archive directory, not a Restic repository: no
+Restic password, initialization or binary is required. Existing Restic profiles
+and tasks keep their original semantics. Local directories, mounted SMB/NFS,
+and managed SFTP are supported for direct RFF. Existing local and managed SFTP
+Restic profiles can also store RFF archives in a sibling catalogue. S3 and old
+SSH aliases remain Restic-only; a new RFF-only profile does not initialize a
+Restic repository. A new managed SFTP profile needs host, port, account,
+password or already-authorized unencrypted private key, and a user-confirmed
+host fingerprint. No global SSH config is changed.
+
+Tasks select file/config/system/application scope, consistent SQLite and logical
+SQL database capture, Zstd Fast/Balanced/Maximum, optional AES-256-GCM (default
+off, existing 64-hex-character RFF key), and the existing manual/hourly/daily/
+weekly scheduler. The archive key stays in a private server-side task file and
+is never returned by RPC. Save the key outside the server if encryption is on.
+Direct capture uses the same server RFF V2 envelope with a distinct
+`server-direct-backup-v1` payload marker and GNU tar PAX metadata. System capture
+is a live file-level copy, not a disk image or atomic OS snapshot.
+
+Retention defaults to seven **unpinned** copies per task identity. Zero means
+unlimited count; optional age in days is independent. A new archive is fully
+encoded, decoded and validated before publication. For SFTP, RFS stages one
+compressed archive locally, uploads to a unique temporary directory, reads back
+the stored archive and metadata, verifies the digest, and renames the completed
+entry. This needs local free disk space for the compressed archive; it is not a
+zero-spool network stream. Rotation only starts after publication. A failed
+capture, write or verification never removes an earlier archive. Pinned
+archives are exempt; explicit unpin/delete uses the existing confirmation UI.
+Ownership is tracked per task identity in the local RFS engine; archives from
+other VPSs, other tasks, manual imports and a reattached old catalogue are not
+automatically rotated. Interrupted cleanup can leave a hidden retired directory;
+rotation errors are logged without invalidating the newly verified archive.
+
+Archives can be listed, downloaded and imported using the existing RFF archive
+panel, including managed SFTP. Selective extraction/application and clean-VPS
+recovery are separate W4.9D work; this change does not claim bare-metal restore.

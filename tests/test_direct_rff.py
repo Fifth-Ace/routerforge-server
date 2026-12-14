@@ -1,0 +1,136 @@
+"""Direct RFF archive and retention acceptance without invoking Restic."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import backup as b
+
+class DirectRFF(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(prefix='rfs-direct-test-',dir=str(Path.home()));self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.e=b.Engine(self.root/'engine');self.e.restic=None
+        self.source=self.root/'source';self.source.mkdir();(self.source/'data').write_bytes(b'data\0'*10000)
+        (self.source/'symlink').symlink_to('data');os.link(self.source/'data',self.source/'hardlink')
+        self.repo=self.root/'archives';self.storage='nas:local'
+        self.profile=b.profile_add_rpc(self.e,{'id':'local','repository':str(self.repo),'mount':None,'backend':'local','password':'','initialize':True,'credentials':None,'format':'rff'})
+        self.assertFalse((self.e.profile_path('local')/'password').exists())
+    def task(self,name='task',**kw):
+        return b.task_save(self.e,dict({'id':name,'profile':'local','mode':'files','paths':[str(self.source)],'format':'rff'},**kw))
+    def backup(self,t):
+        with patch.object(self.e,'run',side_effect=AssertionError('Restic must never run')):return b.task_backup(self.e,t)
+    def ids(self):return {x['id'] for x in b.rff_list(self.e,self.storage)}
+    def wire(self,ident):
+        out=io.BytesIO();b.rff_download(self.e,ident,out,self.storage);return out.getvalue()
+    def test_roundtrip_optional_encryption_and_links(self):
+        for encrypted in (False,True):
+            key='ab'*32 if encrypted else None;t=self.task(name='encrypted' if encrypted else 'open',encrypted=encrypted,key=key,compression='maximum' if encrypted else 'fast')
+            self.assertNotIn('key',t)
+            if key:self.assertNotIn(key,json.dumps(b.tasks(self.e)))
+            ident=self.backup(t);wire=self.wire(ident);compressed=io.BytesIO();b.decode(io.BytesIO(wire),compressed,key)
+            tar=subprocess.run(['zstd','-q','-d','-c'],input=compressed.getvalue(),capture_output=True,check=True).stdout
+            prefix='payload/'+str(self.source.relative_to('/'))
+            with tarfile.open(fileobj=io.BytesIO(tar)) as f:
+                self.assertEqual(f.extractfile(prefix+'/data').read(),(self.source/'data').read_bytes())
+                self.assertEqual(f.getmember(prefix+'/symlink').linkname,'data')
+                links=[f.getmember(prefix+'/'+n) for n in ('data','hardlink')];self.assertTrue(any(x.islnk() for x in links))
+                for x in links:self.assertEqual(f.extractfile(x).read(),(self.source/'data').read_bytes())
+            other=b.Engine(self.root/('fresh-'+str(encrypted)))
+            imported=b.rff_import(other,io.BytesIO(wire),key);self.assertEqual(imported['snapshot']['type'],'server-direct-backup-v1')
+            self.assertEqual(imported['sha256'],b.file_digest(self.repo/ident/'archive.rff')[1])
+            if key:
+                with self.assertRaises((ValueError,OSError)):b.rff_import(other,io.BytesIO(wire),'cd'*32)
+    def test_rotation_after_success_only_and_isolation(self):
+        t=self.task(retention={'last':2});first=self.backup(t);second=self.backup(t)
+        other=self.backup(self.task('other',retention={'last':1}));foreign=self.repo/'manual-backup.tar';foreign.write_text('leave me alone')
+        # Failure after capture, before publishing, must never remove an old archive.
+        with patch.object(b,'rff_commit',side_effect=b.Failure('fixture-storage-failure')):
+            with self.assertRaisesRegex(b.Failure,'fixture-storage-failure'):self.backup(t)
+        self.assertEqual(self.ids(),{first,second,other});self.assertTrue(foreign.is_file())
+        third=self.backup(t);self.assertEqual(self.ids(),{second,third,other})
+        b.rpc(self.e,{'action':'rff-pin','storage':self.storage,'id':second});fourth=self.backup(t);fifth=self.backup(t)
+        self.assertEqual(self.ids(),{second,fourth,fifth,other})
+        with self.assertRaisesRegex(b.RFFError,'RFF_ARCHIVE_PINNED'):b.rpc(self.e,{'action':'rff-delete','storage':self.storage,'id':second})
+        b.rpc(self.e,{'action':'rff-unpin','storage':self.storage,'id':second});b.rpc(self.e,{'action':'rff-delete','storage':self.storage,'id':second});self.assertEqual(self.ids(),{fourth,fifth,other})
+        self.assertEqual(foreign.read_text(),'leave me alone')
+    def test_default_unlimited_age_and_failed_validation(self):
+        self.assertEqual(self.task()['retention'],{'last':7})
+        t=self.task(retention={'last':0});ids={self.backup(t) for _ in range(3)};self.assertEqual(self.ids(),ids)
+        rows=b.direct_owned(self.e,t);rows[0]['created_epoch']-=3*86400;b.atomic_json(b.direct_owned_path(self.e,t),rows)
+        identity=t['identity'];t=self.task(retention={'last':0},max_age_days=1);self.assertEqual(t['identity'],identity);new=self.backup(t)
+        self.assertEqual(self.ids(),ids-{rows[0]['id']}|{new})
+        with patch.object(b,'rff_verify',side_effect=b.RFFError('RFF_CAPTURE_VERIFY_FAILED')):
+            with self.assertRaisesRegex(b.RFFError,'RFF_CAPTURE_VERIFY_FAILED'):self.backup(t)
+        self.assertEqual(self.ids(),ids-{rows[0]['id']}|{new})
+    def test_consistent_sqlite_capture(self):
+        db=self.source/'live.db'
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute('PRAGMA journal_mode=WAL');conn.execute('CREATE TABLE t(v TEXT)');conn.execute("INSERT INTO t VALUES ('consistent')");conn.commit()
+            t=self.task(mode='applications',sqlite=[str(db)]);ident=self.backup(t)
+        raw=io.BytesIO();b.decode(io.BytesIO(self.wire(ident)),raw,None);tar=subprocess.run(['zstd','-q','-d','-c'],input=raw.getvalue(),capture_output=True,check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(tar)) as f:
+            files=f.getnames();self.assertNotIn('payload/'+str(db.relative_to('/')),files)
+            name=next(x for x in files if x.endswith('/sqlite-000.db'));copy=self.root/'copy.db';copy.write_bytes(f.extractfile(name).read())
+        with contextlib.closing(sqlite3.connect(copy)) as conn:self.assertEqual(conn.execute('SELECT v FROM t').fetchall(),[('consistent',)])
+    def test_worker_queue_without_restic(self):
+        t=self.task(encrypted=True,key='ab'*32,schedule='daily');t['schedule_since']=b.time.time()-86401;b.atomic_json(b.task_path(self.e,'task'),t)
+        with patch.object(b.subprocess,'run') as command:
+            queued=b.tick(self.e);self.assertTrue(queued['scheduled']);self.assertIn('systemd-run',' '.join(command.call_args.args[0]))
+        self.assertNotIn('ab'*32,json.dumps(queued))
+        secret=self.e.runs/(queued['id']+'.rff-key');self.assertEqual(secret.read_text(),'ab'*32)
+        b.execute(self.e,queued['id']);r=b.run_get(self.e,queued['id']);self.assertEqual(r['state'],'success');self.assertIn(r['result_archive'],self.ids());self.assertFalse(secret.exists());self.assertEqual(r['storage'],self.storage)
+    def test_sftp_transport_simulated_readback_and_rotation(self):
+        import shlex
+        remote=self.root/'remote';remote.mkdir();dest=remote/'RFF';corrupt=False
+        creds={'host':'nas.example','port':22022,'username':'fixture','auth':'password','secret':'fixture-password','fingerprint':'SHA256:'+'A'*43}
+        def configure(p,spec):
+            *_,alias=b.sftp_credentials(spec);return alias,{k:spec[k] for k in ('host','port','username','auth','fingerprint')}
+        def batch(p,alias,commands,timeout=25):
+            cwd=Path('/');rows=[]
+            for command in commands:
+                op,*args=shlex.split(command);ignore=op.startswith('-');op=op.lstrip('-')
+                try:
+                    if op=='cd':
+                        cwd=Path(args[0]);
+                        if not cwd.is_dir():raise FileNotFoundError()
+                    elif op=='ls':
+                        for entry in cwd.iterdir():rows.append(('drwxr-xr-x' if entry.is_dir() else '-rw-r--r--')+' 1 user group 1 Dec 14 12:00 '+entry.name if '-la' in args else entry.name)
+                    elif op=='mkdir':Path(args[0]).mkdir()
+                    elif op=='rmdir':Path(args[0]).rmdir()
+                    elif op=='rm':Path(args[0]).unlink()
+                    elif op=='rename':Path(args[0]).rename(args[1])
+                    elif op in ('put','get'):
+                        shutil.copyfile(args[0],args[1])
+                        if corrupt and op=='get' and '/.partial-' in args[0] and args[0].endswith('/archive.rff'):
+                            with open(args[1],'ab') as out:out.write(b'corrupt')
+                    else:raise AssertionError(command)
+                except FileNotFoundError:
+                    if not ignore:raise b.Failure('SFTP_DIRECTORY_NOT_FOUND') from None
+            return rows
+        spec={'id':'nas','repository':str(dest),'mount':None,'backend':'sftp','password':'','initialize':True,'credentials':creds,'format':'rff'}
+        with patch.object(b,'sftp_configure',side_effect=configure),patch.object(b,'sftp_batch',side_effect=batch):
+            b.profile_add_rpc(self.e,spec)
+            t=self.task('remote-task',profile='nas',retention={'last':2});first=self.backup(t);second=self.backup(t)
+            corrupt=True
+            with self.assertRaisesRegex(b.RFFError,'RFF_REMOTE_VERIFY_FAILED'):self.backup(t)
+            self.assertEqual({x['id'] for x in b.rff_list(self.e,'nas:nas')},{first,second});self.assertFalse(any(x.name.startswith('.partial-') for x in dest.iterdir()))
+            corrupt=False;third=self.backup(t)
+            self.assertEqual({x['id'] for x in b.rff_list(self.e,'nas:nas')},{second,third});self.assertFalse((dest/first).exists())
+            other=b.Engine(self.root/'reattached');b.profile_add_rpc(other,dict(spec,initialize=False))
+            self.assertFalse(any(x['owned'] for x in b.rff_list(other,'nas:nas')))
+            out=io.BytesIO();b.rff_download(other,third,out,'nas:nas');self.assertEqual(out.getvalue(),(dest/third/'archive.rff').read_bytes())
+    def test_root_member_and_mount_boundary(self):
+        work=self.root/'work';work.mkdir();meta={'type':'server-direct-backup-v1','snapshot':'a'*64,'time':'now','paths':['/']};(work/b.MARKER).write_text(json.dumps(meta));out=io.BytesIO()
+        plan={'sources':['/'],'excludes':[str(p) for p in Path('/').iterdir()]}
+        b.direct_pack(plan,work,out,'fast',None);self.assertEqual(b.rff_verify(io.BytesIO(out.getvalue()),io.BytesIO(),work,None)['snapshot'],meta)
+
+if __name__=='__main__':unittest.main()

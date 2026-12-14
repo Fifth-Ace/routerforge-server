@@ -59,6 +59,15 @@ class RealWorker(unittest.TestCase):
                     with archive.open('rb') as f:
                         other=b.Engine(base/'fresh-engine'); imported=b.rff_import(other,f,key)
                     self.assertEqual(imported['sha256'],catalog[0]['sha256'])
+                    deadline=time.monotonic()+10
+                    while e.busy() and time.monotonic()<deadline: time.sleep(.1)
+                    b.profile_add_rpc(e,{'id':'direct','repository':str(base/'direct'),'mount':None,'backend':'local','password':'','initialize':True,'credentials':None,'format':'rff'})
+                    task=b.task_save(e,{'id':'direct-task','profile':'direct','mode':'applications','paths':[str(source)],'sqlite':[str(db)],'format':'rff','encrypted':True,'key':key,'retention':{'last':1},'schedule':'daily'})
+                    task['schedule_since']=time.time()-86401;b.atomic_json(b.task_path(e,'direct-task'),task)
+                    direct=wait(b.tick(e));self.assertTrue(direct['scheduled']);self.assertIn('result_archive',direct)
+                    self.assertNotIn(key,__import__('json').dumps(direct));self.assertFalse((e.runs/(direct['id']+'.rff-key')).exists())
+                    self.assertEqual(b.rff_list(e,'nas:direct')[0]['id'],direct['result_archive'])
+
             finally:
                 for ident in created: subprocess.run(['/usr/bin/systemctl','stop',b.unit_name(ident)],capture_output=True,timeout=45)
 
