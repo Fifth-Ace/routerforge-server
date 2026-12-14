@@ -25,7 +25,11 @@ printf 'CLEAN_EXIT\n'
 class TUI(unittest.TestCase):
     def setUp(self):
         self.pid,self.fd=pty.fork();self.buf=b''
-        if self.pid==0:os.execlp('bash','bash','-c',HARNESS,'fixture',str(UI))
+        if self.pid==0:
+            harness=HARNESS
+            if self._testMethodName=='test_buffered_banner_color':
+                harness=harness.replace('export NO_COLOR=1 TERM=xterm','unset NO_COLOR\nexport TERM=xterm',1)
+            os.execlp('bash','bash','-c',harness,'fixture',str(UI))
         self.resize(40,132);self.initial=self.wait_for(ROOT_PROMPT)
     def tearDown(self):
         try:os.kill(self.pid,signal.SIGTERM)
@@ -52,6 +56,15 @@ class TUI(unittest.TestCase):
         data=self.wait_for(prompt,timeout)
         self.assertIn(CLEAR,data,'every frame must clear the full screen before rendering')
         return data.rsplit(CLEAR,1)[-1]
+    def test_buffered_banner_color(self):
+        frame=self.initial.rsplit(CLEAR,1)[-1]
+        for color in (b'\x1b[1;96m',b'\x1b[96m',b'\x1b[36m',b'\x1b[90m'):
+            self.assertIn(color,frame)
+        self.send('2\n');frame=self.frame()
+        self.assertIn(b'\x1b[1;96m',frame)
+        self.send('0\n');frame=self.frame(ROOT_PROMPT)
+        self.assertIn(b'\x1b[1;96m',frame)
+        self.send('0\n');self.wait_for('CLEAN_EXIT')
     def test_resize_preserves_choice_and_exit(self):
         self.send('7');time.sleep(.12);self.resize(18,60)
         self.wait_for(ROOT_PROMPT+'7')
@@ -88,6 +101,7 @@ class TUI(unittest.TestCase):
         header=initial.split('Главное меню'.encode(),1)[0]
         self.assertIn('RouterForge Server'.encode(),header)
         self.assertIn('████'.encode(),header)
+        self.assertNotIn(b'\x1b[1;96m',header,'NO_COLOR must be honored')
         for page,count in enumerate(expected,1):
             self.send(f'{page}\n');data=self.frame()
             self.assertTrue(data.startswith(header),'header changed between pages')

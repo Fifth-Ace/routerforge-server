@@ -30,7 +30,8 @@ rfs_banner(){
  # Compact 7-row pixel font with cyan highlights and a dark lower edge.
  # Plain Unicode fallback works when NO_COLOR=1; no external font dependency.
  local c_top c_mid c_low c_shadow
- if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+ # Buffered frames have no stdout TTY; reuse the original terminal color mode.
+ if [[ -n "$RFS_RESET" && -z ${NO_COLOR:-} ]]; then
   c_top=$'\033[1;96m'; c_mid=$'\033[96m'; c_low=$'\033[36m'; c_shadow=$'\033[90m'
  else
   c_top=; c_mid=; c_low=; c_shadow=
