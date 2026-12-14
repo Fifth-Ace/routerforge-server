@@ -56,8 +56,7 @@ Clean-VPS application recovery is a separate acceptance scenario.
 
 Choose SFTP, enter the host and TCP port, username and authentication. Get
 the host fingerprint and compare it with the NAS before selecting it. Test
-the connection and browse the existing directory; for initialization a
-new final directory may be created under an existing parent. Existing
+the connection and browse the existing directory; for initialization all missing directories in the final path may be created. Existing
 nonempty directories cannot be initialized. The Restic password is separate.
 Managed SSH credentials and the pinned host key are stored in the private
 root-owned profile on the VPS (not in global SSH config); password mode uses
@@ -69,7 +68,7 @@ NAS target for portable RFF archives.
 В интерфейсе указываются сервер, порт, пользователь, пароль либо приватный
 ключ, подтверждается отпечаток NAS и выбирается каталог. Подготовка SSH
 alias не требуется. Пароль Restic отдельный. Для нового репозитория
-выбирайте пустой каталог или новый подкаталог. Секреты сохраняются только
+выбирайте пустой каталог или укажите новый вложенный путь. Секреты сохраняются только
 в закрытом профиле root на VPS, не в глобальной конфигурации SSH.
 
 ## Direct RFF V2 tasks (W4.11)
@@ -111,3 +110,24 @@ rotation errors are logged without invalidating the newly verified archive.
 Archives can be listed, downloaded and imported using the existing RFF archive
 panel, including managed SFTP. Selective extraction/application and clean-VPS
 recovery are separate W4.9D work; this change does not claim bare-metal restore.
+
+## Whole server RFF capture / Весь сервер
+
+New RFF tasks can use `mode: full` (capability `full_server_capture: 1`).
+The root filesystem and distinct mounted local block-backed filesystems (and
+ZFS) are selected at run time, without a manually entered list of paths.
+Network, pseudo and duplicate mounts, mounted images, temporary trees, and
+registered backup destinations are excluded. The archive carries the selected
+sources, excluded mounts, package/service inventory and backup task/profile
+metadata. Existing `system` tasks retain their manual mount selection.
+This remains a live file-level copy. Use the existing explicit database
+capture settings for consistent SQLite/SQL dumps; automatic discovery and
+coordinated recovery of all databases, boot configuration, network identity
+and backup-engine secrets are not implemented. Clean VPS deployment remains
+W4.9D, and `bare_metal_restore` remains false.
+
+При подключении управляемого SFTP-хранилища безопасные повторные и конечные
+слеши нормализуются. Если включено создание каталога, создаётся вся цепочка
+недостающих папок; просмотр каталогов остаётся операцией только чтения.
+Существующие файлы не изменяются. Для Restic новый репозиторий по-прежнему
+должен быть пустым, для RFF разрешено подключение существующего каталога.

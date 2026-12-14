@@ -360,11 +360,13 @@ def task_save(e, raw):
     fmt=raw.get('format','restic');need(fmt in ('restic','rff'),'INVALID_BACKUP_FORMAT')
     need(fmt=='rff' or not set(raw)&{'compression','encrypted','key','max_age_days'},'RFF_TASK_FIELDS_UNEXPECTED')
     need(direct_supported(spec) if fmt=='rff' else not direct_profile(spec),'BACKUP_STORAGE_FORMAT_UNSUPPORTED')
-    mode = raw['mode']; need(mode in ('files','config','system','applications'), 'INVALID_TASK_MODE')
+    mode = raw['mode']; need(mode in ('files','config','system','applications','full'), 'INVALID_TASK_MODE')
+    need(mode!='full' or fmt=='rff','FULL_SERVER_REQUIRES_RFF')
     paths = string_list(raw.get('paths', [])); dbs = string_list(raw.get('sqlite', []), 32)
     pg = string_list(raw.get('postgresql', []), 32); my = string_list(raw.get('mysql', []), 32)
     need(all(DB.fullmatch(x) for x in pg + my), 'INVALID_DATABASE_NAME')
     if mode == 'config': need(not paths, 'CONFIG_MODE_TAKES_NO_PATHS')
+    if mode == 'full': need(not paths,'FULL_SERVER_TAKES_NO_PATHS')
     if mode == 'system':
         for path in paths: need(absolute(path) != Path('/') and os.path.ismount(path), 'EXTRA_SYSTEM_SOURCE_MUST_BE_MOUNT')
     if mode in ('files','applications'): need(paths or dbs or pg or my, 'EMPTY_TASK')
@@ -481,10 +483,55 @@ def application_inventory():
     return result
 
 
+def full_server_plan(e, mountinfo=None):
+    """Root filesystem plus distinct local block-backed mounts (and ZFS).
+
+    Remote, virtual, duplicate and backup-destination mounts are not sources.
+    Existing 'system' tasks retain their explicitly selected source policy.
+    """
+    plan=e.plan('system',[])
+    excludes=[Path(x) for x in plan['excludes']]
+    storage_mounts=[Path(p['mount']) for p in e.list_profiles() if p.get('backend','local')=='local' and p.get('mount')]
+    excludes.extend(storage_mounts)
+    plan['excludes']=sorted({str(x) for x in excludes})
+    mountinfo=Path('/proc/self/mountinfo').read_text(encoding='utf-8') if mountinfo is None else mountinfo
+    def unescape(v):return re.sub(r'\\([0-7]{3})',lambda m:chr(int(m.group(1),8)),v)
+    rows=[]
+    for line in mountinfo.splitlines():
+        left,sep,right=line.partition(' - ')
+        l=left.split();r=right.split()
+        if sep and len(l)>=6 and len(r)>=3:
+            rows.append((Path(unescape(l[4])),l[2],unescape(l[3]),r[0],unescape(r[1])))
+    # The root must be present in mountinfo; do not silently make a partial plan.
+    need(any(row[0]==Path('/') for row in rows),'FULL_SERVER_ROOT_MOUNT_MISSING')
+    selected=[]; skipped=[]; seen={(dev,fsroot) for target,dev,fsroot,fstype,source in rows if target==Path('/')}
+    for target,dev,fsroot,fstype,source in sorted(rows,key=lambda x:(len(x[0].parts),str(x[0]))):
+        if target==Path('/'):continue
+        reason=None
+        if any(within(target,x) for x in storage_mounts):reason='backup-destination'
+        elif any(within(target,x) for x in excludes if x not in (Path('/mnt'),Path('/media'))):reason='excluded'
+        elif fstype in ('squashfs','iso9660','udf') or source.startswith('/dev/loop'):reason='mounted-image'
+        elif not (source.startswith('/dev/') or fstype=='zfs'):reason='not-local-disk'
+        elif fsroot!='/' and fstype not in ('btrfs','zfs'):reason='bind-subtree'
+        elif (dev,fsroot) in seen:reason='duplicate-filesystem'
+        if reason:
+            skipped.append({'target':str(target),'reason':reason});continue
+        # Keep the canonical-path contract for real selected local filesystems.
+        need(target.is_absolute() and target!=Path('/'),'FULL_SERVER_MOUNT_INVALID')
+        selected.append(str(target));seen.add((dev,fsroot))
+    plan.update(mode='full',sources=['/',*selected],local_mounts=selected,
+                mount_boundaries=sorted({str(row[0]) for row in rows if row[0]!=Path('/')}),
+                skipped_mounts=skipped)
+    return plan
+
+
 def task_backup(e, t, queued_key=None):
     spec = e.profile(t['profile']); e.destination(spec)
     mode = t['mode']; paths = t['paths']
-    if mode in ('config','system'):
+    if mode=='full':
+        plan=full_server_plan(e)
+        print('PHASE: FULL SERVER / '+', '.join(plan['sources']),flush=True)
+    elif mode in ('config','system'):
         plan = e.plan(mode, [])
         if mode == 'system':
             for path in paths:
@@ -496,7 +543,7 @@ def task_backup(e, t, queued_key=None):
         plan = e.plan('system', []); plan['sources'] = []
     plan['mode'] = mode
     for source in t['sqlite']: e.plan('files',[source])
-    capture_needed = mode == 'system' or bool(t['sqlite'] or t['postgresql'] or t['mysql'])
+    capture_needed = mode in ('system','full') or bool(t['sqlite'] or t['postgresql'] or t['mysql'])
     sink=lambda p:direct_backup(e,t,p,queued_key) if t.get('format')=='rff' else e.backup(spec,mode,paths,p,'rfs-task-'+t['identity'])
     if not capture_needed: return sink(plan)
     private_dir(e.capture)
@@ -506,7 +553,9 @@ def task_backup(e, t, queued_key=None):
     private_dir(stage)
     try:
         manifest = {'task':t['id'],'created_at':utc(),'databases':[], 'consistency':'per-database; other files live', 'restore_note':'Use logical database dumps, not live physical database files. MySQL transaction consistency requires transactional tables and no concurrent DDL.'}
-        if mode == 'system':
+        if mode in ('system','full'):
+            if mode=='full':
+                manifest['scope']={'mode':'full','sources':plan['sources'][:], 'excludes':plan['excludes'][:], 'skipped_mounts':plan['skipped_mounts'], 'atomic_snapshot':False,'bare_metal_restore':False}
             print('PHASE: SYSTEM INVENTORY',flush=True)
             atomic_json(stage/'system-inventory.json', system_inventory())
             atomic_json(stage/'backup-config.json', {'profiles':e.list_profiles(),'tasks':tasks(e)})
@@ -880,8 +929,14 @@ def sftp_credentials(spec):
 
 
 def sftp_path(path, root=False):
+    # Normalize harmless separators, never normalize away traversal segments.
+    need(isinstance(path,str) and path.startswith('/') and len(path)<=1024
+         and re.fullmatch(r'/[A-Za-z0-9_./-]*',path) is not None
+         and '..' not in path.split('/'),'INVALID_SFTP_PATH')
+    path='/'+ '/'.join(part for part in path.split('/') if part not in ('','.'))
     if root and path=='/': return path
-    remote_repository('sftp','sftp:storage:'+path if isinstance(path,str) else '')
+    need(path!='/','INVALID_SFTP_PATH')
+    remote_repository('sftp','sftp:storage:'+path)
     return path
 
 
@@ -957,12 +1012,22 @@ def sftp_browse(e, spec):
     return {'path':path,'directories':sorted(set(dirs))[:500]}
 
 
+def sftp_mkdir_parents(p,alias,path):
+    # One SFTP session; mkdir on existing directories may fail, but cd must
+    # succeed after each step. No shell, no remote delete, no chmod.
+    path=sftp_path(path)
+    commands=[]; current=''
+    for component in path.split('/')[1:]:
+        current+='/'+component
+        commands.extend(['-mkdir '+current,'cd '+current])
+    sftp_batch(p,alias,commands)
+
+
 def sftp_prepare_repository(p,alias,path,initialize):
     try: rows=sftp_batch(p,alias,['cd '+path,'ls -1a'])
     except Failure as exc:
         if not initialize or str(exc)!='SFTP_DIRECTORY_NOT_FOUND': raise
-        parent=str(Path(path).parent)
-        sftp_batch(p,alias,['cd '+parent,'mkdir '+path])
+        sftp_mkdir_parents(p,alias,path)
         rows=sftp_batch(p,alias,['cd '+path,'ls -1a'])
     if initialize:
         need(not any(x.strip() not in ('.','..','./','../') for x in rows),'INIT_REQUIRES_EMPTY_DIRECTORY')
@@ -1052,7 +1117,7 @@ def rpc(e, req):
         with e.lock(): scheduler(req['enabled'])
         return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications'],'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'bare_metal_restore':False,'restic_available':bool(e.restic)}
     if action=='scheduler-status': return scheduler_status()
     if action=='retention-preview':
         with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
@@ -1617,7 +1682,8 @@ def direct_sftp_add(e,spec):
         try: sftp_batch(p,alias,['cd '+path,'ls -1a'])
         except Failure as exc:
             if not spec['initialize'] or str(exc)!='SFTP_DIRECTORY_NOT_FOUND': raise
-            sftp_batch(p,alias,['mkdir '+path,'cd '+path])
+            sftp_mkdir_parents(p,alias,path)
+            sftp_batch(p,alias,['cd '+path,'ls -1a'])
         probe=path+'/.rfs-probe-'+uuid.uuid4().hex
         sftp_batch(p,alias,['mkdir '+probe,'rmdir '+probe])
         record={'id':name,'repository':repo,'backend':'sftp','mount':None,'sftp':meta,'format':'rff'}
@@ -1794,13 +1860,18 @@ def direct_pack(plan,work,output,compression,key):
     transform='flags=rh;s,^,payload/,;s,^payload/'+escape(rel(marker))+'$,'+MARKER+',;s,^payload/'+escape(rel(empty))+r'/*$,payload,;s,^payload/\.$,payload,'
     sources=list(dict.fromkeys(Path(p) for p in plan['sources'])); roots=set(sources)
     excludes=[Path(p) for p in plan['excludes']]
+    boundaries={Path(p) for p in plan.get('mount_boundaries',[])}
+    local_mounts={Path(p) for p in plan.get('local_mounts',[])}
     names=work/'names'
     with names.open('wb') as out:
         def add(p):out.write(os.fsencode(rel(p))+b'\0')
         add(marker)
         if Path('/') not in roots:add(empty)
         for root in sorted(sources,key=lambda p:(len(p.parts),str(p))):
-            for path in direct_walk(root,excludes,roots-{root}):add(path)
+            # For explicitly selected local disks beneath /mnt or /media,
+            # lift only that generic mount-tree exclusion for that source.
+            effective=[x for x in excludes if not (root in local_mounts and x in (Path('/mnt'),Path('/media')) and within(root,x))]
+            for path in direct_walk(root,effective,(roots|boundaries)-{root}):add(path)
     cmd=['tar','--format=pax','--numeric-owner','--acls','--xattrs','--xattrs-include=*','--sparse','--no-recursion','--null','--verbatim-files-from','--transform='+transform,'-C','/','-cf','-','-T',str(names)]
     return rff_pack_command(cmd,output,compression,key,key is not None)
 

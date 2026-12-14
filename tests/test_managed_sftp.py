@@ -25,9 +25,44 @@ class ManagedSFTP(unittest.TestCase):
     def test_endpoint_and_path(self):
         for host in ('-oProxyCommand=x','nas\nUser root','foo bar','a..b'):
             with self.assertRaises(b.Failure): b.sftp_endpoint({'host':host,'port':22})
-        for path in ('/a/../b','/a/*','//bad','relative','/'):
+        for path in ('/a/../b','/a/*','relative','/','/a/..','/a\ncd','/a/[x]'):
             with self.assertRaises(b.Failure): b.sftp_path(path)
         self.assertEqual(b.sftp_path('/Crap/BKP/VPS/DS1/Restic'),'/Crap/BKP/VPS/DS1/Restic')
+        self.assertEqual(b.sftp_path('/Crap//BKP/./VPS/DS1/'),'/Crap/BKP/VPS/DS1')
+        self.assertEqual(b.sftp_path('//',root=True),'/')
+    def test_create_nested_and_existing(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Faithful batch fixture: '-' ignores a failed command; a subsequent
+            # cd must succeed. It cannot remove a file or change its permissions.
+            root=Path(d);existing=root/'Crap'/'BKP';existing.mkdir(parents=True)
+            foreign=existing/'keep.txt';foreign.write_text('leave me alone')
+            target=existing/'VPS'/'DS1';e=b.Engine(root/'engine',restic='fixture-restic')
+            def batch(p,alias,commands,timeout=25):
+                cwd=Path('/');out=[]
+                for command in commands:
+                    op,_,arg=command.partition(' ');ignore=op.startswith('-');op=op.lstrip('-')
+                    try:
+                        if op=='mkdir':Path(arg).mkdir()
+                        elif op=='cd':
+                            cwd=Path(arg)
+                            if not cwd.is_dir():raise FileNotFoundError()
+                        elif op=='ls':out.extend(x.name for x in cwd.iterdir())
+                        elif op=='rmdir':Path(arg).rmdir()
+                        else:raise AssertionError(command)
+                    except OSError:
+                        if not ignore:raise b.Failure('SFTP_DIRECTORY_NOT_FOUND') from None
+                return out
+            spec={'id':'DSNAS','repository':str(target)+'//','backend':'sftp','mount':None,'password':'','initialize':True,'credentials':CRED,'format':'rff'}
+            with patch.object(b,'sftp_keys',return_value=[{'algorithm':'ssh-ed25519','fingerprint':FP,'key':KEY}]),patch.object(b,'sftp_batch',side_effect=batch):
+                with self.assertRaisesRegex(b.Failure,'SFTP_DIRECTORY_NOT_FOUND'):
+                    b.profile_add_rpc(e,dict(spec,initialize=False))
+                self.assertFalse(target.exists());self.assertFalse(e.profile_path('DSNAS').exists())
+                profile=b.profile_add_rpc(e,spec);self.assertEqual(profile['id'],'DSNAS')
+                self.assertTrue(target.is_dir());self.assertEqual(list(target.iterdir()),[])
+                self.assertEqual(foreign.read_text(),'leave me alone')
+                task=b.task_save(e,{'id':'FULL','profile':'DSNAS','mode':'full','format':'rff'})
+                self.assertEqual(task['id'],'FULL');self.assertEqual(task['paths'],[])
+                self.assertEqual(task['retention'],{'last':7})
     def test_fingerprint_config_and_secret(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)
@@ -103,7 +138,7 @@ class RealSFTP(unittest.TestCase):
                     e=b.Engine(root/'engine');endpoint={'host':'127.0.0.1','port':port};keys=b.sftp_probe(endpoint)
                     cred=dict(endpoint,username=user,auth='password',secret=password,fingerprint=keys[0]['fingerprint'])
                     self.assertEqual(b.sftp_browse(e,{'credentials':cred,'path':str(home)})['directories'],[])
-                    spec={'id':'nas','repository':str(home/'Restic'),'backend':'sftp','mount':None,'password':'fixture-restic','initialize':True,'credentials':cred}
+                    spec={'id':'nas','repository':str(home/'Backups'/'Restic')+'/','backend':'sftp','mount':None,'password':'fixture-restic','initialize':True,'credentials':cred}
                     profile=b.profile_add_rpc(e,spec);self.assertNotIn(password,json.dumps(profile))
                     src=root/'source';src.mkdir();(src/'payload').write_text('managed SFTP roundtrip')
                     e.run(profile,'backup','--',str(src),capture=True)
@@ -128,12 +163,12 @@ class RealSFTP(unittest.TestCase):
                     self.assertEqual(len(json.loads(other.run(attached,'snapshots','--json',capture=True).stdout)),1)
                     # A second storage is a plain RFF catalogue, no Restic init.
                     direct=b.Engine(root/'direct-engine');direct.restic=None
-                    ds=dict(spec,id='rff',repository=str(home/'RFF'),password='',format='rff')
+                    ds=dict(spec,id='rff',repository=str(home/'VPS'/'DS1')+'/',password='',format='rff')
                     profile=b.profile_add_rpc(direct,ds);self.assertEqual(profile['format'],'rff')
                     self.assertFalse((direct.profile_path('rff')/'password').exists())
                     task=b.task_save(direct,{'id':'files','profile':'rff','mode':'files','paths':[str(src)],'format':'rff','retention':{'last':2}})
                     first=b.task_backup(direct,task);second=b.task_backup(direct,task)
-                    dest=home/'RFF';dest.chmod(0o555)
+                    dest=home/'VPS'/'DS1';dest.chmod(0o555)
                     try:
                         with self.assertRaises((b.Failure,OSError)):b.task_backup(direct,task)
                     finally:dest.chmod(0o755)

@@ -113,7 +113,7 @@ class DirectRFF(unittest.TestCase):
                         if corrupt and op=='get' and '/.partial-' in args[0] and args[0].endswith('/archive.rff'):
                             with open(args[1],'ab') as out:out.write(b'corrupt')
                     else:raise AssertionError(command)
-                except FileNotFoundError:
+                except OSError:
                     if not ignore:raise b.Failure('SFTP_DIRECTORY_NOT_FOUND') from None
             return rows
         spec={'id':'nas','repository':str(dest),'mount':None,'backend':'sftp','password':'','initialize':True,'credentials':creds,'format':'rff'}
@@ -128,6 +128,42 @@ class DirectRFF(unittest.TestCase):
             other=b.Engine(self.root/'reattached');b.profile_add_rpc(other,dict(spec,initialize=False))
             self.assertFalse(any(x['owned'] for x in b.rff_list(other,'nas:nas')))
             out=io.BytesIO();b.rff_download(other,third,out,'nas:nas');self.assertEqual(out.getvalue(),(dest/third/'archive.rff').read_bytes())
+    def test_full_server_plan_and_capture(self):
+        mountinfo='''1 0 8:1 / / rw - ext4 /dev/vda1 rw
+2 1 8:2 / /boot rw - ext4 /dev/vda2 rw
+3 1 8:3 / /mnt/data rw - ext4 /dev/vdb1 rw
+4 1 0:42 / /mnt/nas rw - nfs nas:/backup rw
+5 1 8:1 /var /bind-var rw - ext4 /dev/vda1 rw
+6 1 8:3 / /mnt/duplicate rw - ext4 /dev/vdb1 rw
+7 1 0:43 / /run rw - tmpfs tmpfs rw
+8 1 7:0 / /snap/pkg ro - squashfs /dev/loop0 ro
+9 1 8:4 / /var/tmp rw - ext4 /dev/vdc1 rw
+10 1 8:5 / /mnt/backup rw - ext4 /dev/vdd1 rw
+'''
+        profiles=self.e.list_profiles()+[{'id':'mounted-backup','backend':'local','repository':'/mnt/backup/repo','mount':'/mnt/backup'}]
+        with patch.object(self.e,'list_profiles',return_value=profiles):plan=b.full_server_plan(self.e,mountinfo)
+        self.assertEqual(plan['sources'],['/','/boot','/mnt/data'])
+        self.assertEqual({x['target'] for x in plan['skipped_mounts']},{'/mnt/nas','/bind-var','/mnt/duplicate','/run','/snap/pkg','/var/tmp','/mnt/backup'})
+        self.assertIn('/mnt/backup',plan['excludes'])
+        # Full worker exercises the real RFF codec and staging manifest, but
+        # uses small isolated fixture directories in place of the live root.
+        local=self.source/'disk';local.mkdir();(local/'disk-data').write_text('second filesystem')
+        remote=self.source/'remote';remote.mkdir();(remote/'must-not-copy').write_text('NAS data')
+        fixture=self.e.plan('files',[str(self.source)]);fixture.update(mode='full',sources=[str(self.source),str(local)],local_mounts=[str(local)],mount_boundaries=[str(local),str(remote)],skipped_mounts=[{'target':str(remote),'reason':'not-local-disk'}])
+        t=self.task('FULL',mode='full',paths=[])
+        with patch.object(b,'full_server_plan',return_value=fixture),patch.object(b,'system_inventory',return_value={'fixture':True}):ident=self.backup(t)
+        compressed=io.BytesIO();b.decode(io.BytesIO(self.wire(ident)),compressed,None)
+        tar=subprocess.run(['zstd','-q','-d','-c'],input=compressed.getvalue(),capture_output=True,check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(tar)) as f:
+            names=f.getnames();prefix='payload/'+str(self.source.relative_to('/'))
+            self.assertEqual(f.extractfile(prefix+'/disk/disk-data').read(),b'second filesystem')
+            self.assertEqual(names.count(prefix+'/disk/disk-data'),1)
+            self.assertFalse(any('must-not-copy' in x for x in names))
+            manifest=json.loads(f.extractfile(next(x for x in names if x.endswith('/manifest.json'))).read())
+            self.assertEqual(manifest['scope']['mode'],'full');self.assertFalse(manifest['scope']['bare_metal_restore'])
+            self.assertTrue(any(x.endswith('/system-inventory.json') for x in names))
+        with self.assertRaisesRegex(b.Failure,'FULL_SERVER_TAKES_NO_PATHS'):
+            self.task('bad',mode='full')
     def test_root_member_and_mount_boundary(self):
         work=self.root/'work';work.mkdir();meta={'type':'server-direct-backup-v1','snapshot':'a'*64,'time':'now','paths':['/']};(work/b.MARKER).write_text(json.dumps(meta));out=io.BytesIO()
         plan={'sources':['/'],'excludes':[str(p) for p in Path('/').iterdir()]}
