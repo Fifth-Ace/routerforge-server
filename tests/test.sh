@@ -228,7 +228,18 @@ RFS_LANG=en bash manager.sh help | grep -q 'proxy inventory/preview/validate-pre
 RFS_LANG=en bash manager.sh proxy preview --name fixture --domain fixture.example --upstream-host 127.0.0.1 --upstream-port 2233 --json > "$D/proxy-preview.json"
 python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["mode"]=="preview_only" and not d["applied"] and "proxy_pass http://127.0.0.1:2233;" in d["config"]' "$D/proxy-preview.json"
 grep -Fq '"$source_dir/proxy.py" "$stage/proxy.py"' install.sh
-grep -Fq 'for name in monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service; do' bootstrap.sh
+# Require the complete bootstrap validation group, without freezing its order.
+python3 -B - <<'PY_BOOTSTRAP'
+import re
+from pathlib import Path
+source = Path('bootstrap.sh').read_text(encoding='utf-8')
+required = set('https_api.py monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service'.split())
+groups = re.findall(r'^for name in ([^\n;]+); do\n(.*?)^done$', source, re.M | re.S)
+assert any(required <= set(names.split()) and
+           '[[ -f "$tmp/source/$name" && ! -L "$tmp/source/$name" ]]' in body and
+           'exit 1' in body for names, body in groups), 'BOOTSTRAP_RUNTIME_FILE_VALIDATION_MISSING'
+PY_BOOTSTRAP
+grep -Fq '"$source_dir/https_api.py" "$stage/https_api.py"' install.sh
 grep -q '19) proxy_menu' ui.sh
 printf 'W46A_PROXY_PREVIEW: PASS\n'
 
