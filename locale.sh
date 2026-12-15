@@ -9,6 +9,16 @@ fi
 export RFS_LANG
 
 declare -A RFS_EN=()
+RFS_EN['Токен только для мониторинга']='Monitoring-only token'
+RFS_EN['сменить дополнительный токен']='Rotate optional token'
+RFS_EN['Получить универсальный токен']='Get universal token'
+RFS_EN['заменяет прежний токен управления']='Replaces previous management token'
+RFS_EN['Внешний HTTPS API']='External HTTPS API'
+RFS_EN['Настройки HTTPS']='HTTPS settings'
+RFS_EN['адрес, порт и сертификат']='Address, port and certificate'
+RFS_EN['Проверить HTTPS']='Check HTTPS'
+RFS_EN['адрес для RouterForge']='RouterForge endpoint'
+
 RFS_EN['УПРАВЛЕНИЕ СЕРВЕРОМ']='SERVER MANAGEMENT'
 RFS_EN['Выбор [0 — назад/выход]: ']='Choice [0 - back/exit]: '
 RFS_EN['Установить поддержку SMB / NFS?']='Install SMB / NFS support?'

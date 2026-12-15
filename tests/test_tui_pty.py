@@ -29,7 +29,7 @@ set -Eeuo pipefail
 export TERM=xterm RFS_LANG=ru LC_ALL=C.UTF-8
 unset NO_COLOR
 source "$2/manager.sh"
-RFS_MON=off; RFS_MAN=off; RFS_FULL=off
+RFS_MON=off; RFS_MAN=off; RFS_FULL=off; RFS_HTTPS=off
 systemctl(){
  local state
  if [[ "$2" == routerforge-monitor.service ]]; then state=$RFS_MON; else state=$RFS_MAN; fi
@@ -47,6 +47,14 @@ management(){
  full-enable) RFS_FULL=on; printf 'MOCK_FULL_ENABLE\n';;
  full-disable) RFS_FULL=off; printf 'MOCK_FULL_DISABLE\n';;
  rotate) printf 'MOCK_ROTATE_FAILED\n'; return 7;;
+ esac
+}
+https_api(){
+ case "$1" in
+ status) if [[ "$RFS_HTTPS" == on ]]; then printf 'HTTPS API: ON\nURL: https://fixture.example:2233\n'; else printf 'HTTPS API: OFF\n'; fi;;
+ enable) RFS_HTTPS=on; printf 'MOCK_HTTPS_ENABLE\n';;
+ disable) RFS_HTTPS=off; printf 'MOCK_HTTPS_DISABLE\n';;
+ settings) printf 'MOCK_HTTPS_SETTINGS\n';;
  esac
 }
 backup(){ printf 'MOCK_BACKUP %s\n' "$*"; }
@@ -119,11 +127,14 @@ class TUI(unittest.TestCase):
         self.assertIn(color+f' [{number}] {label} — {state}'.encode()+b'\x1b[0m',data)
     def test_operational_api_toggles_and_token_pause(self):
         self.send('1\n');self.frame();self.send('4\n');data=self.submenu()
-        for number,label in [(1,'Мониторинг'),(3,'Управление через API'),(5,'Полный доступ')]:self.assert_toggle(data,number,label,False)
+        for number,label in [(1,'Мониторинг'),(3,'Управление через API'),(5,'Полный доступ'),(6,'Внешний HTTPS API')]:self.assert_toggle(data,number,label,False)
         self.assertNotIn(b'\nactive\r\n',data)
         data=self.action(1,'MOCK_MONITOR enable');self.assert_toggle(data,1,'Мониторинг',True)
         data=self.action(2,'MOCK_ONE_TIME_TOKEN');self.assert_toggle(data,1,'Мониторинг',True)
         data=self.action(3,'MOCK_MANAGEMENT_ENABLE');self.assert_toggle(data,3,'Управление через API',True)
+        data=self.action(6,'MOCK_HTTPS_ENABLE');self.assert_toggle(data,6,'Внешний HTTPS API',True)
+        self.assertIn(b'https://fixture.example:2233',data)
+        data=self.action(6,'MOCK_HTTPS_DISABLE');self.assert_toggle(data,6,'Внешний HTTPS API',False)
         self.send('5\n');self.wait_for('[Y/n]: ');self.send('n\n');data=self.submenu();self.assert_toggle(data,5,'Полный доступ',False)
         self.send('5\n');self.wait_for('[Y/n]: ');self.send('y\n');self.wait_for('MOCK_FULL_ENABLE');self.wait_for(CONTINUE_PROMPT);self.send('\n');data=self.submenu();self.assert_toggle(data,5,'Полный доступ',True)
         data=self.action(4,'STATE: FAIL / RC=7');self.assert_toggle(data,3,'Управление через API',True)

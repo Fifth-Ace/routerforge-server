@@ -49,6 +49,11 @@ management(){
  [[ ! -r "$APP_DIR/management.py" ]] || script="$APP_DIR/management.py"
  python3 -B "$script" "$@"
 }
+https_api(){
+ local script="$APP_DIR/https_api.py"
+ [[ -r "$script" ]] || script="$RFS_SELF_DIR/https_api.py"
+ python3 -B "$script" "$@"
+}
 proxy(){
  local entry script
  entry=$(readlink -f -- "${BASH_SOURCE[0]}") || { die 'Cannot resolve RFS entrypoint'; return 1; }
@@ -192,15 +197,21 @@ rfs_api_states(){
  case "$status" in *'FULL ACCESS: enabled'*) RFS_FULL_STATE=on;; *'FULL ACCESS: disabled'*) RFS_FULL_STATE=off;; esac
 }
 monitor_menu(){
- local choice RFS_MONITOR_STATE RFS_MANAGEMENT_STATE RFS_FULL_STATE
+ local choice RFS_MONITOR_STATE RFS_MANAGEMENT_STATE RFS_FULL_STATE https_state https_status
  while :; do
   rfs_submenu_start 'API RouterForge'
   rfs_api_states
   rfs_toggle_option 1 'Мониторинг' "$RFS_MONITOR_STATE"
-  rfs_submenu_option '2|Сменить токен мониторинга|новые учётные данные'
+  rfs_submenu_option '2|Токен только для мониторинга|сменить дополнительный токен'
   rfs_toggle_option 3 'Управление через API' "$RFS_MANAGEMENT_STATE"
-  rfs_submenu_option '4|Сменить токен управления|новые учётные данные'
+  rfs_submenu_option '4|Получить универсальный токен|заменяет прежний токен управления'
   rfs_toggle_option 5 'Полный доступ' "$RFS_FULL_STATE"
+  https_status=$(https_api status 2>/dev/null) || https_status=''
+  case "$https_status" in *'HTTPS API: ON'*) https_state=on;; *'HTTPS API: OFF'*) https_state=off;; *) https_state=warning;; esac
+  rfs_toggle_option 6 'Внешний HTTPS API' "$https_state"
+  rfs_submenu_option '7|Настройки HTTPS|адрес, порт и сертификат'
+  rfs_submenu_option '8|Проверить HTTPS|адрес для RouterForge'
+  if [[ "$https_state" == on ]]; then info "${https_status##*$'\n'}"; fi
   if [[ "$RFS_MONITOR_STATE" != on && "$RFS_MANAGEMENT_STATE" == on ]]; then
    info 'Управление настроено, но API недоступен без мониторинга.'
   fi
@@ -216,6 +227,9 @@ monitor_menu(){
    5) if [[ "$RFS_FULL_STATE" == on ]]; then rfs_submenu_action management full-disable
       elif [[ "$RFS_MANAGEMENT_STATE" != on || "$RFS_MONITOR_STATE" != on ]]; then rfs_submenu_action info 'Сначала включите мониторинг и управление.'
       elif confirm 'Разрешить текущему токену управления полный root-доступ?'; then rfs_submenu_action management full-enable; fi;;
+   6) if [[ "$https_state" == on ]]; then rfs_submenu_action https_api disable; else rfs_submenu_action https_api enable; fi;;
+   7) rfs_submenu_action https_api settings;;
+   8) rfs_submenu_action https_api status;;
    0|'') return 0;; *) rfs_submenu_action info 'Неизвестный пункт';;
   esac
  done
@@ -691,7 +705,7 @@ self_update(){
  [[ -f "$APP_DIR/bootstrap.sh" ]] || { die 'Bootstrap not installed'; return 1; }
  rfs_heading 'UPDATE / ROUTERFORGE SERVER'
  info "CHANNEL: $channel"
- info 'Only program files are replaced. SSH, UFW and system services are untouched.'
+ info 'Program files and existing RFS-managed API settings are updated. SSH and UFW are untouched.'
  confirm "Обновить RouterForge Server из $channel?" || { info CANCELLED; return 0; }
  bash "$APP_DIR/bootstrap.sh" --update "--channel=$channel"
 }
@@ -765,20 +779,20 @@ help_text(){
  if [[ "$RFS_LANG" == en ]]; then
   cat <<'TXT'
 RouterForge Server
-Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
 TXT
  else
   cat <<'TXT'
 RouterForge Server
-Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
 TXT
  fi
 }
 main(){
  case "${1:-menu}" in
- menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; management) shift; management "$@";; proxy) shift; proxy "$@";; backup) shift; backup "$@";; backup-install) backup_install;; apt-refresh) apt_refresh;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
+ menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; management) shift; management "$@";; https) shift; https_api "$@";; proxy) shift; proxy "$@";; backup) shift; backup "$@";; backup-install) backup_install;; apt-refresh) apt_refresh;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
  scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
  check-update) rfs_check_update;; language) rfs_language_menu;; lang) [[ "${2:-}" == ru || "${2:-}" == en ]] || return 2; [[ "$EUID" == 0 ]] || return 1; local tmp; tmp=$(mktemp "$APP_DIR/.language.XXXXXX"); printf "%s\n" "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$APP_DIR/language";; version|--version) echo "$VERSION";; help|--help|-h) help_text;; *) help_text; return 2;;
  esac

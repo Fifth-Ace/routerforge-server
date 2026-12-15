@@ -494,6 +494,23 @@ def rotate_token():
     return token
 
 
+def universal_dropin():
+    drop = SYSTEMD/(MONITOR_UNIT+'.d');safe_dir(drop,0o755)
+    target=drop/'50-routerforge-universal.conf'
+    install_config(target,('[Service]\nLoadCredential=universal.sha256:'+str(HASH)+'\n').encode())
+    return target
+
+
+def sync_monitor():
+    # Existing credentials stay valid; only the monitor's loaded hash changes.
+    if not HASH.is_file():return
+    load_digest();universal_dropin()
+    systemctl('daemon-reload')
+    if systemctl('is-active','--quiet',MONITOR_UNIT,check=False).returncode==0:
+        systemctl('restart',MONITOR_UNIT)
+    print('UNIVERSAL TOKEN: READY')
+
+
 def control(action):
     if os.geteuid() != 0:
         raise ValueError('ROOT_REQUIRED')
@@ -513,6 +530,8 @@ def control(action):
 
 
 def configure(action):
+    if action=='sync-monitor':
+        sync_monitor();return
     if action in ('full-enable','full-disable'):
         flag=CONF/FULL_ACCESS
         if action=='full-disable':
@@ -532,7 +551,16 @@ def configure(action):
     if HASH.exists() or HASH.is_symlink():load_digest()
     if action == 'rotate':
         if not HASH.is_file():raise ValueError('enable management first')
-        print('MANAGEMENT TOKEN (copy once): '+rotate_token())
+        old=HASH.read_bytes(); token=rotate_token()
+        try: sync_monitor()
+        except BaseException:
+            fd,tmp=tempfile.mkstemp(prefix='.token-rollback-',dir=CONF)
+            with os.fdopen(fd,'wb') as f:f.write(old);f.flush();os.fsync(f.fileno())
+            os.replace(tmp,HASH)
+            try:sync_monitor()
+            except Exception:print('MONITOR RELOAD FAILED',file=sys.stderr)
+            raise
+        print('UNIVERSAL TOKEN (copy once): '+token)
         return
     systemctl('is-active', '--quiet', MONITOR_UNIT)
     safe_dir(APP,0o755)
@@ -550,6 +578,7 @@ def configure(action):
     install_config(dropfile,('[Service]\nSupplementaryGroups='+GROUP+'\n').encode())
     token = rotate_token() if not HASH.exists() else None
     try:
+        universal_dropin()
         systemctl('daemon-reload')
         systemctl('enable','--now',SOCKET_UNIT,STREAM_UNIT,NATIVE_UNIT)
         systemctl('restart',MONITOR_UNIT)
@@ -578,13 +607,13 @@ def configure(action):
             systemctl('restart',MONITOR_UNIT,check=False)
         raise
     print('MANAGEMENT: ENABLED / '+PATH)
-    if token:print('MANAGEMENT TOKEN (copy once): '+token)
+    if token:print('UNIVERSAL TOKEN (copy once): '+token)
     else:print('Existing token preserved. Use rfs management rotate if lost.')
 
 
 def main():
     parser=argparse.ArgumentParser(description='RFS management API')
-    parser.add_argument('action',choices=('broker','broker-stream','broker-native','enable','disable','status','rotate','full-enable','full-disable'))
+    parser.add_argument('action',choices=('broker','broker-stream','broker-native','enable','disable','status','rotate','full-enable','full-disable','sync-monitor'))
     action=parser.parse_args().action
     if action=='broker':
         if os.geteuid()!=0:raise ValueError('ROOT_REQUIRED')

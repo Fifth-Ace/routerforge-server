@@ -157,10 +157,13 @@ class Server(http.server.ThreadingHTTPServer):
     request_queue_size = 8
     allow_reuse_address = True
 
-    def __init__(self, address, digest, cache=None, limit=60):
+    def __init__(self, address, digest, cache=None, limit=60, universal_digest=None):
         if address[0] != '127.0.0.1' or not re.fullmatch(r'[0-9a-f]{64}', digest):
             raise ValueError('invalid monitoring configuration')
         self.digest, self.cache = digest, cache or Cache()
+        if universal_digest is not None and not re.fullmatch(r'[0-9a-f]{64}', universal_digest):
+            raise ValueError('invalid universal credential')
+        self.universal_digest = universal_digest
         self.slots, self.rate_lock = threading.BoundedSemaphore(8), threading.Lock()
         self.stream_slots=threading.BoundedSemaphore(2)
         self.native_slots=threading.BoundedSemaphore(4)
@@ -198,12 +201,18 @@ class Server(http.server.ThreadingHTTPServer):
             self.remaining -= 1
             return True
 
-    def authorized(self, headers):
+    def token_scope(self, headers):
         values = headers.get_all('Authorization', [])
         if len(values) != 1 or not values[0].startswith('Bearer '):
             return False
         token = values[0][7:]
-        return bool(TOKEN.fullmatch(token)) and hmac.compare_digest(hashlib.sha256(token.encode('ascii')).hexdigest(), self.digest)
+        if not TOKEN.fullmatch(token): return False
+        digest = hashlib.sha256(token.encode('ascii')).hexdigest()
+        if self.universal_digest is not None and hmac.compare_digest(digest, self.universal_digest): return 'universal'
+        return 'monitor' if hmac.compare_digest(digest, self.digest) else None
+
+    def authorized(self, headers):
+        return bool(self.token_scope(headers))
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -251,7 +260,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.server.authorized(self.headers):
             return self.reply(401, {'error':'UNAUTHORIZED'})
         if self.path.endswith('/capabilities'):
-            return self.reply(200, {'schemaVersion':1,'capabilities':CAPABILITIES,'readOnly':True})
+            return self.reply(200, {'schemaVersion':1,'capabilities':CAPABILITIES,'readOnly':True,'tokenScope':self.server.token_scope(self.headers)})
         try:
             data = self.server.cache.get()
         except Exception:
@@ -388,7 +397,9 @@ def main():
             p.error('monitor server must run unprivileged')
         path = Path(os.environ['CREDENTIALS_DIRECTORY']) / 'token.sha256'
         digest = path.read_text(encoding='ascii').strip()
-        with Server(('127.0.0.1', PORT), digest) as server:
+        universal = path.with_name('universal.sha256')
+        universal_digest = universal.read_text(encoding='ascii').strip() if universal.is_file() else None
+        with Server(('127.0.0.1', PORT), digest, universal_digest=universal_digest) as server:
             notify_ready()
             server.serve_forever(poll_interval=0.5)
 

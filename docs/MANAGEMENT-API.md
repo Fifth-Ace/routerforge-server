@@ -61,3 +61,48 @@ For this transition from W4.12B, use the existing local `rfs self-update` on an
 installed DEV server: the installation manifest has new unit files and the old
 GUI software updater does not know those paths. Check the installed channel
 before updating. Do not switch production channels for this migration.
+
+
+## Unified access / Единый доступ (DEV)
+
+The management token is now the universal token. The monitor-only token remains
+valid for GET capabilities/status and is never accepted by the privileged brokers.
+The monitoring service loads both hashes using systemd credentials; no bearer
+secret is copied into the unit. An explicit management rotation reloads the
+monitor and invalidates the previous universal token. Existing token hashes are
+retained during a local bootstrap upgrade. Management and Full Access switches
+still enforce permissions independently; disabling management does not disable
+monitoring with the universal token. Native terminal/files require Full Access.
+
+В меню RFS → API RouterForge включите мониторинг, управление (если требуется),
+полный доступ (если нужен) и внешний HTTPS API. Используйте один универсальный
+токен; токен только для мониторинга — дополнительный. В RouterForge вставьте
+токен в основное поле: его область определяется по аутентифицированному HTTPS
+GET /api/v1/capabilities (`tokenScope: universal|monitor`). Существующие раздельные
+токены поддерживаются через дополнительный режим совместимости.
+
+### Managed external HTTPS
+
+`rfs https enable|disable|settings|status` and the corresponding menu items
+manage `/etc/nginx/conf.d/routerforge-api.conf` and private RFS settings. A domain
+or public IPv4 plus port (default 2233) is required. Automatic certificate mode
+uses Certbot webroot and needs inbound TCP 80; IPv4 certificates require a Certbot
+version supporting `--ip-address` and the `shortlived` profile (5.4+ for webroot).
+A pre-existing trusted fullchain/private key can be selected instead. No TLS
+verification bypass, no arbitrary website rewrite, and no UFW rules are changed.
+If a host/port is already occupied by an unrelated virtual host, the owned
+configuration is rolled back; the operator can choose a different endpoint or
+an existing trusted certificate. Older hand-written proxy configs are not
+adopted or rewritten automatically.
+
+The public virtual host exposes only the existing monitoring, backup RPC, archive
+streaming and native WebSocket routes. Uploads stream without a fixed nginx body
+limit on the import endpoint only. Disabling HTTPS retains settings and the
+ACME challenge path for renewal (if automatic); API routes are removed. A local
+bootstrap update reconciles owned routes and refreshes the monitoring credential.
+Remote in-place update from a version that lacks this runtime file requires the
+normal `rfs self-update` bootstrap. A reload can close existing monitor/native
+connections; background backup jobs are not stopped.
+
+A successful local TLS probe is not proof of Internet reachability; the
+RouterForge connection check verifies the external path.

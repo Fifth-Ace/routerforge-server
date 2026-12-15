@@ -109,7 +109,7 @@ class RealAPI(unittest.TestCase):
                             p=subprocess.run([sys.executable,'-B',str(broker),'broker'],stdin=conn,stdout=conn,stderr=subprocess.PIPE,timeout=95)
                             if p.returncode:errors.append(p.stderr.decode('utf-8','replace'))
                 thread=threading.Thread(target=serve);thread.start()
-            http=monitor.Server(('127.0.0.1',0),m.digest_token(MONITOR),limit=300)
+            http=monitor.Server(('127.0.0.1',0),m.digest_token(MONITOR),limit=300,universal_digest=m.digest_token(MANAGE))
             front=threading.Thread(target=http.serve_forever,kwargs={'poll_interval':.02});front.start()
             real_forward=m.forward
             def request(payload,token=MANAGE,url=m.PATH,method='POST',content_type='application/json'):
@@ -130,7 +130,9 @@ class RealAPI(unittest.TestCase):
                     self.assertEqual(request({'action':'profiles'},token=None)[0],401)
                     self.assertEqual(request({'action':'profiles'},content_type='text/plain')[0],415)
                     self.assertEqual(request(None,token=MONITOR,url='/api/v1/capabilities',method='GET')[1]['readOnly'],True)
-                    self.assertEqual(request(None,url='/api/v1/capabilities',method='GET')[0],401)
+                    self.assertEqual(request(None,url='/api/v1/capabilities',method='GET')[1]['tokenScope'],'universal')
+                    self.assertEqual(request(None,token=MONITOR,url='/api/v1/capabilities',method='GET')[1]['tokenScope'],'monitor')
+                    self.assertEqual(request(None,token='z'*43,url='/api/v1/capabilities',method='GET')[0],401)
                     self.assertEqual(api({'action':'capabilities'})['direct_rff'],1)
                     self.assertEqual(api({'action':'profiles'}),[])
                     bad= request({'action':'shell','command':'id'})

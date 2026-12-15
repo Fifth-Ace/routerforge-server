@@ -107,6 +107,6 @@ PY
 fi
 status
 if [[ -n "$token" ]]; then
- printf 'TOKEN (copy once; do not paste into logs): %s\n' "$token"
+ printf 'MONITORING-ONLY TOKEN (optional; copy once; do not paste into logs): %s\n' "$token"
 fi
 printf 'STATE: PASS\nSSH / UFW / OTHER SERVICES: UNTOUCHED\n'
