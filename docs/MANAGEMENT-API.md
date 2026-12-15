@@ -85,9 +85,13 @@ GET /api/v1/capabilities (`tokenScope: universal|monitor`). Существующ
 
 `rfs https enable|disable|settings|status` and the corresponding menu items
 manage `/etc/nginx/conf.d/routerforge-api.conf` and private RFS settings. A domain
-or public IPv4 plus port (default 2233) is required. Automatic certificate mode
-uses Certbot webroot and needs inbound TCP 80; IPv4 certificates require a Certbot
-version supporting `--ip-address` and the `shortlived` profile (5.4+ for webroot).
+or public IPv4 plus port (default 2233) is required. Automatic certificate mode uses a pinned acme.sh release (3.1.6) with Nginx
+webroot and needs inbound TCP 80. Public IPv4 uses the Let’s Encrypt shortlived
+profile with a three-day fallback renewal interval. A dedicated systemd timer
+checks renewal every six hours and reloads Nginx after certificate installation.
+Existing Certbot certificates are retained on update; explicit HTTPS activation
+or reconfiguration migrates automatic issuance to acme.sh. Other applications’
+ACME clients and certificates are not modified.
 A pre-existing trusted fullchain/private key can be selected instead. No TLS
 verification bypass, no arbitrary website rewrite, and no UFW rules are changed.
 If a host/port is already occupied by an unrelated virtual host, the owned

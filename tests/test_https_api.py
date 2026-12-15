@@ -54,17 +54,82 @@ class Config(unittest.TestCase):
                 with self.assertRaises(ValueError):h.configure(s)
             self.assertEqual(conf.read_bytes(),old);self.assertFalse((state/'settings.json').exists())
     def test_ip_issuance_flags(self):
-        s=h.certificate_settings('8.8.8.8',2233,True)
-        with patch.object(h,'run') as run:
-            run.return_value.stdout='--ip-address --preferred-profile certbot.timer'
-            h.issue(s)
-            args=run.call_args_list[1].args
-            self.assertIn('--ip-address',args);self.assertIn('shortlived',args)
-        with patch.object(h,'run') as run:
-            run.return_value.stdout='old certbot'
-            with self.assertRaisesRegex(ValueError,'CERTBOT_IP_UNSUPPORTED'):h.issue(s)
+        with tempfile.TemporaryDirectory() as d,patch.object(h,'STATE',Path(d)):
+            s=h.certificate_settings('8.8.8.8',2233,True)
+            def acme(*args,**kwargs):
+                if args[0]=='--install-cert':
+                    Path(s['cert']).write_text('fixture cert');Path(s['key']).write_text('fixture key')
+            with patch.object(h,'acme_command',side_effect=acme) as cli,patch.object(h,'install_renewal') as timer:
+                h.issue(s)
+                args=cli.call_args_list[0].args
+                self.assertIn('--webroot',args);self.assertIn('shortlived',args);self.assertIn('3',args)
+                self.assertNotIn('--force',args);self.assertEqual(cli.call_args_list[0].kwargs,{'allow_skip':True})
+                self.assertEqual(cli.call_args_list[1].args[0],'--install-cert')
+                self.assertIn('--reloadcmd',cli.call_args_list[1].args);timer.assert_called_once()
+            self.assertTrue(h.managed_acme(s))
+            with patch.object(h,'acme_command') as cli,patch.object(h,'local_health'):
+                h.renew(s);cli.assert_called_once_with('--renew','-d','8.8.8.8','--ecc',allow_skip=True)
+                cli.reset_mock();h.renew(dict(s,cert='/etc/letsencrypt/live/old/fullchain.pem',key='/etc/letsencrypt/live/old/privkey.pem'));cli.assert_not_called()
+    def test_domain_and_old_certificate_paths(self):
+        s=h.certificate_settings('api.example.net',2233,True)
+        self.assertTrue(h.managed_acme(s));self.assertNotIn('/etc/letsencrypt',s['cert'])
+        manual=self.settings();self.assertFalse(h.managed_acme(manual))
+        with patch.object(h,'acme_command',side_effect=RuntimeError('test stop')) as cli:
+            with self.assertRaises(RuntimeError):h.issue(s)
+            self.assertNotIn('shortlived',cli.call_args.args)
+    def test_client_integrity_failure(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(h,'STATE',Path(d)),patch.object(h,'run'):
+            with self.assertRaisesRegex(ValueError,'ACME_DOWNLOAD_INTEGRITY_FAILED'):h.ensure_acme()
+            self.assertFalse((h.acme_home()/'acme.sh').exists())
+    def test_acme_skip_and_failure(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(h,'STATE',Path(d)):
+            h.acme_home().mkdir(mode=0o700)
+            script=h.acme_home()/'acme.sh';script.write_bytes(b'fixture')
+            with patch.object(h,'ACME_BLOB',h.blob_id(b'fixture')),patch.object(h.subprocess,'run') as cli:
+                cli.return_value.returncode=2;h.acme_command('--renew','-d','8.8.8.8','--ecc',allow_skip=True)
+                with self.assertRaises(subprocess.CalledProcessError):h.acme_command('--install-cert','-d','8.8.8.8')
+                cli.return_value.returncode=1
+                with self.assertRaises(subprocess.CalledProcessError):h.acme_command('--renew','-d','8.8.8.8',allow_skip=True)
+    def test_timer_contract(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(h,'UNIT_DIR',Path(d)),patch.object(h,'run') as cli:
+            h.install_renewal()
+            timer=(Path(d)/(h.RENEW_UNIT+'.timer')).read_text();service=(Path(d)/(h.RENEW_UNIT+'.service')).read_text()
+            self.assertIn('00,06,12,18',timer);self.assertIn('Persistent=true',timer);self.assertIn('https renew',service)
+            self.assertIn(('systemctl','enable','--now',h.RENEW_UNIT+'.timer'),[x.args for x in cli.call_args_list])
+            path=Path(d)/(h.RENEW_UNIT+'.timer');path.write_text('foreign unit')
+            with self.assertRaisesRegex(ValueError,'ACME_RENEWAL_UNIT_CONFLICT'):h.install_renewal()
+            self.assertEqual(path.read_text(),'foreign unit')
 
 class RealTLS(unittest.TestCase):
+    def test_http01_webroot(self):
+        if not shutil.which('nginx'):
+            if os.environ.get('RFS_REQUIRE_HTTPS')=='1':self.fail('nginx required')
+            self.skipTest('nginx unavailable')
+        with tempfile.TemporaryDirectory(prefix='rfs-acme-http01-') as d:
+            root=Path(d);root.chmod(0o755)
+            web=root/'web';challenge=web/'.well-known'/'acme-challenge';challenge.mkdir(parents=True,mode=0o755)
+            (challenge/'fixture-token').write_text('fixture-key-authorization');(challenge/'fixture-token').chmod(0o644)
+            with socket.socket() as reserve:reserve.bind(('127.0.0.1',0));port=reserve.getsockname()[1]
+            s=h.certificate_settings('8.8.8.8',2233,True)
+            with patch.object(h,'WEBROOT',web):fragment=h.render(s,challenge_only=True).replace('listen 80;',f'listen 127.0.0.1:{port};')
+            config=root/'nginx.conf'
+            config.write_text('pid '+str(root/'nginx.pid')+';\nerror_log '+str(root/'error.log')+';\nevents {}\nhttp {\n client_body_temp_path '+str(root/'body')+';\n proxy_temp_path '+str(root/'proxy')+';\n fastcgi_temp_path '+str(root/'fastcgi')+';\n uwsgi_temp_path '+str(root/'uwsgi')+';\n scgi_temp_path '+str(root/'scgi')+';\n'+fragment+'\n}\n')
+            cmd=['nginx','-p',d+'/', '-c',str(config)]
+            subprocess.run(cmd+['-t'],check=True,capture_output=True)
+            proc=subprocess.Popen(cmd+['-g','daemon off;'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            try:
+                for _ in range(50):
+                    try:
+                        with socket.create_connection(('127.0.0.1',port),timeout=.2):break
+                    except OSError:time.sleep(.1)
+                else:self.fail('nginx did not start')
+                c=http.client.HTTPConnection('127.0.0.1',port,timeout=4)
+                try:
+                    c.request('GET','/.well-known/acme-challenge/fixture-token',headers={'Host':'8.8.8.8'});res=c.getresponse();self.assertEqual((res.status,res.read()),(200,b'fixture-key-authorization'))
+                    c.request('GET','/api/v1/status',headers={'Host':'8.8.8.8'});res=c.getresponse();self.assertEqual(res.status,404);res.read()
+                finally:c.close()
+            finally:proc.terminate();proc.communicate(timeout=10)
+
     def test_nginx_roundtrip(self):
         if not shutil.which('nginx') or not shutil.which('openssl'):
             if os.environ.get('RFS_REQUIRE_HTTPS')=='1':self.fail('nginx and openssl required')

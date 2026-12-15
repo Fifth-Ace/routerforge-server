@@ -154,40 +154,136 @@ def local_health(s):
     require(sep and re.match(br'HTTP/1\.[01] 200 ',head) and json.loads(body).get('service') == 'rfs-monitor', 'HTTPS_HEALTH_FAILED')
 
 
+ACME_VERSION = '3.1.6'
+ACME_BLOB = '9561ff768478f994ea7992a56411c376e073c7f6'
+ACME_URL = 'https://raw.githubusercontent.com/acmesh-official/acme.sh/'+ACME_VERSION+'/acme.sh'
+UNIT_DIR = Path('/etc/systemd/system')
+RENEW_UNIT = 'routerforge-https-renew'
+UNIT_MARKER = '# RouterForge Server managed ACME renewal v1\n'
+
+
+def acme_home():
+    return STATE/'acme-client'
+
+
+def blob_id(data):
+    return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+
+
+def ensure_acme():
+    home=acme_home(); home.mkdir(mode=0o700,exist_ok=True)
+    require(not home.is_symlink() and home.stat().st_uid==0 and not home.stat().st_mode&0o077,'UNSAFE_ACME_HOME')
+    script=home/'acme.sh'
+    require(not script.is_symlink(),'UNSAFE_ACME_CLIENT')
+    if script.is_file() and blob_id(script.read_bytes())==ACME_BLOB: return
+    # Download a fixed upstream release, verify its exact Git blob before executing.
+    fd,tmp=tempfile.mkstemp(prefix='.acme-download-',dir=home);os.close(fd)
+    try:
+        print('ACME: installing acme.sh '+ACME_VERSION,flush=True)
+        run('curl','--fail','--silent','--show-error','--location','--proto','=https','--proto-redir','=https','--connect-timeout','20','--max-time','120','-o',tmp,ACME_URL)
+        data=Path(tmp).read_bytes()
+        require(blob_id(data)==ACME_BLOB,'ACME_DOWNLOAD_INTEGRITY_FAILED')
+        atomic(script,data,0o700)
+    finally:Path(tmp).unlink(missing_ok=True)
+
+
+def acme_command(*args, allow_skip=False):
+    home=acme_home();script=home/'acme.sh'
+    require(script.is_file() and not script.is_symlink() and blob_id(script.read_bytes())==ACME_BLOB,'ACME_CLIENT_NOT_READY')
+    cmd=['/bin/sh',str(script),'--home',str(home),'--config-home',str(home),'--cert-home',str(home),*args]
+    result=subprocess.run(cmd,check=False)
+    if result.returncode!=0 and not (allow_skip and result.returncode==2):
+        raise subprocess.CalledProcessError(result.returncode,cmd)
+
+
+def managed_paths(host):
+    name=hashlib.sha256(host.encode()).hexdigest()[:16]
+    directory=STATE/'certs'/name
+    return str(directory/'fullchain.pem'),str(directory/'privkey.pem')
+
+
+def managed_acme(s):
+    return s['automatic'] and (s['cert'],s['key'])==managed_paths(s['host'])
+
+
+def install_renewal():
+    units={
+      RENEW_UNIT+'.service':UNIT_MARKER+'''[Unit]
+Description=RouterForge Server certificate renewal
+After=network-online.target nginx.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rfs https renew
+UMask=0077
+''',
+      RENEW_UNIT+'.timer':UNIT_MARKER+'''[Unit]
+Description=Check RouterForge TLS certificate renewal every six hours
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00
+Persistent=true
+RandomizedDelaySec=300
+[Install]
+WantedBy=timers.target
+'''}
+    for name in units:
+        path=UNIT_DIR/name
+        require(not path.is_symlink() and (not path.exists() or (path.is_file() and path.read_text().startswith(UNIT_MARKER))),'ACME_RENEWAL_UNIT_CONFLICT')
+    for name,content in units.items():
+        path=UNIT_DIR/name
+        if not path.exists() or path.read_text()!=content:atomic(path,content.encode(),0o644)
+    run('systemctl','daemon-reload')
+    run('systemctl','enable','--now',RENEW_UNIT+'.timer')
+    run('systemctl','is-active','--quiet',RENEW_UNIT+'.timer')
+
+
 def ensure_dependencies(automatic):
-    packages = []
-    if not shutil.which('nginx'): packages.append('nginx')
-    if automatic and not shutil.which('certbot'): packages.append('certbot')
+    packages=[]
+    if not shutil.which('nginx'):packages.append('nginx')
+    if automatic:
+        for name in ('curl','openssl'):
+            if not shutil.which(name):packages.append(name)
+        if not Path('/etc/ssl/certs/ca-certificates.crt').is_file():packages.append('ca-certificates')
     if packages:
-        run('apt-get','update'); run('apt-get','install','-y','--no-install-recommends',*packages)
+        run('apt-get','update');run('apt-get','install','-y','--no-install-recommends',*packages)
+    if automatic:ensure_acme()
 
 
 def certificate_settings(host,port,automatic,cert='',key=''):
-    if automatic:
-        name='routerforge-api-'+hashlib.sha256(host.encode()).hexdigest()[:16]
-        cert='/etc/letsencrypt/live/'+name+'/fullchain.pem'
-        key='/etc/letsencrypt/live/'+name+'/privkey.pem'
-    return validate(dict(host=host_value(host),port=port,cert=cert,key=key,automatic=automatic,enabled=True))
+    host=host_value(host)
+    if automatic:cert,key=managed_paths(host)
+    return validate(dict(host=host,port=port,cert=cert,key=key,automatic=automatic,enabled=True))
 
 
 def issue(s):
-    name=Path(s['cert']).parent.name
-    args=['certbot','certonly','--webroot','-w',str(WEBROOT),'--cert-name',name,'--non-interactive','--agree-tos','--register-unsafely-without-email','--keep-until-expiring','--deploy-hook','nginx -t && systemctl reload nginx']
-    try: ipaddress.ip_address(s['host'])
-    except ValueError: args += ['-d',s['host']]
-    else:
-        helptext=run('certbot','--help','all',capture=True).stdout
-        require('--ip-address' in helptext and '--preferred-profile' in helptext,'CERTBOT_IP_UNSUPPORTED: install Certbot 5.4+ or use a domain/existing certificate')
-        args += ['--preferred-profile','shortlived','--ip-address',s['host']]
-    run(*args)
-    # Ubuntu package or snap must have a renewal timer. Never silently issue a
-    # short-lived cert without a renewal mechanism.
-    timers=run('systemctl','list-timers','--all','--no-legend',capture=True).stdout
-    if 'certbot.timer' not in timers and 'snap.certbot.renew.timer' not in timers:
-        run('systemctl','enable','--now','certbot.timer')
+    require(managed_acme(s),'ACME_SETTINGS_REQUIRED')
+    args=['--issue','--server','letsencrypt','--webroot',str(WEBROOT),'-d',s['host'],'--keylength','ec-256']
+    try:ipaddress.ip_address(s['host'])
+    except ValueError:pass
+    else:args+=['--certificate-profile','shortlived','--days','3']
+    # Exit 2 means an already issued certificate is not yet due for renewal.
+    acme_command(*args,allow_skip=True)
+    directory=Path(s['cert']).parent;directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    for path in (Path(s['cert']),Path(s['key'])):
+        require(not path.is_symlink() and (not path.exists() or path.is_file()),'UNSAFE_ACME_CERTIFICATE_PATH')
+        if not path.exists():path.touch(mode=0o600)
+        path.chmod(0o600)
+    acme_command('--install-cert','-d',s['host'],'--ecc','--key-file',s['key'],'--fullchain-file',s['cert'],'--reloadcmd','nginx -t && systemctl reload nginx')
+    require(all(Path(s[k]).is_file() and Path(s[k]).stat().st_size>0 for k in ('cert','key')),'ACME_CERTIFICATE_INSTALL_FAILED')
+    install_renewal()
+
+
+def renew(s):
+    # Old Certbot and user-supplied certificates keep their original renewal mechanism.
+    if not s or not managed_acme(s):return
+    acme_command('--renew','-d',s['host'],'--ecc',allow_skip=True)
+    if s['enabled']:local_health(s)
+    print('ACME RENEWAL: PASS')
 
 
 def configure(s, obtain=False):
+    if obtain and s['automatic'] and not managed_acme(s):
+        s=certificate_settings(s['host'],s['port'],True)
     old=config_snapshot()
     if s['enabled']: run('systemctl','is-active','--quiet','routerforge-monitor.service')
     ensure_dependencies(s['automatic'] and obtain)
@@ -256,7 +352,7 @@ def prompt():
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('action',choices=['status','enable','disable','settings','reconcile']); a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['status','enable','disable','settings','reconcile','renew']); a=p.parse_args()
     require(os.geteuid()==0,'ROOT_REQUIRED')
     if a.action=='status': status();return
     STATE.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -264,6 +360,7 @@ def main():
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         old=read_state()
+        if a.action=='renew':renew(old);return
         if a.action=='reconcile' and not old: return
         if a.action=='disable':
             if not old: print('HTTPS API: OFF');return
