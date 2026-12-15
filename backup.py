@@ -283,6 +283,7 @@ RUN_ID = re.compile(r'[0-9a-f]{32}\Z')
 DB = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}\Z')
 INTERVAL = {'hourly': 3600, 'daily': 86400, 'weekly': 604800}
 TERMINAL = {'success', 'failed', 'cancelled', 'interrupted'}
+RECOVERY_PHASES=['recovery-download','recovery-hash','recovery-inspect','recovery-extract']
 
 
 def remote_repository(backend, value):
@@ -631,7 +632,7 @@ def run_status(e, ident, log=False):
             except ValueError: continue
             if isinstance(event,dict) and event.get('message_type')=='rff_progress':
                 phases=event.get('phases');started=event.get('phase_started')
-                if phases not in (RFFProgress(False).phases,RFFProgress(True).phases) or event.get('phase') not in phases or type(started) not in (int,float) or not 0<started<=time.time()+60:continue
+                if phases not in (RFFProgress(False).phases,RFFProgress(True).phases,RECOVERY_PHASES) or event.get('phase') not in phases or type(started) not in (int,float) or not 0<started<=time.time()+60:continue
                 fields=('message_type','phase','phases','phase_started','entries','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings')
                 progress={k:event[k] for k in fields if k in event}
                 end=time.time()
@@ -652,19 +653,26 @@ def runs(e):
 
 
 def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
-    need(operation in ('backup','check','restore','portable-export'), 'INVALID_OPERATION')
+    need(operation in ('backup','check','restore','portable-export','recovery-stage'), 'INVALID_OPERATION')
     with e.lock():
         for r in runs(e):
             if r['state'] not in TERMINAL:
                 need(run_status(e,r['id'])['state'] in TERMINAL, 'BACKUP_ENGINE_BUSY')
         t = task_get(e,name) if operation=='backup' else None
         profile = t['profile'] if t else name
-        spec = e.profile(profile)
+        spec = e.profile(profile) if operation!='recovery-stage' else None
         if t:
             need(t.get('enabled',True),'TASK_PAUSED')
             need(spec.get('enabled',True),'STORAGE_PAUSED')
-        e.destination(spec)
-        if t and t.get('format')=='rff':rff_dependencies()
+        if operation=='recovery-stage':
+            need(isinstance(portable,dict) and set(portable)=={'storage','key'},'RECOVERY_REQUEST_INVALID')
+            storage=portable['storage'];key=portable['key']
+            need(rff_storage_valid(storage) and isinstance(snapshot,str) and RFF_ID.fullmatch(snapshot),'RECOVERY_REQUEST_INVALID')
+            need(key is None or isinstance(key,str) and re.fullmatch(r'[a-fA-F0-9]{64}',key),'RFF_KEY_INVALID')
+            if storage.startswith('nas:'): e.profile(storage[4:])
+            rff_dependencies()
+        else: e.destination(spec)
+        if operation=='recovery-stage' or t and t.get('format')=='rff':rff_dependencies()
         else:
             need(not direct_profile(spec),'RESTIC_REPOSITORY_REQUIRED')
             need(e.restic,'RESTIC_NOT_INSTALLED')
@@ -681,8 +689,9 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
         fd=os.open(log,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); os.close(fd)
         secret=e.runs/(ident+'.rff-key')
         try:
-            if operation=='portable-export':
-                data.update(storage=storage,compression=compression,encrypted=key is not None)
+            if operation in ('portable-export','recovery-stage'):
+                data.update(storage=storage,encrypted=key is not None)
+                if operation=='portable-export':data['compression']=compression
                 if key is not None:
                     # Only the private worker consumes this file. Never put the key in run JSON or logs.
                     fd=os.open(secret,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
@@ -721,6 +730,13 @@ def execute(e, ident):
                         finally: secret.unlink(missing_ok=True)
                         result=rff_export(e,data['profile'],data['snapshot'],data['compression'],key,data['encrypted'],data['storage'],locked=True)
                         data['result_archive']=result['id']
+                    elif data['operation']=='recovery-stage':
+                        secret=e.runs/(ident+'.rff-key')
+                        try: key=secret.read_text(encoding='ascii') if data['encrypted'] else None
+                        finally: secret.unlink(missing_ok=True)
+                        result=recovery_prepare(e,data['snapshot'],data['storage'],key,True,locked=True)
+                        data['recovery']={k:result[k] for k in ('archive','source_os','target_os','source_host','entries','logical_bytes','estimated_data_bytes','database_dumps','os_compatible','archive_sha256','stage','live_apply')}
+                        data['result_target']=result['stage']
                     else: raise Failure('INVALID_OPERATION')
                     data['state']='success'
                 except BaseException as exc:
@@ -1235,6 +1251,10 @@ def rpc(e, req):
     if action in ('rff-pin','rff-unpin','rff-delete'):
         need(set(req)=={'action','storage','id'},'INVALID_RPC_ACTION_OR_FIELDS')
         with e.lock():return direct_archive_action(e,req['storage'],req['id'],action[4:])
+    if action=='recovery-stage-start':
+        need(set(req)=={'action','storage','id','key'},'INVALID_RPC_ACTION_OR_FIELDS')
+        storage=req['storage'];need(rff_storage_valid(storage),'RFF_STORAGE_INVALID')
+        return start(e,'recovery-stage',storage[4:] if storage.startswith('nas:') else 'server',req['id'],portable={'storage':storage,'key':req['key']})
     if action=='portable-export-start':
         need(set(req)=={'action','profile','snapshot','compression','key','storage'},'INVALID_RPC_ACTION_OR_FIELDS')
         rff_validate_export(req['profile'],req['snapshot'],req['compression'],req['key'],req['storage'])
@@ -1253,7 +1273,7 @@ def rpc(e, req):
         with e.lock(): scheduler(req['enabled'])
         return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'backup_lifecycle':1,'recovery_stage':1,'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'backup_lifecycle':1,'recovery_stage':1,'recovery_jobs':1,'bare_metal_restore':False,'restic_available':bool(e.restic)}
     if action=='scheduler-status': return scheduler_status()
     if action=='retention-preview':
         with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
@@ -1877,14 +1897,14 @@ def recovery_os(text):
     return result
 
 
-def recovery_prepare(engine, ident, storage, key, extract=False):
+def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
     require(rff_storage_valid(storage),'RFF_STORAGE_INVALID')
     rff_dependencies()
     # Use the existing read-only NAS download path. The source archive is never
     # modified. Hold the engine lock so rotation cannot delete the selected copy.
     progress=RFFProgress(False);progress.phases=['recovery-download','recovery-hash','recovery-inspect','recovery-extract']
     print('PHASE: RECOVERY SOURCE / '+ident,flush=True)
-    with engine.lock(),rff_open(engine,ident,storage,progress=progress) as (source,meta):
+    with (contextlib.nullcontext() if locked else engine.lock()),rff_open(engine,ident,storage,progress=progress) as (source,meta):
         parent=private_dir(engine.restores)
         work=Path(tempfile.mkdtemp(prefix='rff-recovery-',dir=parent));keep=False
         try:

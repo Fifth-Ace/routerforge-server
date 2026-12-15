@@ -314,6 +314,52 @@ class DirectRFF(unittest.TestCase):
         (entry/'metadata.json').write_text(json.dumps({'id':ident,'bytes':size,'sha256':digest,'snapshot':meta,'format':{'version':2,'encrypted':key is not None,'profile':'fast'}}))
         return ident,entry
 
+    def test_recovery_background_rpc_and_progress(self):
+        ident,entry=self.recovery_fixture('ab'*32)
+        before=b.file_digest(entry/'archive.rff')
+        request={'action':'recovery-stage-start','storage':self.storage,'id':ident,'key':'ab'*32}
+        with patch.object(b.subprocess,'run'):
+            queued=b.rpc(self.e,request)
+        self.assertEqual(queued['state'],'queued');self.assertEqual(queued['operation'],'recovery-stage')
+        self.assertNotIn('ab'*32,json.dumps(queued))
+        secret=self.e.runs/(queued['id']+'.rff-key');self.assertTrue(secret.exists())
+        log=self.e.runs/(queued['id']+'.log')
+        with log.open('w') as stream,contextlib.redirect_stdout(stream):
+            b.execute(self.e,queued['id'])
+        row=b.rpc(self.e,{'action':'run','id':queued['id']})
+        self.assertEqual(row['state'],'success');self.assertFalse(row['recovery']['live_apply'])
+        self.assertEqual(row['recovery']['source_os']['VERSION_ID'],'24.04')
+        self.assertEqual(row['progress']['phase'],'recovery-extract')
+        self.assertFalse(secret.exists());self.assertNotIn('ab'*32,json.dumps(row))
+        self.assertEqual(b.file_digest(entry/'archive.rff'),before)
+        self.assertTrue((Path(row['result_target'])/'etc/app.conf').is_file())
+
+    def test_recovery_background_local_catalog_and_wrong_key(self):
+        ident,entry=self.recovery_fixture('ab'*32)
+        target=b.rff_catalog(self.e)/ident;entry.rename(target)
+        before=b.file_digest(target/'archive.rff')
+        with patch.object(b.subprocess,'run'):
+            queued=b.rpc(self.e,{'action':'recovery-stage-start','storage':'server','id':ident,'key':'cd'*32})
+        with contextlib.redirect_stdout(io.StringIO()),self.assertRaises(b.RFFError):
+            b.execute(self.e,queued['id'])
+        row=b.run_get(self.e,queued['id']);self.assertEqual(row['state'],'failed')
+        self.assertNotIn('result_target',row);self.assertFalse((self.e.runs/(queued['id']+'.rff-key')).exists())
+        self.assertEqual(list(self.e.restores.iterdir()),[]);self.assertEqual(b.file_digest(target/'archive.rff'),before)
+        with patch.object(b.subprocess,'run'):
+            queued=b.rpc(self.e,{'action':'recovery-stage-start','storage':'server','id':ident,'key':'ab'*32})
+        with contextlib.redirect_stdout(io.StringIO()):b.execute(self.e,queued['id'])
+        self.assertEqual(b.run_get(self.e,queued['id'])['state'],'success')
+
+    def test_recovery_background_request_validation(self):
+        for request in (
+            {'action':'recovery-stage-start','storage':'nas:../oops','id':'a'*32,'key':None},
+            {'action':'recovery-stage-start','storage':'server','id':'../oops','key':None},
+            {'action':'recovery-stage-start','storage':'server','id':'a'*32,'key':'bad'},
+            {'action':'recovery-stage-start','storage':'server','id':'a'*32,'key':None,'extra':True},
+        ):
+            with self.assertRaises((b.Failure,b.RFFError)):b.rpc(self.e,request)
+        self.assertEqual(b.runs(self.e),[])
+
     def test_recovery_stage_full_tree_and_metadata(self):
         ident,entry=self.recovery_fixture('ab'*32)
         before=b.file_digest(entry/'archive.rff')

@@ -207,3 +207,33 @@ partitions, adapting the target's network and boot configuration, resolving
 runtime databases and services, and reboot acceptance remain subsequent work.
 The `recovery_stage: 1` capability advertises this CLI preparation feature only;
 `bare_metal_restore` remains false. No UI recovery action is introduced yet.
+
+
+## W4.9D — Web recovery preparation
+
+`recovery_jobs: 1` advertises the background recovery API (distinct from the
+previous CLI-only `recovery_stage: 1`). `recovery-stage-start` accepts exactly
+`action`, `storage`, `id` (32-hex archive ID), and `key` (null or a 64-hex RFF
+key). The existing run engine starts an isolated worker, returns a run ID,
+and exposes measured download/hash/inspect/extract progress via `run`. `runs`,
+`run`, and `cancel` retain their existing contract; the key is kept only in the
+private worker key file and is removed when consumed, on cancellation or
+failure. The engine holds its existing lock through preparation. It never
+runs backup retention or writes to the NAS archive during recovery.
+
+RouterForge: select the **destination** VPS in Server Manager, connect the
+existing archive storage in Storage, then open Recovery, select a full RFF
+and Start preparation. The job continues when the tab/browser is closed;
+refresh/reconnect retrieves the same operation. The result reports source and
+target OS versions, archive identity, file count, logical data size, database
+dump count and the private staging path. Encrypted archives request a key;
+older servers show disabled preparation controls and an update instruction.
+The ordinary archive browser also exposes a preparation action for full RFFs.
+
+This is verified isolated extraction, **not deployment**. The UI explicitly
+keeps Restore server disabled; `bare_metal_restore` remains false. No live
+root, network, bootloader, SSH, services or package database are overwritten.
+An OS-version match does not prove a bootable or application-consistent
+recovery. Applying system files, offline deployment, logical database recovery,
+reboot and service acceptance remain W4.9D work. Staged data is retained for
+that work; repeated successful staging consumes additional target space.
