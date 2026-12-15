@@ -1253,7 +1253,7 @@ def rpc(e, req):
         with e.lock(): scheduler(req['enabled'])
         return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'backup_lifecycle':1,'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'backup_lifecycle':1,'recovery_stage':1,'bare_metal_restore':False,'restic_available':bool(e.restic)}
     if action=='scheduler-status': return scheduler_status()
     if action=='retention-preview':
         with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
@@ -1709,15 +1709,20 @@ def rff_entry(engine, ident, storage='server'):
 
 
 @contextlib.contextmanager
-def rff_open(engine,ident,storage):
+def rff_open(engine,ident,storage,progress=None):
     require(isinstance(ident,str) and RFF_ID.fullmatch(ident),'RFF_ID_INVALID')
     remote=remote_rff(engine,storage)
     if not remote:
         yield rff_entry(engine,ident,storage);return
     with tempfile.TemporaryDirectory(prefix='.download-',dir=rff_catalog(engine)) as d:
         work=Path(d);meta=remote_metadata(remote,ident,work);p,alias,base=remote;path=work/'archive.rff'
-        sftp_batch(p,alias,['get '+base+'/'+ident+'/archive.rff '+sftp_quote(path)],timeout=None)
-        require(meta.get('id')==ident and file_digest(path)==(meta.get('bytes'),meta.get('sha256')),'RFF_DOWNLOAD_CHANGED')
+        if progress:
+            require(shutil.disk_usage(work).free>meta['bytes'],'RECOVERY_INSUFFICIENT_SPACE')
+            progress.begin('recovery-download',total_bytes=meta['bytes'],bytes_done=0)
+        with (progress.observe_download(path,meta['bytes']) if progress else contextlib.nullcontext()):
+            sftp_batch(p,alias,['get '+base+'/'+ident+'/archive.rff '+sftp_quote(path)],timeout=None)
+        if progress:progress.begin('recovery-hash',total_bytes=meta['bytes'],bytes_done=0)
+        require(meta.get('id')==ident and file_digest(path,progress=progress)==(meta.get('bytes'),meta.get('sha256')),'RFF_DOWNLOAD_CHANGED')
         yield path,dict(meta,storage=storage)
 
 
@@ -1777,11 +1782,158 @@ def rff_key(a, required):
     return None
 
 
+# W4.9D: verified, isolated recovery preparation. Never apply to a live root.
+def recovery_stream(path, key, consume, phase):
+    import threading
+    errors=[]; results=[]
+    process=subprocess.Popen(['zstd','-q','-d','--memory=16MB','-c'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    def reader():
+        try:
+            with process.stdout as stream:
+                results.append(consume(stream))
+                while stream.read(1024*1024): pass
+        except BaseException as exc: errors.append(exc)
+    worker=threading.Thread(target=reader,daemon=True);worker.start()
+    size=path.stat().st_size
+    progress=RFFProgress(False);progress.phases=['recovery-download','recovery-hash','recovery-inspect','recovery-extract'];progress.begin(phase,total_bytes=size,bytes_done=0)
+    try:
+        with path.open('rb') as raw,process.stdin:
+            src=RFFProgressReader(raw,progress)
+            try: fmt=decode(src,process.stdin,key)
+            except BrokenPipeError:
+                if errors: raise errors[0]
+                raise
+            progress.report(force=True,bytes_done=src.size)
+        worker.join(); require(process.wait()==0,'RECOVERY_ZSTD_FAILED')
+        if errors:raise errors[0]
+        require(len(results)==1,'RECOVERY_STREAM_FAILED')
+        return results[0],fmt
+    finally:
+        rff_stop(process);worker.join()
+
+
+def recovery_scan(stream):
+    import tarfile
+    # The backup uses GNU tar PAX. Inspect every member before starting extraction.
+    # Absolute symlinks are legitimate OS content; nothing may be stored beneath
+    # a symlink/non-directory. Hardlinks must refer to an earlier regular entry.
+    nodes={}; parents=set(); logical=0; allocated=0; manifests={}; inventories={}
+    capture=re.compile(r'payload/var/lib/routerforge-server/backup-engine-capture/[a-f0-9]{32}/(manifest|system-inventory)\.json\Z')
+    with tarfile.open(fileobj=stream,mode='r|') as tar:
+        marker=tar.next()
+        require(marker is not None and marker.name==MARKER and marker.isfile() and marker.size<=65536,'RECOVERY_MARKER_INVALID')
+        meta=json.loads(tar.extractfile(marker).read(65537),object_pairs_hook=unique_pairs)
+        require(isinstance(meta,dict) and set(meta)=={'type','snapshot','time','paths'} and meta.get('type')=='server-direct-backup-v1' and isinstance(meta.get('snapshot'),str) and RFF_SNAPSHOT.fullmatch(meta['snapshot']) and isinstance(meta.get('paths'),list) and '/' in meta['paths'],'RECOVERY_FULL_ARCHIVE_REQUIRED')
+        root=tar.next();require(root is not None and root.name=='payload' and root.isdir(),'RECOVERY_ROOT_INVALID')
+        nodes['payload']='dir'
+        while True:
+            m=tar.next()
+            if m is None:break
+            tar.members.clear()
+            parts=m.name.split('/')
+            require(len(parts)>1 and parts[0]=='payload' and all(p not in ('','.','..') for p in parts),'RECOVERY_PATH_INVALID')
+            require(m.name not in nodes,'RECOVERY_DUPLICATE_PATH')
+            require(len(nodes)<2000000,'RECOVERY_TOO_MANY_ENTRIES')
+            # Directories are traversed before children; explicitly selected mount
+            # paths can have absent parents. A later symlink/non-directory cannot
+            # replace an implied parent.
+            for i in range(1,len(parts)):
+                parent='/'.join(parts[:i]);require(nodes.get(parent,'dir')=='dir','RECOVERY_NON_DIRECTORY_PARENT')
+                if parent not in nodes:parents.add(parent)
+            if m.isdir(): kind='dir'
+            elif m.isreg():
+                kind='file';logical+=m.size
+                stored=sum(n for _,n in m.sparse) if m.sparse is not None else m.size
+                allocated+=((stored+4095)//4096)*4096
+            elif m.issym():kind='symlink'
+            elif m.islnk():
+                kind='file';require(nodes.get(m.linkname)=='file','RECOVERY_HARDLINK_INVALID')
+            elif m.isfifo():kind='fifo'
+            else:raise RFFError('RECOVERY_UNSUPPORTED_SPECIAL_FILE')
+            require(kind=='dir' or m.name not in parents,'RECOVERY_NON_DIRECTORY_PARENT')
+            nodes[m.name]=kind;parents.discard(m.name)
+            match=capture.fullmatch(m.name)
+            if match:
+                require(m.isreg() and m.size<=32*1024*1024,'RECOVERY_INVENTORY_INVALID')
+                data=json.loads(tar.extractfile(m).read(m.size),object_pairs_hook=unique_pairs)
+                require(isinstance(data,dict),'RECOVERY_INVENTORY_INVALID')
+                (manifests if match[1]=='manifest' else inventories)[m.name.rsplit('/',1)[0]]=data
+        # Accept exactly one full capture manifest and its associated inventory.
+        full=[(name,m) for name,m in manifests.items() if isinstance(m.get('scope'),dict) and m['scope'].get('mode')=='full']
+        require(len(full)==1 and full[0][0] in inventories,'RECOVERY_FULL_INVENTORY_REQUIRED')
+        name,manifest=full[0]; inventory=inventories[name]
+        require(set(manifest['scope'].get('sources',[]))<=set(meta['paths']),'RECOVERY_SCOPE_MISMATCH')
+        require(all(nodes.get('payload/'+x)=='dir' for x in ('etc','usr','var')),'RECOVERY_OS_TREE_INCOMPLETE')
+        return {'snapshot':meta,'manifest_path':name[8:]+'/manifest.json','source_os':recovery_os(inventory.get('os_release','')),'source_host':inventory.get('host',''), 'entries':len(nodes),'logical_bytes':logical,'estimated_data_bytes':allocated,'database_dumps':len(manifest.get('databases',[])), 'sources':manifest['scope']['sources'],'atomic_snapshot':False}
+
+
+def recovery_os(text):
+    require(isinstance(text,str),'RECOVERY_OS_INVALID')
+    result={}
+    for line in text.splitlines():
+        k,sep,v=line.partition('=')
+        if sep and k in ('ID','VERSION_ID','VERSION_CODENAME'):result[k]=v.strip('"\'')
+    require(bool(result.get('ID')) and bool(result.get('VERSION_ID')),'RECOVERY_OS_INVALID')
+    return result
+
+
+def recovery_prepare(engine, ident, storage, key, extract=False):
+    require(rff_storage_valid(storage),'RFF_STORAGE_INVALID')
+    rff_dependencies()
+    # Use the existing read-only NAS download path. The source archive is never
+    # modified. Hold the engine lock so rotation cannot delete the selected copy.
+    progress=RFFProgress(False);progress.phases=['recovery-download','recovery-hash','recovery-inspect','recovery-extract']
+    print('PHASE: RECOVERY SOURCE / '+ident,flush=True)
+    with engine.lock(),rff_open(engine,ident,storage,progress=progress) as (source,meta):
+        parent=private_dir(engine.restores)
+        work=Path(tempfile.mkdtemp(prefix='rff-recovery-',dir=parent));keep=False
+        try:
+            # A local/mounted repository is externally writable; validate a private
+            # compressed copy. Managed SFTP rff_open already supplies a private copy.
+            if remote_rff(engine,storage):path=source
+            else:
+                require(shutil.disk_usage(work).free>meta['bytes'],'RECOVERY_INSUFFICIENT_SPACE')
+                path=work/'source.rff'
+                with source.open('rb') as src,path.open('xb') as dst:shutil.copyfileobj(src,dst,1024*1024)
+            if not remote_rff(engine,storage):
+                progress.begin('recovery-hash',total_bytes=meta['bytes'],bytes_done=0)
+                require(file_digest(path,progress=progress)==(meta['bytes'],meta['sha256']),'RECOVERY_ARCHIVE_HASH_MISMATCH')
+            print('PHASE: RECOVERY INSPECT',flush=True)
+            plan,fmt=recovery_stream(path,key,recovery_scan,'recovery-inspect')
+            require(plan['snapshot']==meta['snapshot'],'RECOVERY_CATALOG_MISMATCH')
+            target=recovery_os(Path('/etc/os-release').read_text())
+            same_os=all(plan['source_os'].get(k)==target.get(k) for k in ('ID','VERSION_ID'))
+            plan.update(archive=ident,storage=storage,archive_sha256=meta['sha256'],format=fmt,target_os=target,os_compatible=same_os,live_apply=False,stage=None)
+            # Logical file bytes and a per-entry allocation allowance. Actual
+            # available space is also reported; no decompressed tar spool is used.
+            plan['required_stage_bytes']=plan['estimated_data_bytes']+plan['entries']*4096
+            plan['available_bytes']=shutil.disk_usage(work).free
+            if extract:
+                require(plan['available_bytes']>plan['required_stage_bytes'],'RECOVERY_INSUFFICIENT_SPACE')
+                dest=work/'root';dest.mkdir(mode=0o700)
+                print('PHASE: RECOVERY EXTRACT / '+str(dest),flush=True)
+                def unpack(stream):
+                    env=dict(os.environ);env.pop('TAR_OPTIONS',None)
+                    subprocess.run(['tar','-x','-f','-','-C',str(dest),'--strip-components=1','--numeric-owner','--same-owner','--same-permissions','--acls','--xattrs','--xattrs-include=*','--delay-directory-restore'],stdin=stream,env=env,check=True)
+                    return True
+                ok,extracted_fmt=recovery_stream(path,key,unpack,'recovery-extract')
+                require(ok and extracted_fmt==fmt,'RECOVERY_EXTRACT_FAILED')
+                plan['stage']=str(dest)
+                if path.parent==work:path.unlink()
+                atomic_json(work/'recovery.json',plan);keep=True
+            print('PHASE: RECOVERY PREPARED / '+('STAGED' if extract else 'INSPECTED'),flush=True)
+            return plan
+        finally:
+            if not keep:shutil.rmtree(work)
+
+
 def rff_parser(sub):
     a=sub.add_parser('portable-export'); a.add_argument('profile'); a.add_argument('snapshot'); a.add_argument('--compression',choices=tuple(PROFILES),default='balanced'); a.add_argument('--unencrypted',action='store_true'); a.add_argument('--key-file',type=Path)
     a=sub.add_parser('portable-import'); a.add_argument('file',help='Use - for binary stdin'); a.add_argument('--key-file',type=Path)
     a=sub.add_parser('portable-download'); a.add_argument('id')
     sub.add_parser('portable-list'); sub.add_parser('portable-stream')
+    for command in ('recovery-inspect','recovery-stage'):
+        a=sub.add_parser(command); a.add_argument('id');a.add_argument('--storage',default='server');a.add_argument('--key-file',type=Path)
     for command in ('portable-export','portable-import','portable-download','portable-list'):
         sub.choices[command].add_argument('--storage',default='server',help='server or nas:<registered profile>')
 
@@ -1798,6 +1950,8 @@ def rff_dispatch(engine,a):
         print(json.dumps(result,ensure_ascii=False))
     elif a.command=='portable-download': rff_download(engine,a.id,sys.stdout.buffer,a.storage)
     elif a.command=='portable-list': print(json.dumps(rff_list(engine,a.storage),ensure_ascii=False))
+    elif a.command in ('recovery-inspect','recovery-stage'):
+        output(recovery_prepare(engine,a.id,a.storage,rff_key(a,False),a.command=='recovery-stage'))
     elif a.command=='portable-stream':
         def stop(signum,frame): raise Cancelled('RFF_CANCELLED')
         signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGHUP,stop)

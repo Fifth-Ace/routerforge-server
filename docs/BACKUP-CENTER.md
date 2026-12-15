@@ -164,3 +164,46 @@ continue to emit their original phase log messages without the new counters.
 - `profile-check` tests RFF storage access and the ability to create and remove a private probe directory. `profile-enable` pauses/resumes backup tasks linked to a profile without removing the stored credentials or archives. `profile-label` changes the display name for any profile. `profile-remove` disconnects managed RFF SFTP profiles only when no task references remain; it removes local connection metadata, not files on the NAS. Other backend-specific endpoint/credential edits and detach are not yet implemented.
 - `task-enable` controls both scheduled and manual starts. `task-delete` removes the task definition only, retaining historical runs, archive ownership/rotation metadata and existing copies. The scheduler skips paused tasks and paused storage. Lifecycle mutations use the existing engine lock and reject queued/running work.
 - RouterForge uses one server navigation strip; the selected server, section, backup sub-section and archive storage are represented in the URL. No credentials or shell contents are stored in navigation state. Browser reload can reopen the selected tool; a live terminal/file session itself is not resumed across reload.
+
+## W4.9D — verified recovery preparation (DEV CLI)
+
+From the fresh target VPS, install the current RFS DEV version, install `zstd`
+(and `python3-cryptography` for encrypted archives), and attach the existing NAS
+catalogue as a direct RFF profile without initialization. Select the exact
+archive ID from `rfs backup portable-list --storage nas:DSNAS`.
+
+```sh
+rfs backup recovery-inspect ARCHIVE_ID --storage nas:DSNAS
+rfs backup recovery-stage ARCHIVE_ID --storage nas:DSNAS
+```
+
+Use `--storage server` for a registered local archive or a different registered
+NAS profile as appropriate. For encrypted archives use `--key-file` with a
+root-owned private 64-hex-character key file. No key is required for unencrypted
+archives. `recovery-inspect` only reports the authenticated archive metadata,
+full-capture inventory, data size and target OS compatibility. `recovery-stage`
+performs the same inspection then extracts to a newly created private recovery
+folder inside the backup engine's `restores` directory. The report
+`recovery.json` is written beside the staged `root` only after extraction succeeds.
+The commands use the existing RFF record validation and the catalogue SHA-256;
+for managed SFTP the archive is downloaded into private local temporary storage.
+Existing source archives are not changed. The operation reads the RFF twice
+(inspect then extract), with no full uncompressed tar spool. It uses GNU tar
+with numeric ownership, permissions, ACLs, xattrs and sparse-file support.
+The top-level payload directory's own metadata is not applied to the live root.
+The source full-capture manifest and OS inventory are required; non-full archives,
+unsafe member paths, hardlinks outside earlier regular entries, member paths
+under symlinks, and unsupported special files are rejected. The stage must not
+be used as a running chroot until reviewed. A failed operation does not publish a
+successful stage report. A hard interruption may require later removal of its
+private temporary directory. CLI progress uses measured archive-byte counts;
+NAS credentials and archive keys are not emitted.
+
+This is **preparation, not OS deployment**. It does not modify the live root,
+network, accounts, bootloader, services, package database, or RFS management
+configuration. The report explicitly records OS compatibility; staging is
+permitted even on a different Ubuntu version. Applying a staged tree, mapping
+partitions, adapting the target's network and boot configuration, resolving
+runtime databases and services, and reboot acceptance remain subsequent work.
+The `recovery_stage: 1` capability advertises this CLI preparation feature only;
+`bare_metal_restore` remains false. No UI recovery action is introduced yet.

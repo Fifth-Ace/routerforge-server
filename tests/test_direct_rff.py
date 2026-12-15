@@ -287,4 +287,92 @@ class DirectRFF(unittest.TestCase):
         plan={'sources':['/'],'excludes':[str(p) for p in Path('/').iterdir()]}
         b.direct_pack(plan,work,out,'fast',None);self.assertEqual(b.rff_verify(io.BytesIO(out.getvalue()),io.BytesIO(),work,None)['snapshot'],meta)
 
+    def recovery_fixture(self, key=None, unsafe=None):
+        stage=self.root/'recovery-fixture';stage.mkdir();payload=stage/'payload'
+        capture=payload/'var/lib/routerforge-server/backup-engine-capture'/('a'*32)
+        capture.mkdir(parents=True)
+        (payload/'etc').mkdir();(payload/'usr').mkdir();(payload/'usr/bin').mkdir()
+        (payload/'bin').symlink_to('usr/bin');(payload/'etc/absolute-link').symlink_to('/usr/bin')
+        data=payload/'etc/app.conf';data.write_bytes(b'configuration\n');data.chmod(0o640)
+        os.link(data,payload/'etc/second.conf')
+        os.setxattr(data,'user.rff-test',b'preserved')
+        sparse=payload/'var/sparse';sparse.touch()
+        with sparse.open('r+b') as f:f.seek(8*1024*1024);f.write(b'end')
+        meta={'type':'server-direct-backup-v1','snapshot':'b'*64,'time':'now','paths':['/','/'+str(capture.relative_to(payload))]}
+        (stage/b.MARKER).write_text(json.dumps(meta))
+        (capture/'manifest.json').write_text(json.dumps({'scope':{'mode':'full','sources':['/']},'databases':[]}))
+        (capture/'system-inventory.json').write_text(json.dumps({'host':'fixture-source','os_release':'ID=ubuntu\nVERSION_ID="24.04"\n'}))
+        tarpath=self.root/'fixture.tar'
+        subprocess.run(['tar','--format=pax','--numeric-owner','--acls','--xattrs','--sparse','-C',str(stage),'-cf',str(tarpath),b.MARKER,'payload'],check=True)
+        if unsafe:
+            with tarfile.open(tarpath,'a') as f:
+                m=tarfile.TarInfo(unsafe);m.size=3;f.addfile(m,io.BytesIO(b'bad'))
+        ident='c'*32;entry=self.repo/ident;entry.mkdir()
+        packed=subprocess.run(['zstd','-q','-c',str(tarpath)],capture_output=True,check=True).stdout
+        with (entry/'archive.rff').open('wb') as out:b.encode(io.BytesIO(packed),out,'fast',key,encrypted=key is not None)
+        size,digest=b.file_digest(entry/'archive.rff')
+        (entry/'metadata.json').write_text(json.dumps({'id':ident,'bytes':size,'sha256':digest,'snapshot':meta,'format':{'version':2,'encrypted':key is not None,'profile':'fast'}}))
+        return ident,entry
+
+    def test_recovery_stage_full_tree_and_metadata(self):
+        ident,entry=self.recovery_fixture('ab'*32)
+        before=b.file_digest(entry/'archive.rff')
+        with contextlib.redirect_stdout(io.StringIO()):
+            plan=b.recovery_prepare(self.e,ident,self.storage,'ab'*32)
+            self.assertIsNone(plan['stage']);self.assertFalse(plan['live_apply'])
+            result=b.recovery_prepare(self.e,ident,self.storage,'ab'*32,True)
+        dest=Path(result['stage']);self.assertEqual(result['source_os']['VERSION_ID'],'24.04')
+        self.assertEqual((dest/'etc/app.conf').read_bytes(),b'configuration\n')
+        self.assertEqual((dest/'etc/app.conf').stat().st_mode&0o777,0o640)
+        self.assertEqual(os.getxattr(dest/'etc/app.conf','user.rff-test'),b'preserved')
+        self.assertEqual((dest/'etc/app.conf').stat().st_ino,(dest/'etc/second.conf').stat().st_ino)
+        self.assertEqual(os.readlink(dest/'bin'),'usr/bin')
+        self.assertEqual(os.readlink(dest/'etc/absolute-link'),'/usr/bin')
+        self.assertEqual((dest/'var/sparse').stat().st_size,8*1024*1024+3)
+        self.assertLess((dest/'var/sparse').stat().st_blocks*512,1024*1024)
+        self.assertEqual(json.loads((dest.parent/'recovery.json').read_text())['archive'],ident)
+        self.assertEqual(b.file_digest(entry/'archive.rff'),before)
+        self.assertFalse((dest.parent/'source.rff').exists())
+
+    def test_recovery_unencrypted_full_archive(self):
+        ident,entry=self.recovery_fixture()
+        with contextlib.redirect_stdout(io.StringIO()):
+            plan=b.recovery_prepare(self.e,ident,self.storage,None,True)
+        self.assertFalse(plan['format']['encrypted']);self.assertFalse(plan['live_apply'])
+        self.assertTrue((Path(plan['stage'])/'etc/app.conf').is_file())
+        self.assertEqual(plan['os_compatible'],plan['target_os'].get('ID')=='ubuntu' and plan['target_os'].get('VERSION_ID')=='24.04')
+
+    def test_recovery_remote_read_only(self):
+        import shlex
+        ident,entry=self.recovery_fixture(); commands=[]
+        def batch(p,alias,lines,timeout=25):
+            commands.extend(lines)
+            for line in lines:
+                op,source,dest=shlex.split(line);self.assertEqual(op,'get')
+                shutil.copyfile(source,dest)
+            return []
+        before=b.file_digest(entry/'archive.rff')
+        with contextlib.redirect_stdout(io.StringIO()),patch.object(b,'remote_rff',return_value=(self.root,'fixture',str(self.repo))),patch.object(b,'sftp_batch',side_effect=batch):
+            plan=b.recovery_prepare(self.e,ident,'nas:fixture',None,True)
+        self.assertEqual(len(commands),2);self.assertTrue(all(x.startswith('get ') for x in commands))
+        self.assertEqual(b.file_digest(entry/'archive.rff'),before)
+        self.assertTrue((Path(plan['stage'])/'etc/app.conf').is_file())
+        self.assertFalse(any(b.rff_catalog(self.e).glob('.download-*')))
+
+    def test_recovery_rejects_symlink_traversal(self):
+        ident,entry=self.recovery_fixture(unsafe='payload/bin/escape')
+        with contextlib.redirect_stdout(io.StringIO()),self.assertRaisesRegex(b.RFFError,'RECOVERY_NON_DIRECTORY_PARENT'):
+            b.recovery_prepare(self.e,ident,self.storage,None,True)
+        self.assertFalse(list(self.e.restores.iterdir()))
+
+    def test_recovery_rejects_wrong_key_and_changed_archive(self):
+        ident,entry=self.recovery_fixture('ab'*32)
+        with contextlib.redirect_stdout(io.StringIO()),self.assertRaisesRegex(b.RFFError,'RFF_KEY_OR_INTEGRITY_FAILED'):
+            b.recovery_prepare(self.e,ident,self.storage,'cd'*32,True)
+        self.assertFalse(list(self.e.restores.iterdir()))
+        with (entry/'archive.rff').open('ab') as out:out.write(b'changed')
+        with contextlib.redirect_stdout(io.StringIO()),self.assertRaisesRegex(b.RFFError,'RECOVERY_ARCHIVE_HASH_MISMATCH'):
+            b.recovery_prepare(self.e,ident,self.storage,'ab'*32,True)
+        self.assertFalse(list(self.e.restores.iterdir()))
+
 if __name__=='__main__':unittest.main()
