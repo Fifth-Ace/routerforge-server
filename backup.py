@@ -3079,9 +3079,10 @@ def env_layer_tar(source,output):
     return counters
 
 
-def env_image_archive(recipe,output):
+def env_image_archive(recipe,output,tag):
     import tarfile
     import io
+    need(isinstance(tag,str) and re.fullmatch(r'routerforge-recovery:[a-f0-9]{32}',tag),'DEPLOY_CONTAINER_REBUILT_TAG_INVALID')
     config,layers=recipe
     config=dict(config);config.pop('parent',None);config.pop('Parent',None)
     history=config.get('history')
@@ -3105,23 +3106,43 @@ def env_image_archive(recipe,output):
         raw=json.dumps(config,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode('utf-8')
         digest=hashlib.sha256(raw).hexdigest();name=digest+'.json'
         add_bytes(outer,name,raw)
-        # Unnamed archive avoids overwriting any target registry tag.
-        add_bytes(outer,'manifest.json',json.dumps([{'Config':name,'RepoTags':None,'Layers':names}],separators=(',',':')).encode())
+        # A unique recovery tag is independent of the daemon image store's ID semantics.
+        add_bytes(outer,'manifest.json',json.dumps([{'Config':name,'RepoTags':[tag],'Layers':names}],separators=(',',':')).encode())
+    total['diff_ids']=diffs
     return 'sha256:'+digest,total
+
+
+def env_load_rebuilt_image(recipe,archive,docker):
+    # Classic Docker returns the config digest as Id; the containerd store
+    # can return a manifest digest instead. Do not look up a config digest as
+    # an image reference. Load under an unused, private recovery tag and
+    # verify the actual image's complete ordered uncompressed layer digests.
+    tag='routerforge-recovery:'+uuid.uuid4().hex
+    existing=docker('image','ls','--format','{{.Repository}}:{{.Tag}}',capture=True,timeout=30).splitlines()
+    need(tag not in existing,'DEPLOY_CONTAINER_REBUILT_TAG_EXISTS')
+    config_digest,stats=env_image_archive(recipe,archive,tag)
+    expected=stats.pop('diff_ids')
+    print('DEPLOY / REBUILD IMAGE / layers='+str(len(expected))+' / whiteouts='+str(stats['whiteouts']),flush=True)
+    docker('image','load','-i',str(archive),capture=True,timeout=3600)
+    try:
+        result=json.loads(docker('image','inspect','--format','{{json .}}',tag,capture=True,timeout=30))
+    except (ValueError,TypeError):raise Failure('DEPLOY_CONTAINER_REBUILT_IMAGE_VERIFY_FAILED') from None
+    need(isinstance(result,dict),'DEPLOY_CONTAINER_REBUILT_IMAGE_VERIFY_FAILED')
+    actual=result.get('Id');fs=result.get('RootFS');tags=result.get('RepoTags')
+    need(isinstance(actual,str) and ENV_IMAGE_ID.fullmatch(actual) and isinstance(tags,list) and tag in tags,'DEPLOY_CONTAINER_REBUILT_IMAGE_VERIFY_FAILED')
+    need(isinstance(fs,dict) and fs.get('Type')=='layers' and fs.get('Layers')==expected,'DEPLOY_CONTAINER_REBUILT_LAYER_DIGEST_MISMATCH')
+    need(result.get('Os')==recipe[0].get('os') and result.get('Architecture')==recipe[0].get('architecture'),'DEPLOY_CONTAINER_REBUILT_PLATFORM_MISMATCH')
+    # Keep the new tag for reference and later recovery diagnostics. It does
+    # not replace a source tag. The container is created using the daemon ID.
+    stats.update(config_digest=config_digest,image_tag=tag)
+    print('DEPLOY / REBUILT IMAGE VERIFIED / daemon='+actual+' / config='+config_digest,flush=True)
+    return actual,stats
 
 
 def env_restore_overlay_image(root,ident,image_id,docker):
     recipe=env_overlay_recipe(root,ident,image_id)
     with tempfile.TemporaryDirectory(prefix='.rfs-image-',dir=root.parent) as tmp:
-        archive=Path(tmp)/'image.tar'
-        rebuilt,stats=env_image_archive(recipe,archive)
-        print('DEPLOY / REBUILD IMAGE / layers='+str(len(recipe[1]))+' / whiteouts='+str(stats['whiteouts']),flush=True)
-        # Docker must validate every generated DiffID on load. The old daemon
-        # storage is never copied, and no archived executable is run here.
-        docker('image','load','-i',str(archive),capture=True,timeout=3600)
-        found=docker('image','inspect','--format','{{.Id}}',rebuilt,capture=True,timeout=30).strip()
-        need(found==rebuilt,'DEPLOY_CONTAINER_REBUILT_IMAGE_VERIFY_FAILED')
-        return rebuilt,stats
+        return env_load_rebuilt_image(recipe,Path(tmp)/'image.tar',docker)
 
 
 # W4.16C: application configuration recovery. The target operating system,

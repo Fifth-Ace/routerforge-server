@@ -73,12 +73,41 @@ class LayersAndSettings(unittest.TestCase):
         _,_,_,upper=self.staged_image();os.setxattr(upper,'user.overlay.redirect',b'/old')
         with self.assertRaisesRegex(b.Failure,'DEPLOY_CONTAINER_OVERLAY_METADATA_UNSUPPORTED'):b.env_layer_tar(upper,self.base/'bad.tar')
     def test_archive_config_and_diffids_match_generated_tar_bytes(self):
-        ident,image,lower,upper=self.staged_image();path=self.base/'image.tar';rebuilt,report=b.env_image_archive(b.env_overlay_recipe(self.root,ident,image),path)
+        ident,image,lower,upper=self.staged_image();path=self.base/'image.tar';tag='routerforge-recovery:'+'a'*32;rebuilt,report=b.env_image_archive(b.env_overlay_recipe(self.root,ident,image),path,tag)
         self.assertNotEqual(rebuilt,image);self.assertGreater(report['entries'],0)
         with tarfile.open(path) as t:
             manifest=json.load(t.extractfile('manifest.json'))[0];raw=t.extractfile(manifest['Config']).read();cfg=json.loads(raw)
-            self.assertEqual('sha256:'+hashlib.sha256(raw).hexdigest(),rebuilt);self.assertEqual(len(cfg['rootfs']['diff_ids']),2);self.assertIsNone(manifest['RepoTags'])
+            self.assertEqual('sha256:'+hashlib.sha256(raw).hexdigest(),rebuilt);self.assertEqual(len(cfg['rootfs']['diff_ids']),2);self.assertEqual(manifest['RepoTags'],[tag]);self.assertEqual(report['diff_ids'],cfg['rootfs']['diff_ids'])
             for digest,name in zip(cfg['rootfs']['diff_ids'],manifest['Layers']):self.assertEqual(digest,'sha256:'+hashlib.sha256(t.extractfile(name).read()).hexdigest())
+    def test_load_identity_classic_and_containerd(self):
+        ident,image,lower,upper=self.staged_image();recipe=b.env_overlay_recipe(self.root,ident,image)
+        for containerd in (False,True):
+            record={}
+            def docker(*a,**kw):
+                if a[:2]==('image','ls'):return ''
+                if a[:2]==('image','load'):
+                    with tarfile.open(a[3]) as t:
+                        m=json.load(t.extractfile('manifest.json'))[0];raw=t.extractfile(m['Config']).read();cfg=json.loads(raw)
+                        record.update(tag=m['RepoTags'][0],digest='sha256:'+hashlib.sha256(raw).hexdigest(),layers=cfg['rootfs']['diff_ids'])
+                    return 'Loaded image'
+                if a[:2]==('image','inspect'):
+                    self.assertEqual(a[-1],record['tag']);actual='sha256:'+'9'*64 if containerd else record['digest']
+                    return json.dumps({'Id':actual,'RootFS':{'Type':'layers','Layers':record['layers']},'RepoTags':[record['tag']],'Os':'linux','Architecture':arch()})
+                self.fail(str(a))
+            actual,report=b.env_load_rebuilt_image(recipe,self.base/'identity.tar',docker)
+            self.assertEqual(actual,'sha256:'+'9'*64 if containerd else record['digest']);self.assertEqual(report['config_digest'],record['digest']);self.assertEqual(report['image_tag'],record['tag'])
+    def test_load_rejects_mismatched_layers_and_existing_tag(self):
+        ident,image,lower,upper=self.staged_image();recipe=b.env_overlay_recipe(self.root,ident,image)
+        tag='routerforge-recovery:'+'a'*32
+        def collision(*a,**kw):self.assertEqual(a[:2],('image','ls'));return tag+'\n'
+        with patch.object(b.uuid,'uuid4',return_value=uuid.UUID(hex='a'*32)):
+            with self.assertRaisesRegex(b.Failure,'REBUILT_TAG_EXISTS'):b.env_load_rebuilt_image(recipe,self.base/'identity.tar',collision)
+        def docker(*a,**kw):
+            if a[:2]==('image','ls'):return ''
+            if a[:2]==('image','load'):return 'Loaded image'
+            if a[:2]==('image','inspect'):return json.dumps({'Id':'sha256:'+'9'*64,'RootFS':{'Type':'layers','Layers':['sha256:'+'0'*64]},'RepoTags':[a[-1]],'Os':'linux','Architecture':arch()})
+            self.fail(str(a))
+        with self.assertRaisesRegex(b.Failure,'REBUILT_LAYER_DIGEST_MISMATCH'):b.env_load_rebuilt_image(recipe,self.base/'identity.tar',docker)
     def test_rebuilt_image_selected_before_container_create(self):
         ident,image,lower,upper=self.staged_image();item=self.item('container');calls=[]
         def call(a,**kw):
@@ -182,9 +211,11 @@ class RealDocker(unittest.TestCase):
             subprocess.run(['tar','-xf',str(tar),'-C',str(lower)],check=True);tar.unlink()
             (lower/'rfs-remove').write_text('gone');(lower/'rfs-opaque').mkdir();(lower/'rfs-opaque/old').write_text('gone')
             (upper/'rfs-new').write_text('recovered');os.mknod(upper/'rfs-remove',stat.S_IFCHR,os.makedev(0,0));(upper/'rfs-opaque').mkdir();os.setxattr(upper/'rfs-opaque','user.overlay.opaque',b'y');(upper/'rfs-opaque/new').write_text('new')
-            path=p/'rebuilt.tar';rebuilt,report=b.env_image_archive((fake_image_config(),[lower,upper]),path);self.assertEqual(report['whiteouts'],2)
-            run('image','load','-i',str(path));self.addCleanup(lambda:subprocess.run(['docker','image','rm',rebuilt],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False))
-            self.assertEqual(run('image','inspect','--format','{{.Id}}',rebuilt),rebuilt)
+            path=p/'rebuilt.tar'
+            rebuilt,report=b.env_load_rebuilt_image((fake_image_config(),[lower,upper]),path,lambda *a,**kw:run(*a));self.assertEqual(report['whiteouts'],2)
+            self.addCleanup(lambda:subprocess.run(['docker','--host','unix:///var/run/docker.sock','image','rm',report['image_tag']],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False))
+            self.assertEqual(run('image','inspect','--format','{{.Id}}',report['image_tag']),rebuilt)
+            self.assertRegex(report['config_digest'],r'^sha256:[a-f0-9]{64}$')
             run('run','--rm','--entrypoint','/bin/sh',rebuilt,'-ec','test ! -e /rfs-remove; test ! -e /rfs-opaque/old; test "$(cat /rfs-new)" = recovered; test "$(cat /rfs-opaque/new)" = new')
 
 if __name__=='__main__':unittest.main()
