@@ -67,7 +67,7 @@ class Config(unittest.TestCase):
                 self.assertEqual(cli.call_args_list[1].args[0],'--install-cert')
                 self.assertIn('--reloadcmd',cli.call_args_list[1].args);timer.assert_called_once()
             self.assertTrue(h.managed_acme(s))
-            with patch.object(h,'acme_command') as cli,patch.object(h,'local_health'):
+            with patch.object(h,'acme_command') as cli,patch.object(h,'local_health'),patch.object(h,'verify_http01'):
                 h.renew(s);cli.assert_called_once_with('--renew','-d','8.8.8.8','--ecc',allow_skip=True)
                 cli.reset_mock();h.renew(dict(s,cert='/etc/letsencrypt/live/old/fullchain.pem',key='/etc/letsencrypt/live/old/privkey.pem'));cli.assert_not_called()
     def test_domain_and_old_certificate_paths(self):
@@ -100,20 +100,72 @@ class Config(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'ACME_RENEWAL_UNIT_CONFLICT'):h.install_renewal()
             self.assertEqual(path.read_text(),'foreign unit')
 
+    def test_public_webroot_modes_and_private_parent(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); private=root/'private';private.mkdir(mode=0o700)
+            public=root/'www';public.mkdir(mode=0o755)
+            old_mask=os.umask(0o077)
+            try:
+                with patch.object(h,'WEBROOT',public/'routerforge-acme'):
+                    path=h.prepare_webroot()
+                    for p in (h.WEBROOT,path.parent,path):self.assertEqual(p.stat().st_mode&0o777,0o755)
+                    self.assertEqual(private.stat().st_mode&0o777,0o700)
+                    h.prepare_webroot() # idempotent
+            finally:os.umask(old_mask)
+            with patch.object(h,'WEBROOT',public/'linked'):
+                h.WEBROOT.symlink_to(private,target_is_directory=True)
+                with self.assertRaisesRegex(ValueError,'ACME_WEBROOT_SYMLINK'):h.prepare_webroot()
+            self.assertEqual(private.stat().st_mode&0o777,0o700)
+
+    def test_preflight_failure_stops_ca_and_rolls_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);conf=root/'routerforge-api.conf';state=root/'state';state.mkdir(mode=0o700)
+            old=h.MARKER.encode()+b'# prior\n';conf.write_bytes(old)
+            with patch.object(h,'CONFIG',conf),patch.object(h,'STATE',state),patch.object(h,'WEBROOT',root/'public'),patch.object(h,'ensure_dependencies'),patch.object(h,'run'),patch.object(h,'nginx_reload'),patch.object(h,'verify_http01',side_effect=ValueError('ACME_HTTP01_LOCAL_FAILED')),patch.object(h,'issue') as issue:
+                s=h.certificate_settings('8.8.8.8',2233,True)
+                with self.assertRaisesRegex(ValueError,'ACME_HTTP01_LOCAL_FAILED'):h.configure(s,obtain=True)
+                issue.assert_not_called();self.assertEqual(conf.read_bytes(),old);self.assertFalse((state/'settings.json').exists())
+
+    def test_migrate_saved_webroot_without_reissue(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(h,'STATE',Path(d)):
+            s=h.certificate_settings('8.8.8.8',2233,True)
+            directory=h.acme_home()/'8.8.8.8_ecc';directory.mkdir(parents=True,mode=0o700)
+            conf=directory/'8.8.8.8.conf'
+            original=b"Le_Domain='8.8.8.8'\nLe_Webroot='/var/lib/routerforge-server/acme'\nLe_NextRenewTime='123'\n"
+            conf.write_bytes(original);conf.chmod(0o600)
+            h.migrate_acme_webroot(s)
+            expected=original.replace(b'/var/lib/routerforge-server/acme',b'/var/www/routerforge-acme')
+            self.assertEqual(conf.read_bytes(),expected);h.migrate_acme_webroot(s);self.assertEqual(conf.read_bytes(),expected)
+            with patch.object(h,'verify_http01') as probe,patch.object(h,'acme_command') as cli,patch.object(h,'local_health'):
+                h.renew(s);probe.assert_called_once_with(s);cli.assert_called_once_with('--renew','-d','8.8.8.8','--ecc',allow_skip=True)
+            legacy=dict(s,cert='/etc/letsencrypt/live/old/fullchain.pem',key='/etc/letsencrypt/live/old/privkey.pem')
+            self.assertIn('root /var/lib/routerforge-server/acme;',h.render(legacy,challenge_only=True))
+            self.assertIn('root /var/www/routerforge-acme;',h.render(s,challenge_only=True))
+
 class RealTLS(unittest.TestCase):
     def test_http01_webroot(self):
-        if not shutil.which('nginx'):
-            if os.environ.get('RFS_REQUIRE_HTTPS')=='1':self.fail('nginx required')
-            self.skipTest('nginx unavailable')
+        if not shutil.which('nginx') or os.geteuid()!=0:
+            if os.environ.get('RFS_REQUIRE_HTTPS')=='1':self.fail('root and nginx required')
+            self.skipTest('root/nginx unavailable')
         with tempfile.TemporaryDirectory(prefix='rfs-acme-http01-') as d:
             root=Path(d);root.chmod(0o755)
-            web=root/'web';challenge=web/'.well-known'/'acme-challenge';challenge.mkdir(parents=True,mode=0o755)
-            (challenge/'fixture-token').write_text('fixture-key-authorization');(challenge/'fixture-token').chmod(0o644)
+            private=root/'routerforge-server';private.mkdir(mode=0o700)
+            oldweb=private/'acme';public=root/'www';public.mkdir(mode=0o755);web=public/'routerforge-acme'
+            # Reproduce the actual deployment: unprivileged www-data workers,
+            # a root-only RFS parent, and a restrictive renewal umask.
+            mask=os.umask(0o077)
+            try:
+                for w in (oldweb,web):
+                    with patch.object(h,'WEBROOT',w):h.prepare_webroot()
+            finally:os.umask(mask)
             with socket.socket() as reserve:reserve.bind(('127.0.0.1',0));port=reserve.getsockname()[1]
             s=h.certificate_settings('8.8.8.8',2233,True)
-            with patch.object(h,'WEBROOT',web):fragment=h.render(s,challenge_only=True).replace('listen 80;',f'listen 127.0.0.1:{port};')
+            bad=h.certificate_settings('9.9.9.9',2233,True)
+            fragments=[]
+            for w,settings in ((oldweb,bad),(web,s)):
+                with patch.object(h,'WEBROOT',w):fragments.append(h.render(settings,challenge_only=True).replace('listen 80;',f'listen 127.0.0.1:{port};'))
             config=root/'nginx.conf'
-            config.write_text('pid '+str(root/'nginx.pid')+';\nerror_log '+str(root/'error.log')+';\nevents {}\nhttp {\n client_body_temp_path '+str(root/'body')+';\n proxy_temp_path '+str(root/'proxy')+';\n fastcgi_temp_path '+str(root/'fastcgi')+';\n uwsgi_temp_path '+str(root/'uwsgi')+';\n scgi_temp_path '+str(root/'scgi')+';\n'+fragment+'\n}\n')
+            config.write_text('user www-data;\npid '+str(root/'nginx.pid')+';\nerror_log '+str(root/'error.log')+';\nevents {}\nhttp {\n client_body_temp_path '+str(root/'body')+';\n proxy_temp_path '+str(root/'proxy')+';\n fastcgi_temp_path '+str(root/'fastcgi')+';\n uwsgi_temp_path '+str(root/'uwsgi')+';\n scgi_temp_path '+str(root/'scgi')+';\n'+'\n'.join(fragments)+'\n}\n')
             cmd=['nginx','-p',d+'/', '-c',str(config)]
             subprocess.run(cmd+['-t'],check=True,capture_output=True)
             proc=subprocess.Popen(cmd+['-g','daemon off;'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
@@ -123,9 +175,18 @@ class RealTLS(unittest.TestCase):
                         with socket.create_connection(('127.0.0.1',port),timeout=.2):break
                     except OSError:time.sleep(.1)
                 else:self.fail('nginx did not start')
+                with patch.object(h,'WEBROOT',oldweb):
+                    with self.assertRaisesRegex(ValueError,'HTTP 404'):h.verify_http01(bad,port,attempts=1)
+                    self.assertEqual(list((oldweb/'.well-known'/'acme-challenge').iterdir()),[])
+                self.assertIn('Permission denied',(root/'error.log').read_text())
+                with patch.object(h,'WEBROOT',web):
+                    mask=os.umask(0o077)
+                    try:h.verify_http01(s,port,attempts=3)
+                    finally:os.umask(mask)
+                    self.assertEqual(list((web/'.well-known'/'acme-challenge').iterdir()),[])
+                self.assertEqual(private.stat().st_mode&0o777,0o700)
                 c=http.client.HTTPConnection('127.0.0.1',port,timeout=4)
                 try:
-                    c.request('GET','/.well-known/acme-challenge/fixture-token',headers={'Host':'8.8.8.8'});res=c.getresponse();self.assertEqual((res.status,res.read()),(200,b'fixture-key-authorization'))
                     c.request('GET','/api/v1/status',headers={'Host':'8.8.8.8'});res=c.getresponse();self.assertEqual(res.status,404);res.read()
                 finally:c.close()
             finally:proc.terminate();proc.communicate(timeout=10)

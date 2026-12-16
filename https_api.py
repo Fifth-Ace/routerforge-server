@@ -3,21 +3,26 @@
 import argparse
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 STATE = Path('/etc/routerforge-server/https')
 CONFIG = Path('/etc/nginx/conf.d/routerforge-api.conf')
-WEBROOT = Path('/var/lib/routerforge-server/acme')
+LEGACY_WEBROOT = Path('/var/lib/routerforge-server/acme')
+WEBROOT = Path('/var/www/routerforge-acme')
 MARKER = '# RouterForge Server managed HTTPS v1\n'
 
 
@@ -94,7 +99,7 @@ def render(s, challenge_only=False):
     listen 80;
     server_name {host};
     access_log off;
-    location ^~ /.well-known/acme-challenge/ {{ root {WEBROOT}; try_files $uri =404; }}
+    location ^~ /.well-known/acme-challenge/ {{ root {challenge_root(s)}; try_files $uri =404; }}
     location / {{ return 404; }}
 }}
 '''
@@ -276,9 +281,87 @@ def issue(s):
 def renew(s):
     # Old Certbot and user-supplied certificates keep their original renewal mechanism.
     if not s or not managed_acme(s):return
+    verify_http01(s)
+    migrate_acme_webroot(s)
     acme_command('--renew','-d',s['host'],'--ecc',allow_skip=True)
     if s['enabled']:local_health(s)
     print('ACME RENEWAL: PASS')
+
+
+def challenge_root(s):
+    # Existing Certbot renewal configurations retain their original webroot.
+    # Explicit automatic activation already migrates them to managed acme.sh.
+    return WEBROOT if managed_acme(s) else LEGACY_WEBROOT
+
+
+def prepare_webroot():
+    # Only public HTTP-01 data belongs here. Never relax the permissions of
+    # /var/lib/routerforge-server or the private ACME account/key directory.
+    parent=WEBROOT.parent
+    if not parent.exists():
+        parent.mkdir(mode=0o755,parents=True)
+        parent.chmod(0o755)
+    for directory in (WEBROOT,WEBROOT/'.well-known',WEBROOT/'.well-known'/'acme-challenge'):
+        require(not directory.is_symlink(),'ACME_WEBROOT_SYMLINK: '+str(directory))
+        directory.mkdir(mode=0o755,exist_ok=True)
+        st=directory.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,
+                'ACME_WEBROOT_UNSAFE: '+str(directory))
+        # The renewal service runs with UMask=0077. Explicit modes matter.
+        directory.chmod(0o755)
+    return WEBROOT/'.well-known'/'acme-challenge'
+
+
+def verify_http01(s, port=80, attempts=8):
+    directory=prepare_webroot()
+    payload=secrets.token_urlsafe(32).encode('ascii')
+    fd,name=tempfile.mkstemp(prefix='rfs-probe-',dir=directory)
+    probe=Path(name)
+    try:
+        with os.fdopen(fd,'wb') as f:
+            os.fchmod(f.fileno(),0o644)
+            f.write(payload)
+        last='no HTTP response'
+        for attempt in range(attempts):
+            c=http.client.HTTPConnection('127.0.0.1',port,timeout=2)
+            try:
+                c.request('GET','/.well-known/acme-challenge/'+probe.name,
+                          headers={'Host':s['host'],'Connection':'close'})
+                res=c.getresponse()
+                if res.status==200 and res.read(len(payload)+1)==payload:
+                    print('ACME HTTP-01 LOCAL WEBROOT: PASS',flush=True)
+                    return
+                last='HTTP '+str(res.status)+' (unexpected challenge response)'
+            except (OSError,http.client.HTTPException) as exc:
+                last=str(exc)
+            finally:c.close()
+            if attempt+1<attempts:time.sleep(0.5)
+        raise ValueError('ACME_HTTP01_LOCAL_FAILED: '+last+'; '+str(WEBROOT)+
+                         '; check Nginx routing and worker access (no CA request made)')
+    finally:probe.unlink(missing_ok=True)
+
+
+def migrate_acme_webroot(s):
+    # acme.sh 3.1.6 renew() sources Le_Webroot from its saved domain.conf;
+    # --renew --webroot does not override it. Update only the exact RFS-owned
+    # legacy value, without sourcing shell code or forcing a new certificate.
+    host=s['host']
+    conf=acme_home()/(host+'_ecc')/(host+'.conf')
+    if not conf.exists() and not conf.is_symlink():return
+    require(not conf.is_symlink() and conf.is_file() and conf.stat().st_uid==0
+            and not conf.stat().st_mode&0o022,'ACME_DOMAIN_CONFIG_UNSAFE')
+    data=conf.read_bytes()
+    previous=("Le_Webroot='"+str(LEGACY_WEBROOT)+"'").encode('ascii')
+    current=("Le_Webroot='"+str(WEBROOT)+"'").encode('ascii')
+    lines=data.splitlines(keepends=True)
+    if previous==current:return
+    found=[i for i,line in enumerate(lines) if line.rstrip(b'\r\n')==previous]
+    if not found:return
+    require(len(found)==1 and sum(line.startswith(b'Le_Webroot=') for line in lines)==1,
+            'ACME_DOMAIN_WEBROOT_AMBIGUOUS')
+    i=found[0]; lines[i]=current+lines[i][len(previous):]
+    atomic(conf,b''.join(lines),0o600)
+    print('ACME WEBROOT MIGRATION: PASS',flush=True)
 
 
 def configure(s, obtain=False):
@@ -292,12 +375,15 @@ def configure(s, obtain=False):
         if s['automatic'] and obtain:
             # Keep unrelated nginx virtual hosts untouched. Duplicate names are
             # a real conflict; use an existing certificate in that case.
-            WEBROOT.mkdir(parents=True,exist_ok=True,mode=0o755)
+            prepare_webroot()
             write_config(render(s,challenge_only=True).encode()); nginx_reload()
+            verify_http01(s)
             issue(s)
         if s['enabled']:
             require(Path(s['cert']).is_file() and Path(s['key']).is_file(),'CERTIFICATE_NOT_FOUND')
+        if managed_acme(s) and s['enabled']:prepare_webroot()
         write_config(render(s).encode()); nginx_reload()
+        if managed_acme(s) and not obtain and s['enabled']:verify_http01(s)
         if s['enabled']: local_health(s)
         atomic(STATE/'settings.json',(json.dumps(s,sort_keys=True)+'\n').encode())
     except BaseException:
