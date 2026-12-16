@@ -739,7 +739,7 @@ def execute(e, ident):
                         try: key=secret.read_text(encoding='ascii') if data['encrypted'] else None
                         finally: secret.unlink(missing_ok=True)
                         result=recovery_prepare(e,data['snapshot'],data['storage'],key,True,locked=True)
-                        data['recovery']={k:result[k] for k in ('archive','source_os','target_os','source_host','entries','logical_bytes','estimated_data_bytes','database_dumps','os_compatible','archive_sha256','stage','live_apply')}
+                        data['recovery']={k:result[k] for k in ('archive','source_os','target_os','source_host','entries','logical_bytes','estimated_data_bytes','device_nodes','database_dumps','os_compatible','archive_sha256','stage','live_apply')}
                         data['result_target']=result['stage']
                     else: raise Failure('INVALID_OPERATION')
                     data['state']='success'
@@ -1914,8 +1914,10 @@ def recovery_scan(stream):
     import tarfile
     # The backup uses GNU tar PAX. Inspect every member before starting extraction.
     # Absolute symlinks are legitimate OS content; nothing may be stored beneath
-    # a symlink/non-directory. Hardlinks must refer to an earlier regular entry.
+    # a symlink/non-directory. Hardlinks must refer to an earlier non-directory
+    # entry of a supported kind. Device nodes are metadata, never read as files.
     nodes={}; parents=set(); logical=0; allocated=0; manifests={}; inventories={}
+    device_nodes={'character':0,'block':0,'whiteout_0_0':0,'hardlinks':0}
     capture=re.compile(r'payload/var/lib/routerforge-server/backup-engine-capture/[a-f0-9]{32}/(manifest|system-inventory)\.json\Z')
     with tarfile.open(fileobj=stream,mode='r|') as tar:
         marker=tar.next()
@@ -1946,9 +1948,19 @@ def recovery_scan(stream):
                     allocated+=((stored+4095)//4096)*4096
                 elif m.issym():kind='symlink'
                 elif m.islnk():
-                    kind='file';require(nodes.get(m.linkname)=='file','RECOVERY_HARDLINK_INVALID')
+                    kind=nodes.get(m.linkname)
+                    require(kind in ('file','fifo','character','block'),'RECOVERY_HARDLINK_INVALID')
+                    if kind in ('character','block'):device_nodes['hardlinks']+=1
                 elif m.isfifo():kind='fifo'
-                else:raise RFFError('RECOVERY_UNSUPPORTED_SPECIAL_FILE')
+                elif m.ischr() or m.isblk():
+                    # Linux device numbers: 12-bit major, 20-bit minor. GNU tar
+                    # recreates the inode in the private staging tree, not /dev.
+                    # OverlayFS whiteouts (character 0:0) must not be dropped.
+                    require(m.size==0 and type(m.devmajor) is int and type(m.devminor) is int and 0<=m.devmajor<4096 and 0<=m.devminor<1048576,'RECOVERY_DEVICE_METADATA_INVALID')
+                    kind='character' if m.ischr() else 'block'
+                    device_nodes[kind]+=1
+                    if kind=='character' and m.devmajor==0 and m.devminor==0:device_nodes['whiteout_0_0']+=1
+                else:raise RFFError('RECOVERY_UNSUPPORTED_SPECIAL_FILE / type='+repr(m.type)+' / major='+repr(m.devmajor)+' / minor='+repr(m.devminor))
                 require(kind=='dir' or m.name not in parents,'RECOVERY_NON_DIRECTORY_PARENT')
                 nodes[m.name]=kind;parents.discard(m.name)
                 match=capture.fullmatch(m.name)
@@ -1965,7 +1977,7 @@ def recovery_scan(stream):
         name,manifest=full[0]; inventory=inventories[name]
         require(set(manifest['scope'].get('sources',[]))<=set(meta['paths']),'RECOVERY_SCOPE_MISMATCH')
         require(all(nodes.get('payload/'+x)=='dir' for x in ('etc','usr','var')),'RECOVERY_OS_TREE_INCOMPLETE')
-        return {'snapshot':meta,'manifest_path':name[8:]+'/manifest.json','source_os':recovery_os(inventory.get('os_release','')),'source_host':inventory.get('host',''), 'entries':len(nodes),'logical_bytes':logical,'estimated_data_bytes':allocated,'database_dumps':len(manifest.get('databases',[])), 'sources':manifest['scope']['sources'],'atomic_snapshot':False}
+        return {'snapshot':meta,'manifest_path':name[8:]+'/manifest.json','source_os':recovery_os(inventory.get('os_release','')),'source_host':inventory.get('host',''), 'entries':len(nodes),'logical_bytes':logical,'estimated_data_bytes':allocated,'device_nodes':device_nodes,'database_dumps':len(manifest.get('databases',[])), 'sources':manifest['scope']['sources'],'atomic_snapshot':False}
 
 
 def recovery_os(text):
@@ -2002,6 +2014,7 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
             print('PHASE: RECOVERY INSPECT',flush=True)
             plan,fmt=recovery_stream(path,key,recovery_scan,'recovery-inspect')
             require(plan['snapshot']==meta['snapshot'],'RECOVERY_CATALOG_MISMATCH')
+            print('RECOVERY DEVICE NODES / '+json.dumps(plan['device_nodes'],sort_keys=True),flush=True)
             target=recovery_os(Path('/etc/os-release').read_text())
             same_os=all(plan['source_os'].get(k)==target.get(k) for k in ('ID','VERSION_ID'))
             plan.update(archive=ident,storage=storage,archive_sha256=meta['sha256'],format=fmt,target_os=target,os_compatible=same_os,live_apply=False,stage=None)

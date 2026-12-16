@@ -94,5 +94,89 @@ class RecoveryStream(unittest.TestCase):
                 with self.assertRaisesRegex(b.RFFError,'^RECOVERY_FIXTURE_CLOSE_PRIMARY$'):
                     b.recovery_stream(path,None,reject,'recovery-inspect')
 
+    def device_fixture(self, root, extra=None):
+        """Real TAR headers, including an OverlayFS work directory whiteout."""
+        data=io.BytesIO()
+        capture='payload/var/lib/routerforge-server/backup-engine-capture/'+('a'*32)
+        whiteout='payload/var/lib/docker/overlay2/'+('0'*64)+'-init/work/work/#27'
+        meta={'type':'server-direct-backup-v1','snapshot':'b'*64,'time':'now','paths':['/','/'+capture[8:]]}
+        with tarfile.open(fileobj=data,mode='w',format=tarfile.PAX_FORMAT) as tar:
+            def entry(name,kind=tarfile.REGTYPE,body=b'',major=0,minor=0,link=''):
+                m=tarfile.TarInfo(name);m.type=kind;m.size=len(body);m.mode=0o600 if kind!=tarfile.DIRTYPE else 0o700
+                m.devmajor=major;m.devminor=minor;m.linkname=link;m.uid=os.geteuid();m.gid=os.getegid()
+                tar.addfile(m,io.BytesIO(body) if body else None)
+            entry(b.MARKER,body=json.dumps(meta).encode())
+            for name in ('payload','payload/etc','payload/usr','payload/var',capture):entry(name,tarfile.DIRTYPE)
+            entry(capture+'/manifest.json',body=json.dumps({'scope':{'mode':'full','sources':['/']},'databases':[]}).encode())
+            entry(capture+'/system-inventory.json',body=json.dumps({'host':'fixture','os_release':'ID=ubuntu\nVERSION_ID=24.04\n'}).encode())
+            entry(whiteout,tarfile.CHRTYPE,major=0,minor=0)
+            entry('payload/etc/char-test',tarfile.CHRTYPE,major=1,minor=3)
+            entry('payload/etc/block-test',tarfile.BLKTYPE,major=240,minor=123)
+            entry('payload/etc/char-link',tarfile.LNKTYPE,link='payload/etc/char-test')
+            entry('payload/etc/fifo',tarfile.FIFOTYPE)
+            entry('payload/etc/fifo-link',tarfile.LNKTYPE,link='payload/etc/fifo')
+            entry('payload/etc/regular',body=b'ordinary content\n')
+            if extra:entry(*extra)
+        path=self.archive(root,self.compressed(data.getvalue()))
+        return path,meta,whiteout[8:]
+
+    def test_device_nodes_inspect_real_rff(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);path,meta,_=self.device_fixture(root)
+            plan,fmt=b.recovery_stream(path,None,b.recovery_scan,'recovery-inspect')
+            self.assertEqual(plan['snapshot'],meta)
+            self.assertEqual(plan['device_nodes'],{'character':2,'block':1,'whiteout_0_0':1,'hardlinks':1})
+            self.assertEqual(fmt['version'],2)
+
+    def test_device_nodes_do_not_allow_children(self):
+        with tempfile.TemporaryDirectory() as d:
+            path,_,_=self.device_fixture(Path(d),('payload/etc/char-test/escape',tarfile.REGTYPE,b'bad'))
+            with self.assertRaisesRegex(b.RFFError,'RECOVERY_NON_DIRECTORY_PARENT'):
+                b.recovery_stream(path,None,b.recovery_scan,'recovery-inspect')
+
+    def test_invalid_device_numbers_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            path,_,_=self.device_fixture(Path(d),('payload/etc/invalid-device',tarfile.CHRTYPE,b'',4096,0))
+            with self.assertRaisesRegex(b.RFFError,'RECOVERY_DEVICE_METADATA_INVALID'):
+                b.recovery_stream(path,None,b.recovery_scan,'recovery-inspect')
+
+    def test_unknown_type_still_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            path,_,_=self.device_fixture(Path(d),('payload/etc/unknown',b'Z'))
+            with self.assertRaisesRegex(b.RFFError,'RECOVERY_UNSUPPORTED_SPECIAL_FILE / type='):
+                b.recovery_stream(path,None,b.recovery_scan,'recovery-inspect')
+
+    def test_device_nodes_real_private_stage(self):
+        import stat
+        required=os.environ.get('RFS_REQUIRE_DEVICE_NODES')=='1'
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);probe=root/'probe'
+            # Never open a device node. Test creation only, in a private directory.
+            try:
+                os.mknod(probe,stat.S_IFCHR|0o600,os.makedev(0,0));probe.unlink()
+                os.mknod(probe,stat.S_IFBLK|0o600,os.makedev(240,123));probe.unlink()
+            except OSError as exc:
+                if required:self.fail('CI must support mknod: '+str(exc))
+                self.skipTest('CAP_MKNOD/filesystem unavailable: '+str(exc))
+            path,meta,whiteout=self.device_fixture(root)
+            engine=b.Engine(root/'engine');catalog=b.rff_catalog(engine)
+            ident='c'*32;entry=catalog/ident;entry.mkdir()
+            path.rename(entry/'archive.rff');archive=entry/'archive.rff'
+            size,digest=b.file_digest(archive)
+            (entry/'metadata.json').write_text(json.dumps({'id':ident,'bytes':size,'sha256':digest,'snapshot':meta,'format':{'version':2,'encrypted':False,'profile':'balanced'}}))
+            result=b.recovery_prepare(engine,ident,'server',None,True)
+            dest=Path(result['stage'])
+            self.assertFalse(result['live_apply'])
+            self.assertEqual(dest.parent.stat().st_mode&0o777,0o700)
+            for name,kind,major,minor in ((whiteout,stat.S_IFCHR,0,0),('etc/char-test',stat.S_IFCHR,1,3),('etc/block-test',stat.S_IFBLK,240,123)):
+                st=(dest/name).lstat()
+                self.assertEqual((stat.S_IFMT(st.st_mode),os.major(st.st_rdev),os.minor(st.st_rdev)),(kind,major,minor))
+            self.assertEqual((dest/'etc/char-test').lstat().st_ino,(dest/'etc/char-link').lstat().st_ino)
+            self.assertTrue(stat.S_ISFIFO((dest/'etc/fifo').lstat().st_mode))
+            self.assertEqual((dest/'etc/fifo').lstat().st_ino,(dest/'etc/fifo-link').lstat().st_ino)
+            self.assertEqual((dest/'etc/regular').read_bytes(),b'ordinary content\n')
+            self.assertEqual(b.file_digest(archive),(size,digest))
+            self.assertEqual(json.loads((dest.parent/'recovery.json').read_text())['device_nodes'],result['device_nodes'])
+
 
 if __name__=='__main__':unittest.main()

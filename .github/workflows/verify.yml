@@ -22,7 +22,7 @@ jobs:
       - name: Shared storage / dependency contract
         run: sudo /usr/bin/python3 -B tests/test_shared_storage.py -v
       - name: Recovery streaming / primary error regression
-        run: sudo /usr/bin/python3 -B tests/test_recovery_stream.py -v
+        run: sudo env RFS_REQUIRE_DEVICE_NODES=1 /usr/bin/python3 -B tests/test_recovery_stream.py -v
       - name: Managed HTTPS / isolated TLS routes
         run: sudo env RFS_REQUIRE_HTTPS=1 /usr/bin/python3 -B tests/test_https_api.py -v
       - name: Native management archive streaming
