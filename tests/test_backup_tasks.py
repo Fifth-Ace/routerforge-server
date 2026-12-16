@@ -142,8 +142,17 @@ class TaskTest(unittest.TestCase):
 
     def test_docker_inventory(self):
         replies=[subprocess.CompletedProcess([],0,'app\timage:1\tUp\tproject\t/srv/compose.yml\n'),subprocess.CompletedProcess([],0,'data\n'),subprocess.CompletedProcess([],0,'data\tlocal\t/var/lib/docker/volumes/data/_data\n')]
+        network = {'Name':'project_default','Id':'net1','Driver':'bridge',
+                   'IPAM':{'Driver':'default','Config':[{'Subnet':'172.22.0.0/16'}]}}
+        replies.extend([subprocess.CompletedProcess([],0,'net1\n'),
+                        subprocess.CompletedProcess([],0,json.dumps(network)+'\n')])
         with patch.object(b.Path,'exists',return_value=True),patch.object(b.shutil,'which',return_value='/usr/bin/docker'),patch.object(b.subprocess,'run',side_effect=replies) as run:
             data=b.docker_inventory();self.assertEqual(data['containers'][0]['compose_project'],'project');self.assertEqual(data['volumes'][0]['name'],'data');self.assertTrue(data['volume_inspection_ok']);self.assertEqual(run.call_args_list[0].args[0][1:3],['--host','unix:///var/run/docker.sock'])
+        self.assertEqual(run.call_args_list[3].args[0][3:],['network','ls','-q'])
+        self.assertEqual(run.call_args_list[4].args[0][3:],['network','inspect','--format','{{json .}}','net1'])
+        self.assertEqual(data['networks'][0]['Name'],'project_default')
+        self.assertEqual(data['networks'][0]['IPAM']['Config'][0]['Subnet'],'172.22.0.0/16')
+
     def test_system_plan_metadata(self):
         t=b.task_save(self.e,{'id':'system','profile':'local','mode':'system'})
         with patch.object(b,'system_inventory',return_value={'host':'fixture'}),patch.object(self.e,'backup') as run:
