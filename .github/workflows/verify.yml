@@ -35,6 +35,8 @@ jobs:
         run: sudo env RFS_REQUIRE_SFTP=1 /usr/bin/python3 -B tests/test_managed_sftp.py -v
       - name: Prepared recovery deployment / real filesystem copy and Compose contract
         run: sudo /usr/bin/python3 -B tests/test_recovery_deploy.py -v
+      - name: Server environment migration / package, database and native service contracts
+        run: sudo /usr/bin/python3 -B tests/test_environment_recovery.py -v
       - name: Direct RFF rotation and backup round trip
         run: /usr/bin/python3 -B tests/test_direct_rff.py -v
       - name: Portable RFF V2 round trip
@@ -62,3 +64,15 @@ jobs:
       - name: Release clean install and Stable upgrade
         if: contains(github.event.head_commit.message, '[rfs-release]')
         run: bash tests/test_release_install.sh
+  sql-recovery:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install isolated SQL fixture services
+        run: |
+          sudo systemctl stop mysql.service || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql mariadb-server
+          sudo systemctl start postgresql.service mariadb.service
+      - name: Real logical PostgreSQL and MariaDB recovery
+        run: sudo env RFS_REQUIRE_SQL=1 /usr/bin/python3 -B tests/test_environment_recovery.py RealDatabase -v
