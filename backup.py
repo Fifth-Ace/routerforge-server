@@ -632,7 +632,7 @@ def run_status(e, ident, log=False):
             except ValueError: continue
             if isinstance(event,dict) and event.get('message_type')=='rff_progress':
                 phases=event.get('phases');started=event.get('phase_started')
-                if phases not in (RFFProgress(False).phases,RFFProgress(True).phases,RECOVERY_PHASES) or event.get('phase') not in phases or type(started) not in (int,float) or not 0<started<=time.time()+60:continue
+                if phases not in (RFFProgress(False).phases,RFFProgress(True).phases,RECOVERY_PHASES,DEPLOY_PHASES) or event.get('phase') not in phases or type(started) not in (int,float) or not 0<started<=time.time()+60:continue
                 fields=('message_type','phase','phases','phase_started','entries','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings')
                 progress={k:event[k] for k in fields if k in event}
                 end=time.time()
@@ -653,19 +653,22 @@ def runs(e):
 
 
 def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
-    need(operation in ('backup','check','restore','portable-export','recovery-stage','dependency-install'), 'INVALID_OPERATION')
+    need(operation in ('backup','check','restore','portable-export','recovery-stage','dependency-install','recovery-deploy'), 'INVALID_OPERATION')
     with e.lock():
         for r in runs(e):
             if r['state'] not in TERMINAL:
                 need(run_status(e,r['id'])['state'] in TERMINAL, 'BACKUP_ENGINE_BUSY')
         t = task_get(e,name) if operation=='backup' else None
         profile = t['profile'] if t else name
-        spec = e.profile(profile) if operation not in ('recovery-stage','dependency-install') else None
+        spec = e.profile(profile) if operation not in ('recovery-stage','dependency-install','recovery-deploy') else None
         if t:
             need(t.get('enabled',True),'TASK_PAUSED')
             need(spec.get('enabled',True),'STORAGE_PAUSED')
         if operation=='dependency-install':
             need(name in DEPENDENCY_PACKAGES,'DEPENDENCY_UNSUPPORTED')
+        elif operation=='recovery-deploy':
+            need(isinstance(portable,dict) and set(portable)=={'digest','items'},'DEPLOY_REQUEST_INVALID')
+            deploy_selection(deploy_plan(e,snapshot),portable['digest'],portable['items'])
         elif operation=='recovery-stage':
             need(isinstance(portable,dict) and set(portable)=={'storage','key'},'RECOVERY_REQUEST_INVALID')
             storage=portable['storage'];key=portable['key']
@@ -674,7 +677,7 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
             if storage.startswith('nas:'): e.profile(storage[4:])
             rff_dependencies()
         else: e.destination(spec)
-        if operation=='dependency-install':pass
+        if operation in ('dependency-install','recovery-deploy'):pass
         elif operation=='recovery-stage' or t and t.get('format')=='rff':rff_dependencies()
         else:
             need(not direct_profile(spec),'RESTIC_REPOSITORY_REQUIRED')
@@ -688,6 +691,7 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
             if not remote_rff(e,storage):rff_catalog(e,storage,create=True)
         ident=uuid.uuid4().hex
         data={'id':ident,'operation':operation,'profile':profile,'task':t,'snapshot':snapshot,'scheduled':scheduled,'state':'queued','created_epoch':time.time(),'created':utc()}
+        if operation=='recovery-deploy':data.update(deploy_digest=portable['digest'],deploy_items=portable['items'])
         file=run_path(e,ident); log=e.runs/(ident+'.log')
         fd=os.open(log,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600); os.close(fd)
         secret=e.runs/(ident+'.rff-key')
@@ -726,6 +730,7 @@ def execute(e, ident):
                         if data['task'].get('format')=='rff':data.update(result_archive=result,storage='nas:'+data['profile'])
                         else:data['result_snapshot']=result
                     elif data['operation']=='dependency-install': install_dependency(data['profile'])
+                    elif data['operation']=='recovery-deploy': deploy_execute(e,data)
                     elif data['operation']=='check': e.check(e.profile(data['profile']))
                     elif data['operation']=='restore': data['result_target']=e.restore(e.profile(data['profile']),data['snapshot'])
                     elif data['operation']=='portable-export':
@@ -758,6 +763,7 @@ def cancel(e, ident):
     data=run_get(e,ident)
     need(data['state'] not in TERMINAL,'RUN_ALREADY_FINISHED')
     need(data['operation']!='dependency-install','DEPENDENCY_INSTALL_NOT_CANCELLABLE')
+    need(data['operation']!='recovery-deploy','DEPLOY_NOT_CANCELLABLE')
     need(unit_active(ident),'RUN_NOT_ACTIVE')
     subprocess.run(['/usr/bin/systemctl','stop',unit_name(ident)],check=True,timeout=45,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     data=run_get(e,ident)
@@ -1286,6 +1292,13 @@ def shared_storage_export(e,name):
 def rpc(e, req):
     need(isinstance(req,dict) and isinstance(req.get('action'),str),'INVALID_RPC_REQUEST')
     action=req['action']
+    if action=='recovery-deploy-plan':
+        need(set(req)=={'action','stage'},'DEPLOY_REQUEST_INVALID')
+        with e.lock():
+            lifecycle_idle(e);return deploy_plan(e,req['stage'])
+    if action=='recovery-deploy-start':
+        need(set(req)=={'action','stage','digest','items'},'DEPLOY_REQUEST_INVALID')
+        return start(e,'recovery-deploy','deployment',req['stage'],portable={'digest':req['digest'],'items':req['items']})
     if action=='dependency-install':
         need(set(req)=={'action','name'} and isinstance(req['name'],str) and req['name'] in DEPENDENCY_PACKAGES,'DEPENDENCY_UNSUPPORTED')
         return start(e,'dependency-install',req['name'])
@@ -1316,7 +1329,7 @@ def rpc(e, req):
         with e.lock(): scheduler(req['enabled'])
         return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'backup_lifecycle':1,'recovery_stage':1,'recovery_jobs':1,'dependency_install':1,'shared_storage':1,'dependency_available':dependency_status(),'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'backup_lifecycle':1,'recovery_stage':1,'recovery_jobs':1,'recovery_deploy':1,'dependency_install':1,'shared_storage':1,'dependency_available':dependency_status(),'bare_metal_restore':False,'restic_available':bool(e.restic)}
     if action=='scheduler-status': return scheduler_status()
     if action=='retention-preview':
         with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
@@ -2039,6 +2052,374 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
             return plan
         finally:
             if not keep:shutil.rmtree(work)
+
+
+# W4.14: application migration from a completed recovery stage. The old OS,
+# boot, networking, SSH credentials and RouterForge installation are not applied.
+DEPLOY_PHASES=['deploy-preflight','deploy-dependencies','deploy-data','deploy-applications','deploy-verify']
+DEPLOY_PATH_LIMIT=96
+DEPLOY_NAME=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z')
+DEPLOY_PROJECT=re.compile(r'[a-z0-9][a-z0-9_-]{0,62}\Z')
+DEPLOY_PROTECTED=('/opt/routerforge-server','/var/www/routerforge-acme','/usr/local/bin/rfs','/root/.ssh')
+DEPLOY_ROOTS=('/home','/srv','/opt','/var/www','/root')
+
+
+def deploy_exists(path):
+    return os.path.lexists(path)
+
+
+def deploy_inside(root, absolute_path):
+    # No source or target path may traverse an absolute link from the archive.
+    need(isinstance(absolute_path,str) and absolute_path.startswith('/') and len(absolute_path)<=1024,'DEPLOY_PATH_INVALID')
+    parts=absolute_path.split('/')[1:]
+    need(parts and all(p not in ('','.','..') and '\x00' not in p and '\n' not in p and '\r' not in p for p in parts),'DEPLOY_PATH_INVALID')
+    path=root.joinpath(*parts)
+    need(path.resolve()==path and within(path,root),'DEPLOY_PATH_LINK_OR_ESCAPE')
+    return path
+
+
+def deploy_read(root, name, limit=32*1024*1024):
+    path=deploy_inside(root,name)
+    st=path.lstat()
+    need(stat.S_ISREG(st.st_mode) and st.st_size<=limit,'DEPLOY_SOURCE_METADATA_INVALID')
+    return path.read_text(encoding='utf-8')
+
+
+def deploy_stage(e, ident):
+    need(isinstance(ident,str) and RUN_ID.fullmatch(ident),'DEPLOY_STAGE_ID_INVALID')
+    row=run_get(e,ident)
+    rec=row.get('recovery')
+    need(row.get('operation')=='recovery-stage' and row.get('state')=='success' and isinstance(rec,dict) and rec.get('live_apply') is False,'DEPLOY_STAGE_NOT_READY')
+    root=Path(rec.get('stage',''))
+    need(root.name=='root' and root.parent.parent==e.restores and re.fullmatch(r'rff-recovery-[A-Za-z0-9_-]+',root.parent.name) and root.resolve()==root and root.is_dir(),'DEPLOY_STAGE_MISSING')
+    st=root.parent.lstat();need(stat.S_ISDIR(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode&0o077==0,'DEPLOY_STAGE_NOT_PRIVATE')
+    meta=read_json(root.parent/'recovery.json',limit=262144,private=True)
+    need(meta.get('stage')==str(root) and meta.get('archive')==rec.get('archive') and meta.get('archive_sha256')==rec.get('archive_sha256') and meta.get('live_apply') is False and meta.get('source_os')==rec.get('source_os'),'DEPLOY_STAGE_CHANGED')
+    manifest=meta.get('manifest_path')
+    need(isinstance(manifest,str) and re.fullmatch(r'var/lib/routerforge-server/backup-engine-capture/[a-f0-9]{32}/manifest\.json',manifest),'DEPLOY_MANIFEST_INVALID')
+    inventory=json.loads(deploy_read(root,'/'+manifest.rsplit('/',1)[0]+'/system-inventory.json'))
+    capture=json.loads(deploy_read(root,'/'+manifest))
+    need(isinstance(inventory,dict) and isinstance(capture,dict) and isinstance(capture.get('databases',[]),list),'DEPLOY_INVENTORY_INVALID')
+    inventory['_deploy_capture']={'base':'/'+manifest.rsplit('/',1)[0],'databases':capture.get('databases',[])}
+    return root,meta,inventory
+
+
+def deploy_accounts(root):
+    users={};groups={}
+    for line in deploy_read(root,'/etc/group',4*1024*1024).splitlines():
+        p=line.split(':')
+        if len(p)==4 and p[2].isdigit() and re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}',p[0]):groups.setdefault(int(p[2]),p[0])
+    for line in deploy_read(root,'/etc/passwd',4*1024*1024).splitlines():
+        p=line.split(':')
+        if len(p)==7 and p[2].isdigit() and p[3].isdigit() and re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}',p[0]) and 1000<=int(p[2])<60000 and 1000<=int(p[3])<60000 and p[5]=='/home/'+p[0] and int(p[3]) in groups:
+            users[p[0]]={'name':p[0],'uid':int(p[2]),'gid':int(p[3]),'group':groups[int(p[3])],'home':p[5]}
+    return users
+
+
+def deploy_account_state(account):
+    import pwd,grp
+    try:u=pwd.getpwnam(account['name'])
+    except KeyError:u=None
+    try:uid=pwd.getpwuid(account['uid'])
+    except KeyError:uid=None
+    try:g=grp.getgrnam(account['group'])
+    except KeyError:g=None
+    try:gid=grp.getgrgid(account['gid'])
+    except KeyError:gid=None
+    if u and (u.pw_uid!=account['uid'] or u.pw_gid!=account['gid'] or u.pw_dir!=account['home']):return 'ACCOUNT_CONFLICT'
+    if uid and uid.pw_name!=account['name']:return 'ACCOUNT_UID_CONFLICT'
+    if g and g.gr_gid!=account['gid'] or gid and gid.gr_name!=account['group']:return 'ACCOUNT_GID_CONFLICT'
+    return 'ready'
+
+
+def deploy_item_id(kind,name):return hashlib.sha256((kind+'\0'+name).encode()).hexdigest()[:24]
+
+
+def deploy_completed(e,stage):
+    result=set()
+    for row in runs(e):
+        if row.get('operation')=='recovery-deploy' and row.get('snapshot')==stage and row.get('state') in TERMINAL:
+            for item in row.get('deployment',{}).get('items',[]):
+                if item.get('state')=='success':result.add(item.get('id'))
+    return result
+
+
+def deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
+    root,meta,inventory=deploy_stage(e,ident)
+    users=deploy_accounts(root);completed=deploy_completed(e,ident);items=[];omitted=[]
+    for prefix in DEPLOY_ROOTS:
+        try:base=deploy_inside(root,prefix)
+        except Failure:continue
+        if not base.is_dir():continue
+        for source in sorted(base.iterdir()):
+            if not DEPLOY_NAME.fullmatch(source.name) or source.is_symlink() or not source.is_dir():continue
+            name=prefix+'/'+source.name
+            if name in DEPLOY_PROTECTED or source.name in ('lost+found','snap','cache','tmp'):continue
+            ident_item=deploy_item_id('data',name);account=users.get(source.name) if prefix=='/home' else None
+            state='ready'
+            if prefix=='/home' and account is None:state='ACCOUNT_NOT_PORTABLE'
+            if account and state=='ready':state=account_state(account)
+            try:
+                dest=deploy_inside(target,name)
+                if deploy_exists(dest):state='restored' if ident_item in completed and dest.is_dir() else 'TARGET_EXISTS'
+                elif not dest.parent.is_dir():state='TARGET_PARENT_MISSING'
+            except Failure:state='TARGET_PATH_LINK'
+            items.append({'id':ident_item,'kind':'data','name':name,'state':state,'account':account})
+    data_items=list(items)
+    for db in inventory['_deploy_capture']['databases']:
+        if isinstance(db,dict) and db.get('type') in ('postgresql','mysql'):
+            omitted.append(str(db['type'])+': '+str(db.get('database','?'))[:96])
+    docker=inventory.get('docker',{})
+    if not isinstance(docker,dict):docker={}
+    containers=docker.get('containers',[])
+    if not isinstance(containers,list):containers=[]
+    projects={}
+    for row in containers[:128]:
+        if not isinstance(row,dict):continue
+        project=row.get('compose_project','');files=row.get('compose_files','')
+        if not isinstance(project,str) or not DEPLOY_PROJECT.fullmatch(project) or not isinstance(files,str) or not files:
+            omitted.append('Docker: '+str(row.get('name','?'))[:96]);continue
+        projects.setdefault(project,set()).add(files)
+    for project,configs in sorted(projects.items()):
+        state='ready';files=[];depends=set()
+        if len(configs)!=1:state='COMPOSE_CONFIG_AMBIGUOUS'
+        else:
+            files=next(iter(configs)).split(',')
+            if not 1<=len(files)<=12:state='COMPOSE_CONFIG_INVALID'
+            else:
+                for name in files:
+                    try:
+                        f=deploy_inside(root,name);need(f.is_file(),'COMPOSE_CONFIG_MISSING')
+                        owner=next((x for x in data_items if name.startswith(x['name']+'/')),None)
+                        need(owner and owner['state'] in ('ready','restored'),'COMPOSE_DATA_NOT_PORTABLE');depends.add(owner['id'])
+                    except (Failure,OSError):state='COMPOSE_CONFIG_NOT_PORTABLE';break
+        item_id=deploy_item_id('compose',project)
+        if item_id in completed:state='restored'
+        items.append({'id':item_id,'kind':'compose','name':project,'state':state,'files':files if state=='ready' else [],'depends':sorted(depends)})
+    try:
+        services=deploy_inside(root,'/etc/systemd/system')
+        omitted.extend('systemd: '+p.name for p in sorted(services.glob('*.service')) if p.is_file() and not p.is_symlink() and not p.name.startswith('routerforge-'))
+    except Failure:pass
+    need(len(items)<=DEPLOY_PATH_LIMIT,'DEPLOY_TOO_MANY_ITEMS')
+    # A data migration never silently claims the old system or native services
+    # have been restored. Do not expose package environment or Docker secrets.
+    plan={'schema':1,'stage':ident,'archive':meta['archive'],'source_os':meta['source_os'],'target_os':meta['target_os'],'items':items,'not_migrated':omitted[:60],'not_migrated_count':len(omitted),'whole_system':False,'mode':'portable-applications'}
+    raw=json.dumps(plan,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode()
+    need(len(raw)<128*1024,'DEPLOY_PLAN_TOO_LARGE')
+    plan['digest']=hashlib.sha256(raw).hexdigest()
+    return plan
+
+
+def deploy_selection(plan,digest,selection):
+    need(isinstance(digest,str) and re.fullmatch(r'[a-f0-9]{64}',digest) and digest==plan['digest'],'DEPLOY_PLAN_CHANGED')
+    need(isinstance(selection,list) and 0<len(selection)<=DEPLOY_PATH_LIMIT and all(isinstance(x,str) and re.fullmatch(r'[a-f0-9]{24}',x) for x in selection) and len(set(selection))==len(selection),'DEPLOY_SELECTION_INVALID')
+    chosen=[x for x in plan['items'] if x['id'] in selection]
+    need(len(chosen)==len(selection) and all(x['state']=='ready' for x in chosen),'DEPLOY_ITEM_NOT_READY')
+    available=set(selection)|{x['id'] for x in plan['items'] if x['state']=='restored'}
+    need(all(set(x.get('depends',[]))<=available for x in chosen),'DEPLOY_DATA_SELECTION_REQUIRED')
+    return chosen
+
+
+def deploy_command(argv, capture=False, cwd=None, timeout=None):
+    env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/root','LC_ALL':'C.UTF-8','DEBIAN_FRONTEND':'noninteractive','NEEDRESTART_MODE':'l'}
+    try:
+        p=subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE if capture else None,stderr=subprocess.PIPE if capture else None,cwd=cwd,env=env,timeout=timeout,check=False,text=capture)
+    except (OSError,subprocess.TimeoutExpired):raise Failure('DEPLOY_COMMAND_UNAVAILABLE_OR_TIMEOUT / '+str(argv[0])) from None
+    if p.returncode:raise Failure('DEPLOY_COMMAND_FAILED / '+str(argv[0])+' / rc='+str(p.returncode))
+    return p.stdout if capture else None
+
+
+def deploy_dependencies(items, call=deploy_command):
+    packages=[]
+    if not shutil.which('rsync'):packages.append('rsync')
+    if any(x['kind']=='compose' for x in items):
+        if not shutil.which('docker'):packages.extend(['docker.io','docker-compose-v2'])
+        else:
+            try:call(['docker','compose','version'],capture=True,timeout=15)
+            except Failure:packages.append('docker-compose-v2')
+    if packages:
+        call(['apt-get','update'],timeout=600)
+        call(['apt-get','-y','--no-remove','--no-install-recommends','-o','DPkg::Lock::Timeout=60','-o','Dpkg::Options::=--force-confold','install',*packages],timeout=1800)
+    if any(x['kind']=='compose' for x in items):
+        call(['docker','info','--format','{{.ServerVersion}}'],capture=True,timeout=30)
+        call(['docker','compose','version'],capture=True,timeout=15)
+
+
+def deploy_create_account(account,call=deploy_command):
+    import pwd,grp
+    need(deploy_account_state(account)=='ready','DEPLOY_ACCOUNT_CHANGED')
+    try:grp.getgrnam(account['group'])
+    except KeyError:call(['groupadd','--gid',str(account['gid']),account['group']],timeout=30)
+    try:pwd.getpwnam(account['name'])
+    except KeyError:call(['useradd','--uid',str(account['uid']),'--gid',str(account['gid']),'--home-dir',account['home'],'--no-create-home','--shell','/bin/bash','--password','!',account['name']],timeout=30)
+    need(deploy_account_state(account)=='ready','DEPLOY_ACCOUNT_VERIFY_FAILED')
+
+
+def deploy_rsync(source,dest,call=deploy_command,home=False):
+    # Restore a verified tree without following archived links. Do not preserve
+    # source SSH authorizations or passwords on a different VPS.
+    need(source.is_dir() and source.resolve()==source and dest.is_dir() and dest.resolve()==dest,'DEPLOY_COPY_PATH_INVALID')
+    size=int(call(['du','-s','-B1','--',str(source)],capture=True,timeout=180).split()[0])
+    need(shutil.disk_usage(dest).free>size+256*1024*1024,'DEPLOY_INSUFFICIENT_SPACE')
+    # Device nodes belong in an offline filesystem recovery, not a live app
+    # directory. Fail explicitly instead of dropping them silently.
+    special=call(['find',str(source),'-xdev','(', '-type','b','-o','-type','c',')','-print','-quit'],capture=True,timeout=180)
+    need(not special.strip(),'DEPLOY_DEVICE_NODE_REQUIRES_OFFLINE_RECOVERY')
+    args=['rsync','-aHAXS','--numeric-ids','--one-file-system','--info=progress2','--no-inc-recursive','--no-devices']
+    if home:args.extend(['--exclude=/.ssh/','--exclude=/.ssh','--exclude=/.gnupg/'])
+    call([*args,'--',str(source)+'/',str(dest)+'/'],timeout=7200)
+
+
+def deploy_rename_new(source,dest):
+    # Linux renameat2 with RENAME_NOREPLACE: never replace an existing target,
+    # even if it appeared after preview or is an empty directory.
+    import ctypes
+    libc=ctypes.CDLL(None,use_errno=True)
+    fn=getattr(libc,'renameat2',None);need(fn is not None,'DEPLOY_ATOMIC_PUBLISH_UNAVAILABLE')
+    fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint];fn.restype=ctypes.c_int
+    if fn(-100,os.fsencode(source),-100,os.fsencode(dest),1)!=0:raise Failure('DEPLOY_TARGET_PUBLISH_FAILED / errno='+str(ctypes.get_errno()))
+
+
+def deploy_sqlite(root,inventory,prefix,dest):
+    capture=inventory.get('_deploy_capture',{})
+    count=0
+    for db in capture.get('databases',[]):
+        if not isinstance(db,dict) or db.get('type')!='sqlite':continue
+        source=db.get('source');filename=db.get('file')
+        if not isinstance(source,str) or not source.startswith(prefix+'/'):continue
+        need(isinstance(filename,str) and re.fullmatch(r'sqlite-[0-9]{3,}\.db',filename),'DEPLOY_SQLITE_MANIFEST_INVALID')
+        relative=source[len(prefix):];need(not relative.startswith(('/.ssh/','/.gnupg/')),'DEPLOY_SQLITE_PROTECTED_PATH')
+        src=deploy_inside(root,capture['base']+'/'+filename);dst=deploy_inside(dest,relative)
+        need(src.is_file() and dst.parent.is_dir() and not deploy_exists(dst),'DEPLOY_SQLITE_TARGET_INVALID')
+        # Captured SQLite files replace the deliberately excluded live DB;
+        # original file ownership is unavailable, so use the restored parent.
+        with contextlib.closing(sqlite3.connect(src.as_uri()+'?mode=ro&immutable=1',uri=True)) as conn:
+            need(conn.execute('PRAGMA quick_check').fetchall()==[('ok',)],'DEPLOY_SQLITE_INTEGRITY_FAILED')
+        with src.open('rb') as reader,dst.open('xb') as writer:shutil.copyfileobj(reader,writer,1024*1024)
+        st=dst.parent.stat();os.chown(dst,st.st_uid,st.st_gid);dst.chmod(0o600);count+=1
+    return count
+
+
+def deploy_copy_item(root,item,target=Path('/'),call=deploy_command,account_create=deploy_create_account,inventory=None):
+    source=deploy_inside(root,item['name']);dest=deploy_inside(target,item['name'])
+    need(source.is_dir() and dest.parent.is_dir() and not deploy_exists(dest),'DEPLOY_TARGET_CHANGED')
+    if item.get('account'):account_create(item['account'],call)
+    with tempfile.TemporaryDirectory(prefix='.rfs-deploy-',dir=dest.parent) as tmp:
+        staging=Path(tmp)/'data';staging.mkdir(mode=0o700)
+        deploy_rsync(source,staging,call,home=item['name'].startswith('/home/'))
+        count=deploy_sqlite(root,inventory or {},item['name'],staging)
+        deploy_rename_new(staging,dest)
+    need(dest.is_dir() and not dest.is_symlink(),'DEPLOY_COPY_VERIFY_FAILED')
+    return count
+
+
+def deploy_path_in_roots(name,roots,target):
+    path=deploy_inside(target,name)
+    need(any(path==base or within(path,base) for base in roots) and path.exists(),'DEPLOY_COMPOSE_HOST_PATH_UNRESTORED')
+    return path
+
+
+def deploy_compose_validate(config,root,target,roots,inventory):
+    need(isinstance(config,dict) and isinstance(config.get('services'),dict) and config['services'],'DEPLOY_COMPOSE_CONFIG_INVALID')
+    volumes=config.get('volumes') or {};need(isinstance(volumes,dict),'DEPLOY_COMPOSE_CONFIG_INVALID')
+    docker=inventory.get('docker',{});raw=docker.get('volumes',[])
+    old={x.get('name'):x for x in raw if isinstance(x,dict) and isinstance(x.get('name'),str)} if isinstance(raw,list) else {}
+    result={}
+    for key,v in volumes.items():
+        need(isinstance(v,dict) and not v.get('external') and not v.get('driver_opts') and v.get('driver','local')=='local','DEPLOY_EXTERNAL_VOLUME_UNSUPPORTED')
+        name=v.get('name');need(isinstance(name,str) and DEPLOY_NAME.fullmatch(name) and name in old,'DEPLOY_VOLUME_NOT_IN_BACKUP')
+        src=old[name];expected='/var/lib/docker/volumes/'+name+'/_data'
+        need(src.get('driver')=='local' and src.get('mountpoint')==expected,'DEPLOY_VOLUME_DRIVER_UNSUPPORTED')
+        path=deploy_inside(root,expected);need(path.is_dir() and name not in result,'DEPLOY_VOLUME_DATA_MISSING_OR_DUPLICATE');result[name]=(key,path)
+    for n in (config.get('networks') or {}).values():
+        need(isinstance(n,dict) and not n.get('external') and n.get('driver','bridge')=='bridge','DEPLOY_EXTERNAL_NETWORK_UNSUPPORTED')
+    for category in ('configs','secrets'):
+        for obj in (config.get(category) or {}).values():
+            need(isinstance(obj,dict) and isinstance(obj.get('file'),str) and not obj.get('external'),'DEPLOY_EXTERNAL_SECRET_UNSUPPORTED')
+            deploy_path_in_roots(obj['file'],roots,target)
+    for svc in config['services'].values():
+        need(isinstance(svc,dict),'DEPLOY_COMPOSE_CONFIG_INVALID')
+        need(not svc.get('privileged') and not svc.get('security_opt') and not svc.get('devices') and not svc.get('device_cgroup_rules') and not svc.get('volumes_from') and not svc.get('cap_add') and svc.get('network_mode','') not in ('host',) and not str(svc.get('network_mode','')).startswith('container:') and svc.get('pid')!='host' and svc.get('ipc')!='host','DEPLOY_COMPOSE_HOST_ACCESS_UNSUPPORTED')
+        build=svc.get('build')
+        need(not build,'DEPLOY_LOCAL_IMAGE_BUILD_UNSUPPORTED')
+        for mount in svc.get('volumes',[]) or []:
+            need(isinstance(mount,dict),'DEPLOY_COMPOSE_CONFIG_INVALID')
+            if mount.get('type')=='bind':deploy_path_in_roots(mount.get('source'),roots,target)
+            elif mount.get('type')=='volume':need(mount.get('source') in volumes,'DEPLOY_ANONYMOUS_VOLUME_UNSUPPORTED')
+            else:need(mount.get('type')=='tmpfs','DEPLOY_MOUNT_UNSUPPORTED')
+    return result
+
+
+def deploy_compose(root,item,inventory,roots,target=Path('/'),call=deploy_command):
+    files=[deploy_path_in_roots(x,roots,target) for x in item['files']]
+    need(files and all(x.is_file() for x in files),'DEPLOY_COMPOSE_FILE_MISSING')
+    project=item['name'];need(DEPLOY_PROJECT.fullmatch(project),'DEPLOY_PROJECT_INVALID')
+    cmd=['docker','compose','--project-name',project,'--project-directory',str(files[0].parent)]
+    for f in files:cmd.extend(['-f',str(f)])
+    existing=call(['docker','ps','-aq','--filter','label=com.docker.compose.project='+project],capture=True,timeout=30)
+    need(not existing.strip(),'DEPLOY_COMPOSE_PROJECT_EXISTS')
+    config=json.loads(call([*cmd,'config','--format','json'],capture=True,timeout=90))
+    volume_sources=deploy_compose_validate(config,root,target,roots,inventory)
+    present=set(call(['docker','volume','ls','--format','{{.Name}}'],capture=True,timeout=30).splitlines())
+    need(not (present&set(volume_sources)),'DEPLOY_TARGET_VOLUME_EXISTS')
+    for name,(key,src) in volume_sources.items():
+        call(['docker','volume','create','--label','com.docker.compose.project='+project,'--label','com.docker.compose.volume='+key,name],capture=True,timeout=30)
+        location=call(['docker','volume','inspect','--format','{{.Mountpoint}}',name],capture=True,timeout=30).strip()
+        # Never populate an arbitrary mount returned by a non-local driver.
+        expected='/var/lib/docker/volumes/'+name+'/_data';need(location==expected,'DEPLOY_TARGET_VOLUME_LOCATION_UNSUPPORTED')
+        dst=deploy_inside(target,location);need(dst.is_dir() and not any(dst.iterdir()),'DEPLOY_TARGET_VOLUME_NOT_EMPTY')
+        deploy_rsync(src,dst,call)
+        deploy_sqlite(root,inventory,expected,dst)
+    try:
+        call([*cmd,'up','-d','--wait','--wait-timeout','180','--no-build'],timeout=1800)
+        live=call([*cmd,'ps','--status','running','-q'],capture=True,timeout=30).splitlines()
+        need(len(live)>=len(config['services']),'DEPLOY_COMPOSE_SERVICES_NOT_RUNNING')
+    except Exception:
+        # No -v or image removal. The project was absent before this operation;
+        # stop only its newly created services on a failed health check.
+        try:call([*cmd,'stop'],timeout=120)
+        except Failure:print('WARNING: DEPLOY_COMPOSE_STOP_FAILED / '+project,flush=True)
+        raise
+    return {'running':len(live),'volumes':len(volume_sources)}
+
+
+def deploy_control_state(call=deploy_command):
+    result=[]
+    for unit in ('ssh.service','sshd.service','nginx.service','routerforge-monitor.service','routerforge-management.socket','routerforge-management-stream.socket','routerforge-management-native.socket'):
+        try:state=call(['systemctl','is-active',unit],capture=True,timeout=10).strip()
+        except Failure:continue
+        if state=='active':result.append(unit)
+    return result
+
+
+def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=deploy_create_account,account_state=deploy_account_state):
+    root,_,inventory=deploy_stage(e,data['snapshot']);plan=deploy_plan(e,data['snapshot'],target,account_state)
+    chosen=deploy_selection(plan,data['deploy_digest'],data['deploy_items'])
+    report={'stage':data['snapshot'],'mode':'portable-applications','whole_system':False,'items':[],'not_migrated':plan['not_migrated'],'not_migrated_count':plan['not_migrated_count']}
+    data['deployment']=report
+    progress=RFFProgress(False);progress.phases=DEPLOY_PHASES
+    progress.begin('deploy-preflight');control=deploy_control_state(call)
+    roots=[deploy_inside(target,x['name']) for x in plan['items'] if x['kind']=='data' and x['state']=='restored']
+    def persist():atomic_json(run_path(e,data['id']),data)
+    persist();progress.begin('deploy-dependencies');deploy_dependencies(chosen,call)
+    for kind,phase in (('data','deploy-data'),('compose','deploy-applications')):
+        progress.begin(phase,entries=0)
+        for item in (x for x in chosen if x['kind']==kind):
+            row={'id':item['id'],'kind':kind,'name':item['name'],'state':'running'};report['items'].append(row);persist()
+            print('DEPLOY / '+kind+' / '+item['name'],flush=True)
+            try:
+                if kind=='data':
+                    row['sqlite_restored']=deploy_copy_item(root,item,target,call,account_create,inventory);roots.append(deploy_inside(target,item['name']))
+                else:row.update(deploy_compose(root,item,inventory,roots,target,call))
+                row['state']='success';persist();progress.report(force=True,entries=len(report['items']))
+            except Exception as exc:
+                row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__;persist();raise
+    progress.begin('deploy-verify')
+    need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
+    report['control_services_verified']=control;report['selected_items_verified']=len(chosen);persist()
+    progress.report(force=True,entries=len(chosen))
+    print('PHASE: APPLICATION MIGRATION COMPLETE / FULL OS NOT APPLIED',flush=True)
+
 
 
 def rff_parser(sub):
