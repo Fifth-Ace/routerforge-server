@@ -185,7 +185,7 @@ class LayersAndSettings(unittest.TestCase):
     def test_cron_is_opt_in_and_does_not_replace_existing_file(self):
         src=self.root/'etc/cron.d';dst=self.target/'etc/cron.d';src.mkdir(parents=True);dst.mkdir(parents=True);(src/'fixture').write_text('0 * * * * root /usr/bin/true\n')
         row=self.item('schedule');self.assertFalse(row['default_select']);self.assertEqual(row['state'],'ready');report=b.env_cron_restore(self.root,row,self.target);self.assertTrue(report['schedule_installed']);self.assertFalse(report['execution_verified']);self.assertEqual((dst/'fixture').read_bytes(),(src/'fixture').read_bytes())
-        (dst/'fixture').write_text('target');self.assertEqual(self.item('schedule')['state'],'TARGET_EXISTS')
+        (dst/'fixture').write_text('target');self.assertIn('replace_hash',self.item('schedule'))
         with self.assertRaisesRegex(b.Failure,'DEPLOY_CRON_TARGET_CHANGED'):b.env_cron_restore(self.root,row,self.target)
         self.assertEqual((dst/'fixture').read_text(),'target')
 

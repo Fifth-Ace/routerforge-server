@@ -585,7 +585,10 @@ def task_backup(e, t, queued_key=None):
                 name = '%s-%03d.%s' % (kind,i,'dump' if kind=='postgresql' else 'sql')
                 print('PHASE: %s CAPTURE %d/%d' % (kind.upper(),i+1,len(t[kind])),flush=True)
                 dump_database(kind,db,stage/name)
-                manifest['databases'].append({'type':kind,'database':db,'file':name})
+                database={'type':kind,'database':db,'file':name}
+                try:database['db_grants']=env_db_grants(kind,db)
+                except (Failure,OSError,ValueError):print('WARNING: DB grants unavailable',flush=True)
+                manifest['databases'].append(database)
         atomic_json(stage/'manifest.json',manifest)
         plan['excludes'].remove(str(e.capture))
         # Only the current private staging directory can be captured. Credentials remain under e.root.
@@ -2180,7 +2183,9 @@ def deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
             items.append({'id':ident_item,'kind':'data','name':name,'state':state,'account':account})
     items.extend(env_extra_data(root,target,completed))
     env_web_merge_items(items,root,target,completed)
+    env_bind_items(root,target,items,completed)
     data_items=list(items)
+    vendors,notes=env_apt_items(root,target,meta);items.extend(vendors);omitted.extend(notes)
     packages,package_notes=env_packages(root,target,inventory,completed);items.extend(packages);omitted.extend(package_notes)
     databases,db_notes=env_database_items(root,inventory,completed);items.extend(databases);omitted.extend(db_notes)
     docker=inventory.get('docker',{})
@@ -2328,6 +2333,15 @@ def deploy_sqlite(root,inventory,prefix,dest):
 
 def deploy_copy_item(root,item,target=Path('/'),call=deploy_command,account_create=deploy_create_account,inventory=None):
     source=deploy_inside(root,item['name']);dest=deploy_inside(target,item['name'])
+    if item.get('bind_only'):
+        env_safe_config_dir(dest.parent)
+        if source.is_file():
+            need(not deploy_exists(dest) and not source.stat().st_mode&0o7000,'DEPLOY_TARGET_CHANGED')
+            with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+                staged=Path(temp)/'file';shutil.copyfile(source,staged);staged.chmod(source.stat().st_mode&0o777)
+                os.chown(staged,source.stat().st_uid,source.stat().st_gid)
+                deploy_rename_new(staged,dest)
+            return 0
     need(source.is_dir() and dest.parent.is_dir() and not deploy_exists(dest),'DEPLOY_TARGET_CHANGED')
     if item.get('account'):account_create(item['account'],call)
     with tempfile.TemporaryDirectory(prefix='.rfs-deploy-',dir=dest.parent) as tmp:
@@ -2426,11 +2440,15 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     progress=RFFProgress(False);progress.phases=DEPLOY_PHASES
     progress.begin('deploy-preflight');control=deploy_control_state(call)
     roots=[deploy_inside(target,x['name']) for x in plan['items'] if x['kind']=='data' and x['state']=='restored']
+    merged=[deploy_inside(target,x['name']) for x in plan['items'] if x['kind']=='merge' and x['state']=='restored']
     def persist():atomic_json(run_path(e,data['id']),data)
     persist();progress.begin('deploy-dependencies')
     package_rows=[{'id':x['id'],'kind':'package','name':x['name'],'state':'running'} for x in chosen if x['kind']=='package']
     report['items'].extend(package_rows);persist()
     try:
+        for vendor in (x for x in chosen if x['kind']=='apt-source'):
+            env_apt_install(vendor,target,call)
+            report['items'].append(dict(id=vendor['id'],kind='apt-source',name=vendor['name'],state='success'));persist()
         deploy_dependencies(chosen,call)
         for row in package_rows:row['state']='success';row['version']=call(['dpkg-query','-W','-f=${Version}',row['name']],capture=True,timeout=20).strip()
     except Exception as exc:
@@ -2438,7 +2456,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
             if row['state']=='running':row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__
         persist();raise
     persist()
-    for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('certificates','deploy-data'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services')):
+    for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('certificates','deploy-data'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services')):
         progress.begin(phase,entries=0)
         for item in (x for x in chosen if x['kind']==kind):
             row={'id':item['id'],'kind':kind,'name':item['name'],'state':'running'};report['items'].append(row);persist()
@@ -2446,10 +2464,11 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
             try:
                 if kind=='data':
                     row['sqlite_restored']=deploy_copy_item(root,item,target,call,account_create,inventory);roots.append(deploy_inside(target,item['name']))
-                elif kind=='merge':row.update(env_merge_restore(root,item,target,inventory,call))
+                elif kind=='merge':row.update(env_merge_restore(root,item,target,inventory,call));merged.append(deploy_inside(target,item['name']))
                 elif kind=='compose':row.update(deploy_compose(root,item,inventory,roots,target,call))
-                elif kind=='container':row.update(env_container_restore(root,item,inventory,roots,target,call))
+                elif kind=='container':row.update(env_container_restore(root,item,inventory,roots+merged,target,call))
                 elif kind in ('postgresql','mysql'):row.update(env_database_restore(root,item,inventory,call))
+                elif kind=='grants':row.update(env_grant_restore(item))
                 elif kind=='unit':row.update(env_restore_unit(root,item,target,call))
                 elif kind=='certificates':row.update(env_cert_restore(root,target,call))
                 elif kind=='nginx':row.update(env_nginx_restore(root,target,call))
@@ -2532,6 +2551,114 @@ def env_extra_data(root,target,completed):
     return result
 
 
+def env_apt_recipe(root,target,path,source_os,target_os):
+    need(source_os.get('ID')==target_os.get('ID') and target_os.get('ID') in ('ubuntu','debian'),'APT_DISTRO')
+    old,new=[x.get('VERSION_CODENAME','') for x in (source_os,target_os)]
+    need(all(re.fullmatch('[a-z]+',x) for x in (old,new)),'APT_CODENAME')
+    text=deploy_read(root,path,65536)
+    lines=[x.strip() for x in text.splitlines() if x.strip() and not x.lstrip().startswith('#')]
+    if path.endswith('.list'):
+        need(len(lines)==1,'APT_FORMAT')
+        m=re.fullmatch(r'deb +\[([^]]+)\] +(\S+) +(\S+) +(.+)',lines[0]);need(m,'APT_FORMAT')
+        opts,url,suite,components=m.groups()
+        fields={}
+        for token in opts.split():
+            k,sep,v=token.partition('=')
+            need(sep and k in ('arch','signed-by') and k not in fields,'APT_OPTION')
+            fields[k]=v
+        arch=fields.get('arch','').replace(',',' ');key=fields.get('signed-by','')
+    else:
+        fields={}
+        for line in lines:
+            k,sep,v=line.partition(':')
+            need(sep and k in ('Types','URIs','Suites','Components','Signed-By','Architectures') and k not in fields,'APT_OPTION')
+            fields[k]=v.strip()
+        need(fields.get('Types')=='deb','APT_FORMAT')
+        url,suite,components,key,arch=[fields.get(k,'') for k in ('URIs','Suites','Components','Signed-By','Architectures')]
+    need(re.fullmatch(r'https://[A-Za-z0-9.-]+/[A-Za-z0-9_./-]*',url) and suite in (old,'stable') and re.fullmatch('[A-Za-z0-9_ -]+',components) and re.fullmatch('[a-z0-9 ]*',arch),'APT_FORMAT')
+    need(re.fullmatch(r'/(?:etc/apt/keyrings|usr/share/keyrings)/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:asc|gpg)',key),'APT_KEY')
+    trusted=deploy_inside(target,key)
+    need(trusted.is_file() and trusted.stat().st_uid==os.geteuid() and not trusted.stat().st_mode&0o022,'APT_KEY')
+    suite=new if suite==old else suite
+    return f'Types: deb\nURIs: {url}\nSuites: {suite}\nComponents: {components}\nSigned-By: {key}\n'+(f'Architectures: {arch}\n' if arch else '')
+
+
+def env_apt_items(root,target,meta):
+    rows=[];notes=[]
+    base='/etc/apt/sources.list.d'
+    try:src=deploy_inside(root,base)
+    except Failure:return [],[base]
+    if not src.is_dir():return [],[]
+    for f in sorted(src.iterdir()):
+        if f.suffix not in ('.list','.sources') or f.name in ('ubuntu.sources','debian.sources'):continue
+        name=base+'/'+f.name
+        try:
+            need(re.fullmatch('[a-zA-Z0-9_.-]+',f.name),'APT_NAME')
+            body=env_apt_recipe(root,target,name,meta['source_os'],meta['target_os'])
+            dst=deploy_inside(target,base+'/'+f.stem+'.sources')
+            state='ready'
+            for path in (dst,deploy_inside(target,name)):
+                if deploy_exists(path):
+                    state='restored' if path.is_file() and path.read_text()==body else 'TARGET_EXISTS'
+                    if state=='TARGET_EXISTS':break
+            rows.append(dict(kind='apt-source',name=name,id=deploy_item_id('apt-source',name),state=state,default_select=False,body=body))
+        except (Failure,OSError,ValueError):notes.append(name)
+    return rows,notes
+
+
+def env_apt_install(item,target,call):
+    dst=deploy_inside(target,'/etc/apt/sources.list.d/'+Path(item['name']).stem+'.sources')
+    env_safe_config_dir(dst.parent)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        f=Path(tmp)/'vendor.sources';f.write_text(item['body']);f.chmod(0o644)
+        deploy_rename_new(f,dst)
+    try:call(['apt-get','-o','Dir::Etc::sourcelist='+str(dst),'-o','Dir::Etc::sourceparts=-','-o','APT::Update::Error-Mode=any','update'],timeout=300)
+    except Exception:
+        if dst.is_file() and dst.read_text()==item['body']:dst.unlink()
+        raise
+
+
+def env_db_grants(kind,name):
+    if not ENV_DB.fullmatch(name):return []
+    if kind=='postgresql':
+        query="""SELECT r.rolname, p.privilege_type FROM pg_database d CROSS JOIN LATERAL aclexplode(coalesce(d.datacl,acldefault('d',d.datdba))) p JOIN pg_roles r ON r.oid=p.grantee WHERE NOT r.rolsuper AND d.datname=current_database()"""
+        cmd=['runuser','-u','postgres','--','psql','-XAt','-F','\t','--dbname='+name,'-c',query]
+    else:
+        query="""SELECT SUBSTRING_INDEX(TRIM(BOTH "'" FROM GRANTEE),"'@'",1), PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE LIKE "%@'localhost'" AND TABLE_SCHEMA='"""+name+"'"
+        cmd=['mysql','--protocol=socket','--batch','--skip-column-names','-e',query]
+    return env_grant_filter(kind,[line.split('\t') for line in env_db_command(cmd,capture=True,timeout=30,sensitive=True).splitlines()])
+
+
+def env_grant_filter(kind,rows):
+    allowed=('CONNECT','CREATE','TEMPORARY') if kind=='postgresql' else ('SELECT','INSERT','UPDATE','DELETE','CREATE','ALTER','INDEX','EXECUTE','SHOW VIEW','CREATE VIEW','REFERENCES','TRIGGER','DROP')
+    if not isinstance(rows,list):return []
+    return sorted([u,p] for row in rows if isinstance(row,list) and len(row)==2 for u,p in [row] if isinstance(u,str) and re.fullmatch('[a-zA-Z_][a-zA-Z0-9_]{0,31}',u) and not u.lower().startswith(('pg_','mysql','root','postgres','rfs_')) and p in allowed)[:128]
+
+
+def env_grant_restore(item,dbcall=None):
+    if dbcall is None:dbcall=env_db_command
+    kind=item['engine'];name=item['name']
+    need(ENV_DB.fullmatch(name),'DEPLOY_DB_NAME_INVALID')
+    grants=env_grant_filter(kind,item['grants'])
+    need(grants and grants==item['grants'],'DEPLOY_GRANTS_INVALID')
+    users=sorted({x for x,_ in grants})
+    if kind=='postgresql':
+        cmd=['runuser','-u','postgres','--','psql','-XAt','-v','ON_ERROR_STOP=1','--dbname=postgres']
+        sql=['BEGIN']+[f'CREATE ROLE "{u}" NOLOGIN' for u in users]+[f'GRANT {p} ON DATABASE "{name}" TO "{u}"' for u,p in grants]+['COMMIT']
+        dbcall([*cmd,'-c',';'.join(sql)],timeout=60)
+    else:
+        cmd=['mysql','--no-defaults','--protocol=socket','--user=root','--batch','--skip-column-names']
+        db=name.replace('_','\\_')
+        accounts=','.join(f"'{u}'@'localhost'" for u in users)
+        dbcall([*cmd,'-e','CREATE USER '+accounts+' ACCOUNT LOCK'],timeout=60)
+        try:
+            for u,p in grants:dbcall([*cmd,'-e',f"GRANT {p} ON `{db}`.* TO '{u}'@'localhost'"],timeout=60)
+        except Exception:
+            dbcall([*cmd,'-e','DROP USER '+','.join(f"'{u}'@'localhost'" for u in users)],timeout=60)
+            raise
+    return dict(roles=len(users),grants=len(grants),login_enabled=False)
+
+
 def env_database_items(root,inventory,completed):
     result=[];omitted=[];seen=set()
     cap=inventory['_deploy_capture']
@@ -2549,6 +2676,10 @@ def env_database_items(root,inventory,completed):
         ident=deploy_item_id(kind,name)
         package='postgresql' if kind=='postgresql' else ('mysql-server' if any(x=='mysql-server' or x.startswith('mysql-server-') for x in source) else 'mariadb-server')
         result.append({'id':ident,'kind':kind,'name':name,'file':filename,'package':package,'state':'restored' if ident in completed else 'ready'})
+        grants=env_grant_filter(kind,db.get('db_grants'))
+        if grants:
+            gid=deploy_item_id('grants',kind+'/'+name)
+            result.append(dict(kind='grants',engine=kind,name=name,id=gid,state='restored' if gid in completed else 'ready',grants=grants,depends=[ident],default_select=False))
     return result,omitted
 
 
@@ -2715,17 +2846,50 @@ def env_restore_unit(root,item,target,call=deploy_command):
 
 # W4.16A: additive web data recovery and portable standalone containers.
 # No live OS, control-plane configuration, or existing application files are replaced.
+def env_bind_items(root,target,items,completed):
+    # Only missing application paths, never the Docker socket or a host tree.
+    try: base=deploy_inside(root,'/var/lib/docker/containers')
+    except Failure:return
+    if not base.is_dir():return
+    paths=set()
+    for entry in base.iterdir():
+        try:
+            cfg,_=env_container_config(root,entry.name)
+            for m in (cfg.get('MountPoints') or {}).values():
+                if isinstance(m,dict) and m.get('Type')=='bind' and isinstance(m.get('Source'),str):paths.add(m['Source'])
+        except (Failure,OSError,ValueError,TypeError,AttributeError):continue
+    for name in sorted(paths,key=lambda p:(p.count('/'),p)):
+        if not re.fullmatch(r'/(?:opt|srv|var/www|root|etc|var/lib)/[A-Za-z0-9._/-]+',name):continue
+        if name.startswith('/root/') and name.count('/')==2:continue
+        if name.startswith(('/etc/','/var/lib/')) and not any(name.startswith(p+'/') for p in ENV_EXTRA_ROOTS):continue
+        if any(name==p or name.startswith(p+'/') for p in DEPLOY_PROTECTED) or '/.' in name or 'routerforge' in name.lower():continue
+        if any(x['state'] in ('ready','restored') and (name==x['name'] or name.startswith(x['name']+'/')) for x in items):continue
+        try:
+            src=deploy_inside(root,name);dst=deploy_inside(target,name)
+            if not (src.is_dir() or src.is_file()) or not dst.parent.is_dir():continue
+            if src.is_file() and src.stat().st_mode&0o7000:continue
+            env_safe_config_dir(dst.parent)
+            ident=deploy_item_id('bind',name)
+            if deploy_exists(dst) and ident not in completed:continue
+            items.append(dict(kind='data',id=ident,name=name,account=None,bind_only=True,default_select=False,state='restored' if deploy_exists(dst) else 'ready'))
+        except (Failure,OSError):continue
+
+
+def env_merge_allowed(name):
+    return name not in DEPLOY_PROTECTED and (name.startswith('/var/www/') or name in ENV_EXTRA_ROOTS or name in {prefix+'/'+app for prefix in ('/srv','/opt','/root') for app in ENV_APP_DIRS})
+
+
 def env_web_merge_items(items,root,target,completed):
     for index,item in enumerate(items):
         name=item['name']
-        if item['kind']!='data' or item['state']!='TARGET_EXISTS' or not name.startswith('/var/www/') or name in DEPLOY_PROTECTED:continue
+        if item['kind']!='data' or item['state']!='TARGET_EXISTS' or not env_merge_allowed(name):continue
         try:
             src=deploy_inside(root,name);dst=deploy_inside(target,name)
             if not src.is_dir() or not dst.is_dir():continue
             st=dst.stat();parent=dst.parent.stat()
             if st.st_uid!=os.geteuid() or st.st_mode&0o022 or parent.st_uid!=os.geteuid() or parent.st_mode&0o022 or os.path.ismount(dst):continue
             ident=deploy_item_id('merge',name)
-            items[index]={'id':ident,'kind':'merge','name':name,'state':'restored' if ident in completed else 'ready','policy':'missing-only'}
+            items[index]={'id':ident,'kind':'merge','name':name,'state':'restored' if ident in completed else 'ready','policy':'missing-only','default_select':name.startswith('/var/www/')}
         except (Failure,OSError):continue
 
 
@@ -2773,7 +2937,7 @@ def env_merge_tree(source,dest):
 
 
 def env_merge_restore(root,item,target,inventory,call=deploy_command):
-    name=item['name'];need(name.startswith('/var/www/') and name not in DEPLOY_PROTECTED and item.get('policy')=='missing-only','DEPLOY_MERGE_UNSUPPORTED')
+    name=item['name'];need(env_merge_allowed(name) and item.get('policy')=='missing-only','DEPLOY_MERGE_UNSUPPORTED')
     src=deploy_inside(root,name);dst=deploy_inside(target,name)
     need(src.is_dir() and dst.is_dir(),'DEPLOY_MERGE_TARGET_CHANGED')
     parent=dst.parent.stat();need(parent.st_uid==os.geteuid() and not parent.st_mode&0o022,'DEPLOY_MERGE_TARGET_UNSAFE')
@@ -2819,6 +2983,16 @@ def env_network_recipe(config,host,inventory):
     if mode in ('default','bridge') and set(nets)<= {'bridge'}:
         need(all(isinstance(n,dict) and not any(n.get(k) for k in ('IPAMConfig','Links','Aliases','DriverOpts')) for n in nets.values()),'DEPLOY_CONTAINER_NETWORK_ENDPOINT_UNSUPPORTED')
         return 'bridge',{},[]
+    # A Docker network connect/disconnect can leave a stale primary mode.
+    builtin=False
+    if mode in ('default','bridge') and nets:
+        if 'bridge' in nets:
+            bridge=nets['bridge']
+            need(isinstance(bridge,dict) and not any(bridge.get(k) for k in ('IPAMConfig','Links','Aliases','DriverOpts')),'DEPLOY_CONTAINER_NETWORK_ENDPOINT_UNSUPPORTED')
+            nets={k:v for k,v in nets.items() if k!='bridge'}
+            builtin=True
+        need(builtin or len(nets)==1,'DEPLOY_CONTAINER_NETWORK_MODE_UNSUPPORTED')
+        mode=next(iter(nets))
     # Docker can store the network ID rather than its name in HostConfig.
     if mode not in nets and re.fullmatch(r'[a-f0-9]{12,64}',mode):
         matches=[name for name,ep in nets.items() if isinstance(ep,dict) and isinstance(ep.get('NetworkID'),str) and ep['NetworkID'].startswith(mode)]
@@ -2858,6 +3032,9 @@ def env_network_recipe(config,host,inventory):
             endpoint['IPAMConfig']={'IPv4Address':str(addr)}
         endpoints[name]=endpoint
         profiles.append({'name':name,'subnet':str(subnet),'gateway':str(gateway),'legacy':legacy})
+    if builtin:
+        endpoints={'bridge':{},**endpoints}
+        mode='bridge'
     return mode,endpoints,profiles
 
 
@@ -2954,7 +3131,7 @@ def env_container_spec(root,ident,name,inventory,items):
             mount={'Type':'volume','Source':source,'Target':dest,'ReadOnly':not m['RW'],'VolumeOptions':{'NoCopy':True}}
         elif typ=='bind':
             source=m.get('Source');need(isinstance(source,str) and not spec.get('VolumeOptions'),'DEPLOY_CONTAINER_BIND_INVALID')
-            owner=next((x for x in items if x['kind']=='data' and x['state'] in ('ready','restored') and (source==x['name'] or source.startswith(x['name']+'/'))),None)
+            owner=next((x for x in items if x['kind'] in ('data','merge') and x['state'] in ('ready','restored') and (source==x['name'] or source.startswith(x['name']+'/'))),None)
             need(owner and deploy_inside(root,source).exists(),'DEPLOY_CONTAINER_BIND_NOT_PORTABLE');depends.add(owner['id'])
             mount={'Type':'bind','Source':source,'Target':dest,'ReadOnly':not m['RW']}
         else:raise Failure('DEPLOY_CONTAINER_MOUNT_TYPE_UNSUPPORTED')
@@ -3003,11 +3180,15 @@ def env_standalone_items(root,inventory,data_items,completed):
             need(len(matches)==1,'DEPLOY_CONTAINER_METADATA_MISSING_OR_AMBIGUOUS')
             source_cfg,source_host=env_container_config(root,matches[0]);source_mode=source_host.get('NetworkMode') or 'default'
             if isinstance(source_mode,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',source_mode):item['network_mode']=source_mode
+            points=source_cfg.get('MountPoints') or {}
+            if isinstance(points,dict):
+                item['bind_paths']=[m['Source'] for m in points.values() if isinstance(m,dict) and m.get('Type')=='bind' and isinstance(m.get('Source'),str)]
             body,_,_,volumes,depends=env_container_spec(root,matches[0],name,inventory,data_items)
             status=row.get('status','');need(isinstance(status,str) and (status.startswith(('Up ','Exited ','Created')) or status=='Created') and '(Paused)' not in status and '(Restarting)' not in status,'DEPLOY_CONTAINER_STATE_UNSUPPORTED')
             item.update(source_id=matches[0],depends=depends,volumes=volumes,start=status.startswith('Up '),image_mode='overlay-rebuild' if env_overlay_has_changes(env_overlay_diff(root,matches[0])) else 'exact-image')
             cfg,host=env_container_config(root,matches[0]);mode,endpoints,profiles=env_network_recipe(cfg,host,inventory)
             item.update(network_mode=mode,network_reconstructed=any(p['legacy'] for p in profiles),network_profiles=profiles,network_endpoints=endpoints)
+            if item.get('bind_paths'):item['default_select']=False
             if mode=='host' or profiles or body['HostConfig'].get('CapAdd') or body['HostConfig'].get('Devices'):item.update(default_select=False,host_access_review=True)
             if ident in completed:item['state']='restored'
         except (Failure,OSError,ValueError,TypeError,KeyError) as exc:item['state']=str(exc).split(' / ')[0] if isinstance(exc,Failure) else 'DEPLOY_CONTAINER_METADATA_INVALID'
@@ -3451,7 +3632,7 @@ def env_settings_items(root,target,completed):
     except (Failure,OSError,ValueError):notes.append('Settings / manual review: /etc/nginx')
     # Global nginx configuration and foreign distribution APT sources are not
     # replayed. Cron and vendor repositories are handled explicitly later.
-    for name in ('/etc/caddy','/etc/haproxy','/etc/apt/sources.list.d'):
+    for name in ('/etc/caddy','/etc/haproxy'):
         try:
             p=deploy_inside(root,name)
             if p.is_dir() and any(p.iterdir()):notes.append('Settings / manual review: '+name)
@@ -3477,29 +3658,37 @@ def env_unit_definitions(root,target,items,completed,omitted):
                     need(not p.is_symlink() and p.is_file() and ENV_CONFIG_NAME.fullmatch(p.name) and p.name.endswith('.conf') and p.stat().st_size<=64*1024,'DEPLOY_UNIT_DROPINS_UNSUPPORTED');files.append(name+'.d/'+p.name)
             texts=[deploy_read(root,'/etc/systemd/system/'+rel,64*1024) for rel in files]
             need(any(re.search(r'^\s*ExecStart\s*=\s*\S',text,re.M) for text in texts),'DEPLOY_UNIT_EXECUTABLE_MISSING')
-            depends=[];assets=[];conflict=False
+            depends=[];assets=[];conflict=False;paths=[];replace_assets={}
             for row in items:
                 if row['kind'] not in ('data','merge'):continue
                 pattern=re.escape(row['name'])+r'(?=/|[\s\"\';]|$)'
                 if any(re.search(pattern,text) for text in texts):
                     if row['state'] in ('ready','restored'):depends.append(row['id'])
-                    else:conflict=True
+                    else:conflict=True;paths.append(row['name'])
             for path in sorted(set(re.findall(r'/(?:usr/local/(?:bin|sbin)|etc/default|etc/sysconfig)/[A-Za-z0-9_.-]+', '\n'.join(texts)))):
-                if 'routerforge' in path.lower() or path in DEPLOY_PROTECTED:conflict=True;continue
+                if 'routerforge' in path.lower() or path in DEPLOY_PROTECTED:conflict=True;paths.append(path);continue
                 try:
                     asset=deploy_inside(root,path);dest=deploy_inside(target,path)
                     if not asset.is_file():continue
                     st=asset.stat();need(st.st_uid==os.geteuid() and not st.st_mode&0o7022 and st.st_size<=64*1024*1024,'DEPLOY_UNIT_ASSET_UNSAFE')
-                    if deploy_exists(dest) and not env_config_same(asset,dest):conflict=True;continue
-                    if not dest.parent.is_dir():conflict=True;continue
+                    if deploy_exists(dest) and not env_config_same(asset,dest):
+                        need(dest.is_file() and dest.stat().st_size<=64*1024*1024,'DEPLOY_UNIT_ASSET_UNSAFE')
+                        env_safe_config_dir(dest.parent)
+                        replace_assets[path]=hashlib.sha256(dest.read_bytes()).hexdigest()
+                        paths.append(path)
+                    if not dest.parent.is_dir():conflict=True;paths.append(path);continue
                     assets.append(path)
-                except (Failure,OSError):conflict=True
+                except (Failure,OSError):conflict=True;paths.append(path)
             ident=deploy_item_id('unit-definition',name)
             exists=deploy_exists(dst) or deploy_exists(dst.with_name(name+'.d'))
             matches=exists and not conflict and env_unit_definition_matches(root,target,name,files,assets)
             state='restored' if matches else ('TARGET_EXISTS' if exists else 'ready')
             if state=='ready' and conflict:state='UNIT_ASSET_CONFLICT'
-            result.append({'id':ident,'kind':'unit-definition','name':name,'state':state,'files':files,'assets':assets,'depends':sorted(set(depends)),'default_select':False,'activation_pending':True})
+            replacement={}
+            if state=='TARGET_EXISTS' and not conflict and dst.is_file() and not deploy_exists(dst.with_name(name+'.d')) and len(files)==1 and dst.stat().st_size<=65536:
+                replacement={'replace_hash':hashlib.sha256(dst.read_bytes()).hexdigest()}
+                state='ready'
+            result.append({'replace_assets':replace_assets,'conflicts':paths,**replacement,'id':ident,'kind':'unit-definition','name':name,'state':state,'files':files,'assets':assets,'depends':sorted(set(depends)),'default_select':False,'activation_pending':True})
         except (Failure,OSError,ValueError):continue
     return result
 
@@ -3524,11 +3713,54 @@ def env_unit_definition_matches(root,target,name,files,assets):
     except (Failure,OSError,ValueError):return False
 
 
+@contextlib.contextmanager
+def env_replace_file(item,dst):
+    if not item.get('replace_hash'):
+        yield None
+        return
+    env_safe_config_dir(dst.parent)
+    need(not dst.is_symlink() and dst.is_file() and hashlib.sha256(dst.read_bytes()).hexdigest()==item['replace_hash'],'DEPLOY_TARGET_CHANGED')
+    old=dst.with_name('.rfs-previous-'+uuid.uuid4().hex)
+    deploy_rename_new(dst,old)
+    try:yield old
+    except Exception:
+        if not deploy_exists(dst):deploy_rename_new(old,dst)
+        raise
+
+
 def env_unit_definition_restore(root,item,target,call=deploy_command):
+    with contextlib.ExitStack() as stack:
+        previous=[]
+        for path,h in item.get('replace_assets',{}).items():
+            need(path in item['assets'] and 'routerforge' not in path.lower() and path not in DEPLOY_PROTECTED,'DEPLOY_UNIT_ASSET_UNSAFE')
+            dst=deploy_inside(target,path)
+            if env_config_same(deploy_inside(root,path),dst):continue
+            previous.append(str(stack.enter_context(env_replace_file({'replace_hash':h},dst))))
+        result=env_publish_definition(root,item,target,call)
+        if previous:result['previous_assets']=previous
+        return result
+
+
+def env_publish_definition(root,item,target,call=deploy_command):
+    if not item.get('replace_hash'):return env_install_definition(root,item,target,call)
+    name=item['name'];need(ENV_UNIT.fullmatch(name) and not ENV_CONTROL_UNIT.match(name),'DEPLOY_UNIT_UNSUPPORTED')
+    dst=deploy_inside(target,'/etc/systemd/system/'+name)
+    need(call(['systemctl','show','--property=ActiveState','--value',name],capture=True,timeout=20).strip() in ('inactive','failed'),'DEPLOY_UNIT_ALREADY_ACTIVE')
+    need(call(['systemctl','show','--property=UnitFileState','--value',name],capture=True,timeout=20).strip() in ('disabled','static'),'DEPLOY_UNIT_ALREADY_ENABLED')
+    try:
+        with env_replace_file(item,dst) as old:
+            result=env_install_definition(root,item,target,call)
+            return dict(result,previous=str(old))
+    except Exception:
+        call(['systemctl','daemon-reload'],timeout=30)
+        raise
+
+
+def env_install_definition(root,item,target,call=deploy_command):
     name=item['name'];need(ENV_UNIT.fullmatch(name) and not ENV_CONTROL_UNIT.match(name),'DEPLOY_UNIT_UNSUPPORTED')
     parent=deploy_inside(target,'/etc/systemd/system');env_safe_config_dir(parent)
     need(not deploy_exists(parent/name) and not deploy_exists(parent/(name+'.d')),'DEPLOY_TARGET_CHANGED')
-    need(call(['systemctl','show','--property=LoadState','--value',name],capture=True,timeout=20).strip()=='not-found','DEPLOY_UNIT_ALREADY_EXISTS')
+    if not item.get('replace_hash'):need(call(['systemctl','show','--property=LoadState','--value',name],capture=True,timeout=20).strip()=='not-found','DEPLOY_UNIT_ALREADY_EXISTS')
     published=[]
     with tempfile.TemporaryDirectory(prefix='.rfs-unit-definition-',dir=parent) as tmp:
         work=Path(tmp)
@@ -3595,7 +3827,11 @@ def env_cron_items(root,target,completed,items):
                             owner=next((x for x in items if x['kind']=='data' and x['name']=='/home/'+f.name and x.get('account') and x['state'] in ('ready','restored')),None)
                             if owner:depends=[owner['id']]
                             else:state='ACCOUNT_NOT_PORTABLE'
-                rows.append({'id':ident,'kind':'schedule','name':name,'state':state,'depends':depends,'default_select':False})
+                replacement={}
+                if state=='TARGET_EXISTS' and base=='/etc/cron.d' and dst.is_file() and dst.stat().st_size<=65536:
+                    replacement={'replace_hash':hashlib.sha256(dst.read_bytes()).hexdigest()}
+                    state='ready'
+                rows.append({**replacement,'id':ident,'kind':'schedule','name':name,'state':state,'depends':depends,'default_select':False})
             except (Failure,OSError,UnicodeError,ValueError):notes.append('Settings / manual review: '+name)
     return rows,notes
 
@@ -3603,10 +3839,10 @@ def env_cron_items(root,target,completed,items):
 def env_cron_restore(root,item,target,call=deploy_command):
     name=item['name'];need(name.startswith(('/etc/cron.d/','/var/spool/cron/crontabs/')),'DEPLOY_CRON_PATH_INVALID')
     src=env_cron_source(root,name);dst=deploy_inside(target,name)
-    need(not deploy_exists(dst),'DEPLOY_CRON_TARGET_CHANGED')
+    if not item.get('replace_hash'):need(not deploy_exists(dst),'DEPLOY_CRON_TARGET_CHANGED')
     env_safe_config_dir(dst.parent) if name.startswith('/etc/cron.d/') else None
     if name.startswith('/etc/cron.d/'):
-        with tempfile.TemporaryDirectory(prefix='.rfs-cron-',dir=dst.parent) as tmp:
+        with tempfile.TemporaryDirectory(prefix='.rfs-cron-',dir=dst.parent) as tmp, env_replace_file(item,dst) as old:
             p=Path(tmp)/'job';shutil.copyfile(src,p);p.chmod(0o644);deploy_rename_new(p,dst)
     else:
         need(target==Path('/'),'DEPLOY_CRONTAB_LIVE_TARGET_REQUIRED')
@@ -3615,7 +3851,7 @@ def env_cron_restore(root,item,target,call=deploy_command):
         except KeyError:raise Failure('DEPLOY_CRON_USER_MISSING') from None
         call(['crontab','-u',dst.name,str(src)],timeout=30)
     need(dst.is_file() and not dst.is_symlink(),'DEPLOY_CRON_COPY_FAILED')
-    return {'schedule_installed':True,'execution_verified':False}
+    return {'schedule_installed':True,'execution_verified':False,**({'previous':str(old)} if item.get('replace_hash') else {})}
 
 
 def env_unit_activation_items(root,target,inventory,definitions,completed):
@@ -3635,9 +3871,10 @@ def env_unit_activation_items(root,target,inventory,definitions,completed):
             # create aliases, load arbitrary additional unit files or change the
             # execution root. Normal Requires/Wants/After dependencies remain.
             if any(re.search(r'^\s*(?:Alias|Also|Conflicts|OnFailure|OnSuccess|PropagatesStopTo|PartOf|RootDirectory|RootImage|RequiredBy)\s*=',x,re.M) for x in texts):state='UNIT_ACTIVATION_REVIEW_REQUIRED'
-            if re.search(r'(?:firewall|ipset|iptables|nftables|netplan|netfilter|antiscan|zapret)',name,re.I) or any(re.search(r'\b(?:iptables|ipset|nft|ufw|firewall-cmd|netplan|wg-quick)\b',x) for x in texts):state='UNIT_NETWORK_REVIEW_REQUIRED'
-            if ident in completed:state='restored'
-            result.append({'id':ident,'kind':'unit-activate','name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
+            network=False
+            if re.search(r'(?:firewall|ipset|iptables|nftables|netplan|netfilter|antiscan|zapret)',name,re.I) or any(re.search(r'\b(?:iptables|ipset|nft|ufw|firewall-cmd|netplan|wg-quick)\b',x) for x in texts):network=True
+            if ident in completed and row['state']=='restored':state='restored'
+            result.append({'id':ident,'kind':'unit-activate','network_review':network,'name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
         except (Failure,OSError,ValueError):continue
     return result
 
@@ -3650,6 +3887,11 @@ def env_unit_activate(root,item,target,call=deploy_command):
         need(src.is_file() and dst.is_file() and env_config_same(src,dst),'DEPLOY_UNIT_DEFINITION_CHANGED')
     call(['systemd-analyze','verify',str(parent/name)],timeout=90)
     env_nginx_health(target);control=deploy_control_state(call)
+    if item.get('network_review'):
+        prior=call(['systemctl','show','--property=ActiveState','--value',name],capture=True,timeout=20).strip()
+        need(prior in ('inactive','failed'),'DEPLOY_UNIT_ALREADY_ACTIVE')
+        enabled=call(['systemctl','show','--property=UnitFileState','--value',name],capture=True,timeout=20).strip()
+        need(enabled in ('disabled','enabled'),'DEPLOY_UNIT_ENABLE_STATE')
     try:
         call(['systemctl','start',name],timeout=120)
         status=call(['systemctl','show','--property=ActiveState,SubState,Result,Type','--value',name],capture=True,timeout=20).splitlines()
@@ -3662,7 +3904,8 @@ def env_unit_activate(root,item,target,call=deploy_command):
     except Exception:
         try:call(['systemctl','stop',name],timeout=60)
         except Failure:pass
-        try:call(['systemctl','disable',name],timeout=60)
+        try:
+            if not item.get('network_review') or enabled!='enabled':call(['systemctl','disable',name],timeout=60)
         except Failure:pass
         raise
     return {'active':'active' in status,'enabled':True,'activation_pending':False}
