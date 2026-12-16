@@ -61,8 +61,32 @@ class Completion(unittest.TestCase):
         ident=self.container();item=self.item('container');self.assertEqual(item['state'],'ready');self.assertNotIn('Docker: standalone',self.plan()['not_migrated']);self.assertNotIn('fixture-secret',json.dumps(self.plan()))
         body,image,image_id,volumes,depends=b.env_container_spec(self.root,ident,'standalone',self.inv,[])
         self.assertEqual(body['Entrypoint'],['/bin/app','--flag']);self.assertEqual(body['Cmd'],['one','two']);self.assertEqual(body['Env'],['PRIVATE_VALUE=fixture-secret']);self.assertNotIn('Hostname',body);self.assertEqual(body['Image'],image_id);self.assertEqual(image,'fixture:1');self.assertEqual(volumes,[]);self.assertEqual(depends,[])
+    def test_host_and_custom_network_plan(self):
+        ident=self.container(host={'NetworkMode':'host'})
+        p=self.root/'var/lib/docker/containers'/ident/'config.v2.json'
+        cfg=json.loads(p.read_text());cfg['NetworkSettings']['Networks']={'host':{}};p.write_text(json.dumps(cfg))
+        item=self.item('container');self.assertEqual(item['state'],'ready');self.assertEqual(item['network_mode'],'host');self.assertFalse(item['default_select'])
+        body,*_=b.env_container_spec(self.root,ident,'standalone',self.inv,[]);self.assertEqual(body['HostConfig']['NetworkMode'],'host');self.assertNotIn('NetworkingConfig',body)
+        hp=p.with_name('hostconfig.json');hp.write_text(json.dumps({'NetworkMode':'host','CapAdd':['NET_ADMIN']}))
+        self.assertEqual(self.item('container')['state'],'DEPLOY_CONTAINER_HOST_NETWORK_PRIVILEGES_UNSUPPORTED')
+        cfg['NetworkSettings']['Networks']={'private-net':{'IPAddress':'172.29.55.2','IPPrefixLen':24,'Gateway':'172.29.55.1','Aliases':['myapp']}}
+        p.write_text(json.dumps(cfg));hp.write_text(json.dumps({'NetworkMode':'private-net'}))
+        item=self.item('container');self.assertEqual(item['state'],'ready');self.assertTrue(item['network_reconstructed']);self.assertFalse(item['default_select']);self.assertEqual(item['network_profiles'][0]['subnet'],'172.29.55.0/24')
+        self.assertEqual(item['network_endpoints']['private-net']['IPAMConfig']['IPv4Address'],'172.29.55.2')
+
+    def test_existing_definition_matches_without_replacement(self):
+        name='complex.service';unit='/etc/systemd/system/'+name;asset='/usr/local/bin/fixture-app'
+        for tree in (self.root,self.target):
+            p=tree/unit.lstrip('/');p.parent.mkdir(parents=True,exist_ok=True);p.write_text('[Service]\nExecStart=/usr/local/bin/fixture-app\n')
+            a=tree/asset.lstrip('/');a.parent.mkdir(parents=True,exist_ok=True);a.write_text('#!/bin/sh\nexit 0\n');a.chmod(0o755)
+        self.assertTrue(b.env_unit_definition_matches(self.root,self.target,name,[name],[asset]))
+        rows=b.env_unit_definitions(self.root,self.target,[],set(),['systemd: '+name]);self.assertEqual(rows[0]['state'],'restored')
+        (self.target/asset.lstrip('/')).write_text('different')
+        self.assertFalse(b.env_unit_definition_matches(self.root,self.target,name,[name],[asset]))
+        rows=b.env_unit_definitions(self.root,self.target,[],set(),['systemd: '+name]);self.assertNotEqual(rows[0]['state'],'restored')
+
     def test_container_unsupported_host_configuration(self):
-        for host in ({'NetworkMode':'host'},{'NetworkMode':'bridge','Privileged':True},{'NetworkMode':'bridge','Devices':[{'PathOnHost':'/dev/sda'}]},{'NetworkMode':'bridge','CapAdd':['SYS_MODULE']}):
+        for host in ({'NetworkMode':'container:other'},{'NetworkMode':'bridge','Privileged':True},{'NetworkMode':'bridge','Devices':[{'PathOnHost':'/dev/sda'}]},{'NetworkMode':'bridge','CapAdd':['SYS_MODULE']}):
             self.container(host=host);self.assertNotEqual(self.item('container')['state'],'ready');self.assertNotIn('Docker: standalone',self.plan()['not_migrated'])
     def test_container_writable_layer_not_silently_discarded(self):
         ident=self.container();diff=self.root/'var/lib/docker/overlay2'/ident/'diff';(diff/'changed').write_text('not in image')

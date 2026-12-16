@@ -471,7 +471,19 @@ def docker_inventory():
         for line in rows or []:
             fields=line.split('\t')
             if len(fields)==3: volumes.append(dict(zip(('name','driver','mountpoint'),fields)))
-    return {'available':True,'containers':containers,'volumes':volumes,'volume_inspection_ok':volume_ok,'truncated':len(raw)>128 or len(names)>128,'consistency':'live-files-only; database dumps are separate'}
+    networks=[];network_ids=call('network','ls','-q')
+    if network_ids is not None and 0<len(network_ids)<=128:
+        for raw_network in call('network','inspect','--format','{{json .}}',*network_ids) or []:
+            try:
+                obj=json.loads(raw_network)
+                row={k:obj.get(k) for k in ('Name','Id','Driver','Scope','EnableIPv6','Internal','Ingress','ConfigOnly')}
+                row['Options']=bool(obj.get('Options'));ipam=obj.get('IPAM') or {};pool=[]
+                for config in ipam.get('Config') or []:
+                    if not isinstance(config,dict):continue
+                    pool.append({**{k:config.get(k) for k in ('Subnet','Gateway')},'UnsupportedOptions':any(bool(v) for k,v in config.items() if k not in ('Subnet','Gateway'))})
+                row['IPAM']={'Driver':ipam.get('Driver'),'Options':bool(ipam.get('Options')),'Config':pool};networks.append(row)
+            except (ValueError,TypeError,AttributeError):continue
+    return {'available':True,'containers':containers,'volumes':volumes,'networks':networks,'volume_inspection_ok':volume_ok,'truncated':len(raw)>128 or len(names)>128,'consistency':'live-files-only; database dumps are separate'}
 
 
 def application_inventory():
@@ -2791,6 +2803,111 @@ ENV_DOCKER_HOST=set('PortBindings RestartPolicy ReadonlyRootfs CapDrop Dns DnsOp
 ENV_DOCKER_DEFAULT={'NetworkMode':('','default','bridge'),'Runtime':('','runc'),'IpcMode':('','private','shareable'),'CgroupnsMode':('','private'),'Isolation':('','default'),'VolumeDriver':('','local'),'ConsoleSize':([0,0],[]),'MemorySwappiness':(-1,None)}
 
 
+# W4.16D: recover Docker network intent without overwriting target networking.
+# Old RFF archives have endpoints but not network definitions. An explicitly
+# selected legacy bridge reconstruction is not an exact driver/options restore.
+def env_network_recipe(config,host,inventory):
+    import ipaddress
+    mode=host.get('NetworkMode') or 'default'
+    nets=(config.get('NetworkSettings') or {}).get('Networks') or {}
+    need(isinstance(mode,str) and isinstance(nets,dict),'DEPLOY_CONTAINER_NETWORK_METADATA_INVALID')
+    if mode in ('host','none'):
+        need(set(nets)<={mode},'DEPLOY_CONTAINER_NETWORK_MODE_CONFLICT')
+        need(not any(not isinstance(n,dict) or any(n.get(k) for k in ('IPAMConfig','Links','Aliases','DriverOpts')) for n in nets.values()),'DEPLOY_CONTAINER_NETWORK_ENDPOINT_UNSUPPORTED')
+        need(mode!='host' or not host.get('PortBindings'),'DEPLOY_CONTAINER_HOST_PORT_BINDINGS_UNSUPPORTED')
+        return mode,{},[]
+    if mode in ('default','bridge') and set(nets)<= {'bridge'}:
+        need(all(isinstance(n,dict) and not any(n.get(k) for k in ('IPAMConfig','Links','Aliases','DriverOpts')) for n in nets.values()),'DEPLOY_CONTAINER_NETWORK_ENDPOINT_UNSUPPORTED')
+        return 'bridge',{},[]
+    # Docker can store the network ID rather than its name in HostConfig.
+    if mode not in nets and re.fullmatch(r'[a-f0-9]{12,64}',mode):
+        matches=[name for name,ep in nets.items() if isinstance(ep,dict) and isinstance(ep.get('NetworkID'),str) and ep['NetworkID'].startswith(mode)]
+        need(len(matches)==1,'DEPLOY_CONTAINER_NETWORK_MODE_UNSUPPORTED');mode=matches[0]
+    need(mode in nets and mode not in ('default','bridge') and 1<=len(nets)<=16,'DEPLOY_CONTAINER_NETWORK_MODE_UNSUPPORTED')
+    definitions=inventory.get('docker',{}).get('networks') or []
+    need(isinstance(definitions,list),'DEPLOY_CONTAINER_NETWORK_METADATA_INVALID')
+    endpoints={};profiles=[]
+    for name,ep in sorted(nets.items()):
+        need(isinstance(name,str) and DEPLOY_NAME.fullmatch(name) and name not in ('host','none','bridge') and isinstance(ep,dict),'DEPLOY_CONTAINER_NETWORK_NAME_UNSUPPORTED')
+        need(not any(ep.get(k) for k in ('Links','DriverOpts','GlobalIPv6Address','IPv6Gateway','LinkLocalIPs')),'DEPLOY_CONTAINER_NETWORK_ENDPOINT_UNSUPPORTED')
+        aliases=ep.get('Aliases') or []
+        need(isinstance(aliases,list) and len(aliases)<=64 and all(isinstance(a,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',a) for a in aliases),'DEPLOY_CONTAINER_NETWORK_ALIAS_INVALID')
+        ipam=ep.get('IPAMConfig') or {};need(isinstance(ipam,dict) and not any(v for k,v in ipam.items() if k!='IPv4Address'),'DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED')
+        source_id=ep.get('NetworkID') or ''
+        rows=[x for x in definitions if isinstance(x,dict) and x.get('Name')==name]
+        if rows:
+            need(len(rows)==1 and (not source_id or rows[0].get('Id')==source_id),'DEPLOY_CONTAINER_NETWORK_METADATA_INVALID')
+            row=rows[0];legacy=False
+            need(row.get('Driver')=='bridge' and row.get('Scope')=='local' and not row.get('EnableIPv6') and not row.get('Internal') and not row.get('Ingress') and not row.get('ConfigOnly') and not row.get('Options'),'DEPLOY_CONTAINER_NETWORK_DRIVER_UNSUPPORTED')
+            alloc=row.get('IPAM') or {};pool=alloc.get('Config') or []
+            need(alloc.get('Driver','default')=='default' and not alloc.get('Options') and isinstance(pool,list) and len(pool)==1 and isinstance(pool[0],dict) and not any(v for k,v in pool[0].items() if k not in ('Subnet','Gateway')),'DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED')
+            subnet=ipaddress.IPv4Network(pool[0]['Subnet']);gateway=ipaddress.IPv4Address(pool[0]['Gateway'])
+        else:
+            # Never infer a driver silently; the UI labels this approximation
+            # and excludes it from recommended selection.
+            legacy=True
+            address=ipaddress.IPv4Address(ep.get('IPAddress',''));prefix=ep.get('IPPrefixLen')
+            need(type(prefix) is int and 8<=prefix<=30,'DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED')
+            subnet=ipaddress.IPv4Network((address,prefix),strict=False);gateway=ipaddress.IPv4Address(ep.get('Gateway',''))
+        need(8<=subnet.prefixlen<=30 and subnet.is_private and gateway in subnet and gateway not in (subnet.network_address,subnet.broadcast_address),'DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED')
+        requested=ipam.get('IPv4Address') or (ep.get('IPAddress') if legacy else None)
+        endpoint={}
+        if aliases:endpoint['Aliases']=aliases
+        if requested:
+            addr=ipaddress.IPv4Address(requested);need(addr in subnet and addr not in (gateway,subnet.network_address,subnet.broadcast_address),'DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED')
+            endpoint['IPAMConfig']={'IPv4Address':str(addr)}
+        endpoints[name]=endpoint
+        profiles.append({'name':name,'subnet':str(subnet),'gateway':str(gateway),'legacy':legacy})
+    return mode,endpoints,profiles
+
+
+def env_network_ensure(profiles,docker,call=deploy_command):
+    import ipaddress
+    created=[]
+    try:
+        for p in profiles:
+            name=p['name'];subnet=ipaddress.IPv4Network(p['subnet']);gateway=p['gateway']
+            label=hashlib.sha256((name+'\0'+str(subnet)+'\0'+gateway).encode()).hexdigest()
+            names=docker('network','ls','--format','{{.Name}}',capture=True,timeout=30).splitlines()
+            if name not in names:
+                routes=json.loads(call(['ip','-j','-4','route','show','table','all'],capture=True,timeout=20))
+                need(isinstance(routes,list),'DEPLOY_TARGET_ROUTE_INVENTORY_INVALID')
+                for r in routes:
+                    dst=r.get('dst','default')
+                    if dst=='default':continue
+                    try:other=ipaddress.IPv4Network(dst,strict=False)
+                    except ValueError:raise Failure('DEPLOY_TARGET_ROUTE_INVENTORY_INVALID') from None
+                    need(not subnet.overlaps(other),'DEPLOY_NETWORK_SUBNET_CONFLICT / '+name)
+                nid=docker('network','create','--driver','bridge','--subnet',str(subnet),'--gateway',gateway,'--label','com.routerforge.recovery.network='+label,name,capture=True,timeout=60).strip()
+                need(ENV_CONTAINER_ID.fullmatch(nid),'DEPLOY_NETWORK_CREATE_RESPONSE_INVALID');created.append(nid)
+            rows=json.loads(docker('network','inspect',name,capture=True,timeout=30))
+            need(isinstance(rows,list) and len(rows)==1 and isinstance(rows[0],dict),'DEPLOY_TARGET_NETWORK_CONFLICT')
+            row=rows[0];pool=(row.get('IPAM') or {}).get('Config') or []
+            need(row.get('Name')==name and row.get('Driver')=='bridge' and row.get('Scope')=='local' and not row.get('Internal') and not row.get('EnableIPv6') and not row.get('Options') and (row.get('Labels') or {}).get('com.routerforge.recovery.network')==label and len(pool)==1 and pool[0].get('Subnet')==str(subnet) and pool[0].get('Gateway')==gateway,'DEPLOY_TARGET_NETWORK_CONFLICT / '+name)
+        return created
+    except Exception:
+        env_network_cleanup(created,docker);raise
+
+
+def env_network_cleanup(created,docker):
+    for nid in reversed(created):
+        try:docker('network','rm',nid,capture=True,timeout=30)
+        except Failure:print('WARNING: DEPLOY_NETWORK_CLEANUP_FAILED',flush=True)
+
+
+def env_network_verify(container,mode,endpoints,docker):
+    if mode=='bridge' and not endpoints:return
+    rows=json.loads(docker('inspect',container,capture=True,timeout=30));need(isinstance(rows,list) and len(rows)==1,'DEPLOY_NETWORK_VERIFY_FAILED')
+    row=rows[0];live=(row.get('NetworkSettings') or {}).get('Networks') or {}
+    actual=(row.get('HostConfig') or {}).get('NetworkMode');need(actual==mode or mode in live and actual==live[mode].get('NetworkID') and bool(actual),'DEPLOY_NETWORK_VERIFY_FAILED')
+    if endpoints:
+        need(set(live)==set(endpoints),'DEPLOY_NETWORK_VERIFY_FAILED')
+        for name,ep in endpoints.items():
+            got=live[name];need(set(ep.get('Aliases',[]))<=set(got.get('Aliases') or []),'DEPLOY_NETWORK_VERIFY_FAILED')
+            if ep.get('IPAMConfig'):
+                expected=ep['IPAMConfig']['IPv4Address'];need((got.get('IPAMConfig') or {}).get('IPv4Address')==expected and (not got.get('IPAddress') or got['IPAddress']==expected),'DEPLOY_NETWORK_VERIFY_FAILED')
+
+
 def env_container_config(root,ident):
     need(isinstance(ident,str) and ENV_CONTAINER_ID.fullmatch(ident),'DEPLOY_CONTAINER_ID_INVALID')
     base='/var/lib/docker/containers/'+ident
@@ -2807,16 +2924,12 @@ def env_container_spec(root,ident,name,inventory,items):
     need(isinstance(image,str) and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}',image)) and isinstance(image_id,str) and ENV_IMAGE_ID.fullmatch(image_id),'DEPLOY_CONTAINER_IMAGE_UNSUPPORTED')
     if env_overlay_has_changes(diff):env_overlay_recipe(root,ident,image_id)
     need(all(k in ENV_DOCKER_CONFIG or not v for k,v in cfg.items()),'DEPLOY_CONTAINER_CONFIG_UNSUPPORTED')
-    need(host.get('NetworkMode','default') in ('','default','bridge'),'DEPLOY_CONTAINER_NETWORK_UNSUPPORTED')
-    nets=(config.get('NetworkSettings') or {}).get('Networks') or {}
-    need(isinstance(nets,dict) and set(nets)<= {'bridge'},'DEPLOY_CONTAINER_NETWORK_UNSUPPORTED')
-    for net in nets.values():
-        need(isinstance(net,dict) and not net.get('IPAMConfig') and not net.get('Links') and not net.get('Aliases') and not net.get('DriverOpts'),'DEPLOY_CONTAINER_NETWORK_UNSUPPORTED')
+    mode,endpoints,profiles=env_network_recipe(config,host,inventory)
     caps=host.get('CapAdd') or [];devices=host.get('Devices') or []
     need(isinstance(caps,list) and all(isinstance(x,str) and x.upper().removeprefix('CAP_') in ('NET_ADMIN','NET_RAW') for x in caps),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / CapAdd')
     need(isinstance(devices,list) and all(isinstance(x,dict) and set(x)<={'PathOnHost','PathInContainer','CgroupPermissions'} and x.get('PathOnHost')==x.get('PathInContainer')=='/dev/net/tun' and isinstance(x.get('CgroupPermissions'),str) and bool(x['CgroupPermissions']) and set(x['CgroupPermissions'])<=set('rwm') for x in devices),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Devices')
     for k,v in host.items():
-        if k in ENV_DOCKER_HOST or k in ('Binds','Mounts','CapAdd','Devices'):continue
+        if k in ENV_DOCKER_HOST or k in ('Binds','Mounts','CapAdd','Devices','NetworkMode'):continue
         if k in ENV_DOCKER_DEFAULT and v in ENV_DOCKER_DEFAULT[k]:continue
         need(not v,'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / '+k)
     need(not host.get('AutoRemove'),'DEPLOY_CONTAINER_AUTOREMOVE_UNSUPPORTED')
@@ -2857,7 +2970,9 @@ def env_container_spec(root,ident,name,inventory,items):
     # Pin the verified local image ID, not a mutable tag, for actual creation.
     body['Image']=image_id
     body['HostConfig']={k:v for k,v in host.items() if k in ENV_DOCKER_HOST and v is not None}
-    body['HostConfig'].update(NetworkMode='bridge',Mounts=mounts)
+    need(mode!='host' or not caps and not devices,'DEPLOY_CONTAINER_HOST_NETWORK_PRIVILEGES_UNSUPPORTED')
+    body['HostConfig'].update(NetworkMode=mode,Mounts=mounts)
+    if endpoints:body['NetworkingConfig']={'EndpointsConfig':endpoints}
     if caps:body['HostConfig']['CapAdd']=caps
     if devices:body['HostConfig']['Devices']=devices
     for key in ('IpcMode','CgroupnsMode','Runtime'):
@@ -2886,10 +3001,14 @@ def env_standalone_items(root,inventory,data_items,completed):
         item={'id':ident,'kind':'container','name':name,'state':'ready','depends':[]}
         try:
             need(len(matches)==1,'DEPLOY_CONTAINER_METADATA_MISSING_OR_AMBIGUOUS')
+            source_cfg,source_host=env_container_config(root,matches[0]);source_mode=source_host.get('NetworkMode') or 'default'
+            if isinstance(source_mode,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}',source_mode):item['network_mode']=source_mode
             body,_,_,volumes,depends=env_container_spec(root,matches[0],name,inventory,data_items)
             status=row.get('status','');need(isinstance(status,str) and (status.startswith(('Up ','Exited ','Created')) or status=='Created') and '(Paused)' not in status and '(Restarting)' not in status,'DEPLOY_CONTAINER_STATE_UNSUPPORTED')
             item.update(source_id=matches[0],depends=depends,volumes=volumes,start=status.startswith('Up '),image_mode='overlay-rebuild' if env_overlay_has_changes(env_overlay_diff(root,matches[0])) else 'exact-image')
-            if body['HostConfig'].get('CapAdd') or body['HostConfig'].get('Devices'):item.update(default_select=False,host_access_review=True)
+            cfg,host=env_container_config(root,matches[0]);mode,endpoints,profiles=env_network_recipe(cfg,host,inventory)
+            item.update(network_mode=mode,network_reconstructed=any(p['legacy'] for p in profiles),network_profiles=profiles,network_endpoints=endpoints)
+            if mode=='host' or profiles or body['HostConfig'].get('CapAdd') or body['HostConfig'].get('Devices'):item.update(default_select=False,host_access_review=True)
             if ident in completed:item['state']='restored'
         except (Failure,OSError,ValueError,TypeError,KeyError) as exc:item['state']=str(exc).split(' / ')[0] if isinstance(exc,Failure) else 'DEPLOY_CONTAINER_METADATA_INVALID'
         result.append(item)
@@ -2926,6 +3045,7 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
     def docker(*args,**kwargs):return call(['docker','--host','unix:///var/run/docker.sock',*args],**kwargs)
     data_items=[{'kind':'data','name':'/'+str(x.relative_to(target)),'id':'restored','state':'restored'} for x in roots]
     body,image,image_id,volumes,_=env_container_spec(root,ident,name,inventory,data_items)
+    cfg,host=env_container_config(root,ident);mode,endpoints,profiles=env_network_recipe(cfg,host,inventory)
     for m in body['HostConfig']['Mounts']:
         if m['Type']=='bind':deploy_path_in_roots(m['Source'],roots,target)
     existing=docker('ps','-a','--format','{{.Names}}',capture=True,timeout=30).splitlines();need(name not in existing,'DEPLOY_CONTAINER_EXISTS')
@@ -2940,9 +3060,10 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
         except Failure:
             docker('pull',image,timeout=1800);found=docker('image','inspect','--format','{{.Id}}',image,capture=True,timeout=30).strip()
         need(found==image_id,'DEPLOY_CONTAINER_IMAGE_VERSION_CHANGED')
-    token=uuid.uuid4().hex;created=[];container=None
+    token=uuid.uuid4().hex;created=[];container=None;networks_created=[]
     def owned(v):return docker('volume','inspect','--format','{{index .Labels "com.routerforge.recovery"}}',v,capture=True,timeout=30).strip()==token
     try:
+        networks_created=env_network_ensure(profiles,docker,call)
         for v in volumes:
             docker('volume','create','--label','com.routerforge.recovery='+token,v,capture=True,timeout=30)
             need(owned(v),'DEPLOY_TARGET_VOLUME_EXISTS');created.append(v)
@@ -2959,6 +3080,7 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
                 if state in ('running none','running healthy'):break
                 need(state=='running starting' and time.monotonic()<deadline,'DEPLOY_CONTAINER_NOT_RUNNING_OR_HEALTHY');time.sleep(2)
         else:need(docker('inspect','--format','{{.State.Status}}',container,capture=True,timeout=30).strip()=='created','DEPLOY_CONTAINER_STATE_VERIFY_FAILED')
+        env_network_verify(container,mode,endpoints,docker)
     except Exception:
         if container:
             try:docker('rm','-f',container,capture=True,timeout=60)
@@ -2967,8 +3089,9 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
             try:
                 if owned(v):docker('volume','rm',v,capture=True,timeout=60)
             except Failure:print('WARNING: DEPLOY_VOLUME_CLEANUP_FAILED / '+v,flush=True)
+        env_network_cleanup(networks_created,docker)
         raise
-    result={'running':bool(item['start']),'volumes':len(volumes),'image_verified':True,'image_rebuilt':rebuilt}
+    result={'running':bool(item['start']),'volumes':len(volumes),'image_verified':True,'image_rebuilt':rebuilt,'network_mode':mode,'network_reconstructed':any(p['legacy'] for p in profiles)}
     if rebuilt:result.update(source_image_id=image_id,target_image_id=body['Image'],layer_report=layer_report)
     return result
 
@@ -3372,11 +3495,33 @@ def env_unit_definitions(root,target,items,completed,omitted):
                     assets.append(path)
                 except (Failure,OSError):conflict=True
             ident=deploy_item_id('unit-definition',name)
-            state='restored' if ident in completed and dst.is_file() else ('TARGET_EXISTS' if deploy_exists(dst) or deploy_exists(dst.with_name(name+'.d')) else 'ready')
+            exists=deploy_exists(dst) or deploy_exists(dst.with_name(name+'.d'))
+            matches=exists and not conflict and env_unit_definition_matches(root,target,name,files,assets)
+            state='restored' if matches else ('TARGET_EXISTS' if exists else 'ready')
             if state=='ready' and conflict:state='UNIT_ASSET_CONFLICT'
             result.append({'id':ident,'kind':'unit-definition','name':name,'state':state,'files':files,'assets':assets,'depends':sorted(set(depends)),'default_select':False,'activation_pending':True})
         except (Failure,OSError,ValueError):continue
     return result
+
+
+def env_unit_definition_matches(root,target,name,files,assets):
+    # Recognize an already-installed definition, not an already-running service.
+    # Extra drop-ins or missing assets can change behavior and remain conflicts.
+    try:
+        prefix='/etc/systemd/system/'
+        drop=deploy_inside(target,prefix+name+'.d')
+        expected={rel.split('/',1)[1] for rel in files if '/' in rel}
+        if deploy_exists(drop):
+            env_safe_config_dir(drop)
+            if {p.name for p in drop.iterdir()}!=expected:return False
+        elif expected:return False
+        for path in [prefix+rel for rel in files]+list(assets):
+            src=deploy_inside(root,path);dst=deploy_inside(target,path)
+            if not src.is_file() or not dst.is_file():return False
+            st=dst.stat()
+            if st.st_uid!=os.geteuid() or st.st_mode&0o7022 or not env_config_same(src,dst):return False
+        return True
+    except (Failure,OSError,ValueError):return False
 
 
 def env_unit_definition_restore(root,item,target,call=deploy_command):
@@ -3492,7 +3637,7 @@ def env_unit_activation_items(root,target,inventory,definitions,completed):
             if any(re.search(r'^\s*(?:Alias|Also|Conflicts|OnFailure|OnSuccess|PropagatesStopTo|PartOf|RootDirectory|RootImage|RequiredBy)\s*=',x,re.M) for x in texts):state='UNIT_ACTIVATION_REVIEW_REQUIRED'
             if re.search(r'(?:firewall|ipset|iptables|nftables|netplan|netfilter|antiscan|zapret)',name,re.I) or any(re.search(r'\b(?:iptables|ipset|nft|ufw|firewall-cmd|netplan|wg-quick)\b',x) for x in texts):state='UNIT_NETWORK_REVIEW_REQUIRED'
             if ident in completed:state='restored'
-            result.append({'id':ident,'kind':'unit-activate','name':name,'state':state,'depends':[row['id']],'default_select':False,'files':row['files']})
+            result.append({'id':ident,'kind':'unit-activate','name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
         except (Failure,OSError,ValueError):continue
     return result
 
