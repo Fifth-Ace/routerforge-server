@@ -110,3 +110,13 @@ connections; background backup jobs are not stopped.
 
 A successful local TLS probe is not proof of Internet reachability; the
 RouterForge connection check verifies the external path.
+
+### Common SFTP / RFF profiles and backup dependencies
+
+DEV: RouterForge can explicitly import an existing managed SFTP/RFF profile from an authenticated full-access RFS connection, keep its credentials in its encrypted local vault, and attach it to another RFS over verified HTTPS. The source export operation is reserved for full-access tokens; the RouterForge web API returns only metadata. New managed SFTP/RFF profiles created through native RouterForge management are saved to the common vault when possible. Source jobs, retention, archives and encryption keys are never copied. Other storage formats remain server-local. The vault is not included in ordinary portable configuration exports.
+
+Backup RPC exposes `dependency-install` with fixed names `restic`, `rff`, `smb`, `nfs`, `sftp`. It starts the existing persistent backup worker and installs only the selected APT dependencies (no OS upgrade or package removals). Status is available through runs/run and capabilities. The package transaction cannot be cancelled mid-dpkg.
+
+Общие SFTP/RFF профили сохраняются на роутере отдельно от локальных профилей VPS. Первичный импорт существующих учётных данных требует полного доступа к исходному RFS. Установка зависимостей выполняется фоновой задачей, без SSH и обновления всей ОС.
+
+Recovery stream failures retain the original TAR/RFF exception (including the affected member where available), with bounded Zstd diagnostics in the operation log. The authenticated envelope, full inspection and isolated extraction are unchanged.

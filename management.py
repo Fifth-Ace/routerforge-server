@@ -83,8 +83,15 @@ def backup_rpc(request, app=APP):
     if len(raw) > REQUEST_MAX:
         return error('RPC_REQUEST_SIZE')
     env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LC_ALL': 'C.UTF-8'}
+    args=[sys.executable, '-B', str(app/'backup.py'), 'rpc']
+    if request.get('action')=='shared-storage-export':
+        if set(request)!={'action','profile'} or not isinstance(request['profile'],str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,47}',request['profile']):
+            return error('INVALID_MANAGEMENT_REQUEST')
+        if not native_full_enabled():return error('RFS_FULL_ACCESS_DISABLED')
+        args=[sys.executable, '-B', str(app/'backup.py'), 'shared-storage-export',request['profile']]
+        raw=b''
     try:
-        p = subprocess.run([sys.executable, '-B', str(app/'backup.py'), 'rpc'], input=raw,
+        p = subprocess.run(args, input=raw,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=85)
         if p.returncode or len(p.stdout) > RESPONSE_MAX:
             return error('MANAGEMENT_RPC_FAILED')
