@@ -2167,6 +2167,7 @@ def deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
             except Failure:state='TARGET_PATH_LINK'
             items.append({'id':ident_item,'kind':'data','name':name,'state':state,'account':account})
     items.extend(env_extra_data(root,target,completed))
+    env_web_merge_items(items,root,target,completed)
     data_items=list(items)
     packages,package_notes=env_packages(root,target,inventory,completed);items.extend(packages);omitted.extend(package_notes)
     databases,db_notes=env_database_items(root,inventory,completed);items.extend(databases);omitted.extend(db_notes)
@@ -2197,6 +2198,9 @@ def deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
         item_id=deploy_item_id('compose',project)
         if item_id in completed:state='restored'
         items.append({'id':item_id,'kind':'compose','name':project,'state':state,'files':files if state=='ready' else [],'depends':sorted(depends)})
+    standalone=env_standalone_items(root,inventory,data_items,completed);items.extend(standalone)
+    recovered={'Docker: '+x['name'] for x in standalone if x['state'] in ('ready','restored')}
+    omitted=[x for x in omitted if x not in recovered]
     units,unit_notes=env_custom_units(root,target,inventory,items,completed);items.extend(units);omitted.extend(unit_notes);omitted.extend(env_remaining_notes(root))
     need(len(items)<=DEPLOY_PATH_LIMIT,'DEPLOY_TOO_MANY_ITEMS')
     # A data migration never silently claims the old system or native services
@@ -2230,8 +2234,11 @@ def deploy_command(argv, capture=False, cwd=None, timeout=None):
 def deploy_dependencies(items, call=deploy_command):
     packages=[]
     if not shutil.which('rsync'):packages.append('rsync')
-    if any(x['kind']=='compose' for x in items):
-        if not shutil.which('docker'):packages.extend(['docker.io','docker-compose-v2'])
+    docker_needed=any(x['kind'] in ('compose','container') for x in items)
+    compose_needed=any(x['kind']=='compose' for x in items)
+    if docker_needed and not shutil.which('docker'):packages.append('docker.io')
+    if compose_needed:
+        if not shutil.which('docker'):packages.append('docker-compose-v2')
         else:
             try:call(['docker','compose','version'],capture=True,timeout=15)
             except Failure:packages.append('docker-compose-v2')
@@ -2240,9 +2247,8 @@ def deploy_dependencies(items, call=deploy_command):
     for item in items:
         if item['kind'] in ('postgresql','mysql') and item['package'] not in current:packages.append(item['package'])
     if packages:env_apt_apply(packages,call)
-    if any(x['kind']=='compose' for x in items):
-        call(['docker','info','--format','{{.ServerVersion}}'],capture=True,timeout=30)
-        call(['docker','compose','version'],capture=True,timeout=15)
+    if docker_needed:call(['docker','info','--format','{{.ServerVersion}}'],capture=True,timeout=30)
+    if compose_needed:call(['docker','compose','version'],capture=True,timeout=15)
 
 
 def deploy_create_account(account,call=deploy_command):
@@ -2412,7 +2418,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
             if row['state']=='running':row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__
         persist();raise
     persist()
-    for kind,phase in (('data','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('compose','deploy-applications'),('unit','deploy-services')):
+    for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('compose','deploy-applications'),('container','deploy-applications'),('unit','deploy-services')):
         progress.begin(phase,entries=0)
         for item in (x for x in chosen if x['kind']==kind):
             row={'id':item['id'],'kind':kind,'name':item['name'],'state':'running'};report['items'].append(row);persist()
@@ -2420,7 +2426,9 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
             try:
                 if kind=='data':
                     row['sqlite_restored']=deploy_copy_item(root,item,target,call,account_create,inventory);roots.append(deploy_inside(target,item['name']))
+                elif kind=='merge':row.update(env_merge_restore(root,item,target,inventory,call))
                 elif kind=='compose':row.update(deploy_compose(root,item,inventory,roots,target,call))
+                elif kind=='container':row.update(env_container_restore(root,item,inventory,roots,target,call))
                 elif kind in ('postgresql','mysql'):row.update(env_database_restore(root,item,inventory,call))
                 elif kind=='unit':row.update(env_restore_unit(root,item,target,call))
                 row['state']='success';persist();progress.report(force=True,entries=len(report['items']))
@@ -2677,6 +2685,271 @@ def env_restore_unit(root,item,target,call=deploy_command):
         except Failure:pass
         dst.unlink(missing_ok=True);call(['systemctl','daemon-reload'],timeout=30);raise
     return {'active':item['enabled'],'enabled':item['enabled']}
+
+
+# W4.16A: additive web data recovery and portable standalone containers.
+# No live OS, control-plane configuration, or existing application files are replaced.
+def env_web_merge_items(items,root,target,completed):
+    for index,item in enumerate(items):
+        name=item['name']
+        if item['kind']!='data' or item['state']!='TARGET_EXISTS' or not name.startswith('/var/www/') or name in DEPLOY_PROTECTED:continue
+        try:
+            src=deploy_inside(root,name);dst=deploy_inside(target,name)
+            if not src.is_dir() or not dst.is_dir():continue
+            st=dst.stat();parent=dst.parent.stat()
+            if st.st_uid!=os.geteuid() or st.st_mode&0o022 or parent.st_uid!=os.geteuid() or parent.st_mode&0o022 or os.path.ismount(dst):continue
+            ident=deploy_item_id('merge',name)
+            items[index]={'id':ident,'kind':'merge','name':name,'state':'restored' if ident in completed else 'ready','policy':'missing-only'}
+        except (Failure,OSError):continue
+
+
+def env_merge_tree(source,dest):
+    """Publish only absent entries. Existing directories, files and links remain untouched.
+    Dirfd-relative no-replace operations do not follow a target symlink.
+    A non-private/writable subdirectory or mount is a preserved conflict.
+    """
+    import ctypes
+    libc=ctypes.CDLL(None,use_errno=True);rename=getattr(libc,'renameat2',None)
+    need(rename is not None,'DEPLOY_ATOMIC_PUBLISH_UNAVAILABLE')
+    rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint];rename.restype=ctypes.c_int
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    report={'added_entries':0,'preserved_entries':0,'preserved_paths':[]}
+    def preserve(rel):
+        report['preserved_entries']+=1
+        if len(report['preserved_paths'])<20:report['preserved_paths'].append(rel[:256])
+    def mount_id(fd):
+        return next(line.split()[1] for line in Path("/proc/self/fdinfo/"+str(fd)).read_text().splitlines() if line.startswith("mnt_id:"))
+    def walk(src,fd,relative,device,mount):
+        for p in sorted(src.iterdir()):
+            rel=relative+p.name;ss=p.lstat()
+            try:ds=os.stat(p.name,dir_fd=fd,follow_symlinks=False)
+            except FileNotFoundError:
+                rc=rename(-100,os.fsencode(p),fd,os.fsencode(p.name),1)
+                if rc==0:report['added_entries']+=1;continue
+                if ctypes.get_errno()==17:preserve(rel);continue
+                raise Failure('DEPLOY_MERGE_PUBLISH_FAILED / errno='+str(ctypes.get_errno()))
+            if stat.S_ISDIR(ss.st_mode) and stat.S_ISDIR(ds.st_mode) and ds.st_uid==os.geteuid() and not ds.st_mode&0o022 and ds.st_dev==device:
+                child=os.open(p.name,flags,dir_fd=fd)
+                try:
+                    opened=os.fstat(child)
+                    need((opened.st_dev,opened.st_ino)==(ds.st_dev,ds.st_ino),'DEPLOY_MERGE_TARGET_CHANGED')
+                    # Even a same-device bind mount must not be modified.
+                    if mount_id(child)!=mount:preserve(rel)
+                    else:walk(p,child,rel+'/',device,mount)
+                finally:os.close(child)
+            else:preserve(rel)
+    fd=os.open(dest,flags)
+    try:
+        st=os.fstat(fd);need(st.st_uid==os.geteuid() and not st.st_mode&0o022 and not os.path.ismount(dest),'DEPLOY_MERGE_TARGET_UNSAFE')
+        walk(source,fd,'',st.st_dev,mount_id(fd))
+    finally:os.close(fd)
+    return report
+
+
+def env_merge_restore(root,item,target,inventory,call=deploy_command):
+    name=item['name'];need(name.startswith('/var/www/') and name not in DEPLOY_PROTECTED and item.get('policy')=='missing-only','DEPLOY_MERGE_UNSUPPORTED')
+    src=deploy_inside(root,name);dst=deploy_inside(target,name)
+    need(src.is_dir() and dst.is_dir(),'DEPLOY_MERGE_TARGET_CHANGED')
+    parent=dst.parent.stat();need(parent.st_uid==os.geteuid() and not parent.st_mode&0o022,'DEPLOY_MERGE_TARGET_UNSAFE')
+    with tempfile.TemporaryDirectory(prefix='.rfs-merge-',dir=dst.parent) as tmp:
+        staging=Path(tmp)/'data';staging.mkdir(mode=0o700)
+        deploy_rsync(src,staging,call)
+        count=deploy_sqlite(root,inventory,name,staging)
+        # Do not publish an archived symlink pointing outside the restored web tree.
+        for directory,dirs,files in os.walk(staging,followlinks=False):
+            for leaf in dirs+files:
+                p=Path(directory)/leaf
+                if p.is_symlink():
+                    # A relative source link could resolve differently through an
+                    # existing target link. Do not silently publish it.
+                    raise Failure('DEPLOY_MERGE_SYMLINK_REQUIRES_REVIEW')
+        report=env_merge_tree(staging,dst)
+    report.update(policy='missing-only',sqlite_copies_prepared=count)
+    return report
+
+
+ENV_CONTAINER_ID=re.compile(r'[a-f0-9]{64}\Z')
+ENV_IMAGE_ID=re.compile(r'sha256:[a-f0-9]{64}\Z')
+# Only portable standalone containers are reconstructed. Never replay the old
+# daemon's storage metadata, privileged/host-access settings or network identity.
+ENV_DOCKER_CONFIG=set('Hostname Domainname User AttachStdin AttachStdout AttachStderr ExposedPorts Tty OpenStdin StdinOnce Env Cmd Healthcheck Image Volumes WorkingDir Entrypoint NetworkDisabled Labels StopSignal StopTimeout Shell'.split())
+ENV_DOCKER_HOST=set('PortBindings RestartPolicy ReadonlyRootfs CapDrop Dns DnsOptions DnsSearch ExtraHosts GroupAdd OomScoreAdj ShmSize CpuShares Memory NanoCpus BlkioWeight BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceWriteBps BlkioDeviceReadIOps BlkioDeviceWriteIOps CpuPeriod CpuQuota CpusetCpus CpusetMems MemoryReservation MemorySwap MemorySwappiness OomKillDisable PidsLimit Ulimits Init MaskedPaths ReadonlyPaths LogConfig'.split())
+ENV_DOCKER_DEFAULT={'NetworkMode':('','default','bridge'),'Runtime':('','runc'),'IpcMode':('','private','shareable'),'CgroupnsMode':('','private'),'Isolation':('','default'),'VolumeDriver':('','local'),'ConsoleSize':([0,0],[]),'MemorySwappiness':(-1,None)}
+
+
+def env_container_config(root,ident):
+    need(isinstance(ident,str) and ENV_CONTAINER_ID.fullmatch(ident),'DEPLOY_CONTAINER_ID_INVALID')
+    base='/var/lib/docker/containers/'+ident
+    config=json.loads(deploy_read(root,base+'/config.v2.json',2*1024*1024));host=json.loads(deploy_read(root,base+'/hostconfig.json',2*1024*1024))
+    need(isinstance(config,dict) and isinstance(host,dict) and config.get('ID')==ident,'DEPLOY_CONTAINER_CONFIG_INVALID')
+    return config,host
+
+
+def env_container_spec(root,ident,name,inventory,items):
+    config,host=env_container_config(root,ident)
+    # Recreating a container from an image cannot reproduce changes in its
+    # writable layer. Only accept a captured, verified empty overlay2 diff.
+    try:
+        mount_id=deploy_read(root,'/var/lib/docker/image/overlay2/layerdb/mounts/'+ident+'/mount-id',256).strip()
+        need(bool(ENV_CONTAINER_ID.fullmatch(mount_id)),'DEPLOY_CONTAINER_WRITABLE_LAYER_UNKNOWN')
+        diff=deploy_inside(root,'/var/lib/docker/overlay2/'+mount_id+'/diff')
+        need(diff.is_dir(),'DEPLOY_CONTAINER_WRITABLE_LAYER_UNKNOWN')
+    except (Failure,OSError):raise Failure('DEPLOY_CONTAINER_WRITABLE_LAYER_UNKNOWN') from None
+    need(not any(diff.iterdir()),'DEPLOY_CONTAINER_WRITABLE_LAYER_REVIEW')
+    need(config.get('Name')=='/'+name and isinstance(config.get('Config'),dict),'DEPLOY_CONTAINER_CONFIG_INVALID')
+    cfg=config['Config'];image=cfg.get('Image');image_id=config.get('Image')
+    need(isinstance(image,str) and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}',image)) and isinstance(image_id,str) and ENV_IMAGE_ID.fullmatch(image_id),'DEPLOY_CONTAINER_IMAGE_UNSUPPORTED')
+    need(all(k in ENV_DOCKER_CONFIG or not v for k,v in cfg.items()),'DEPLOY_CONTAINER_CONFIG_UNSUPPORTED')
+    need(host.get('NetworkMode','default') in ('','default','bridge'),'DEPLOY_CONTAINER_NETWORK_UNSUPPORTED')
+    nets=(config.get('NetworkSettings') or {}).get('Networks') or {}
+    need(isinstance(nets,dict) and set(nets)<= {'bridge'},'DEPLOY_CONTAINER_NETWORK_UNSUPPORTED')
+    for net in nets.values():
+        need(isinstance(net,dict) and not net.get('IPAMConfig') and not net.get('Links') and not net.get('Aliases') and not net.get('DriverOpts'),'DEPLOY_CONTAINER_NETWORK_UNSUPPORTED')
+    for k,v in host.items():
+        if k in ENV_DOCKER_HOST or k in ('Binds','Mounts'):continue
+        if k in ENV_DOCKER_DEFAULT and v in ENV_DOCKER_DEFAULT[k]:continue
+        need(not v,'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / '+k)
+    need(not host.get('AutoRemove'),'DEPLOY_CONTAINER_AUTOREMOVE_UNSUPPORTED')
+    log=host.get('LogConfig') or {}
+    need(isinstance(log,dict) and log.get('Type','json-file') in ('','json-file','local','none') and set(log.get('Config') or {})<= {'max-size','max-file','compress'},'DEPLOY_CONTAINER_LOG_DRIVER_UNSUPPORTED')
+    # The archived mounts are reconstructed from resolved MountPoints, not by
+    # passing arbitrary HostConfig.Binds or daemon paths back to Docker.
+    volumes={v.get('name'):v for v in inventory.get('docker',{}).get('volumes',[]) if isinstance(v,dict)}
+    points=config.get('MountPoints') or {};need(isinstance(points,dict),'DEPLOY_CONTAINER_MOUNTS_INVALID')
+    mounts=[];volume_names=[];depends=set();destinations=set()
+    for dest,m in sorted(points.items()):
+        need(isinstance(m,dict) and isinstance(dest,str) and dest.startswith('/') and dest!='/' and all(x not in ('','.','..') for x in dest.split('/')[1:]) and m.get('Destination',dest)==dest,'DEPLOY_CONTAINER_MOUNT_INVALID')
+        need(m.get('Propagation','') in ('','rprivate','private') and set(str(m.get('Mode','')).split(','))<= {'','ro','rw','rprivate','private'},'DEPLOY_CONTAINER_MOUNT_OPTION_UNSUPPORTED')
+        need(type(m.get('RW')) is bool,'DEPLOY_CONTAINER_MOUNT_INVALID')
+        typ=m.get('Type');spec=m.get('Spec') or {}
+        need(isinstance(spec,dict) and not spec.get('Consistency') and not spec.get('BindOptions') and not spec.get('TmpfsOptions') and not spec.get('ImageOptions'),'DEPLOY_CONTAINER_MOUNT_OPTION_UNSUPPORTED')
+        if typ=='volume':
+            source=m.get('Name');v=volumes.get(source,{}) if isinstance(source,str) else {}
+            need(isinstance(source,str) and DEPLOY_NAME.fullmatch(source) and v.get('driver')=='local' and m.get('Driver','local')=='local' and v.get('mountpoint')=='/var/lib/docker/volumes/'+source+'/_data' and m.get('Source')==v['mountpoint'],'DEPLOY_CONTAINER_VOLUME_UNSUPPORTED')
+            opts=spec.get('VolumeOptions') or {};need(isinstance(opts,dict) and set(opts)<= {'NoCopy'},'DEPLOY_CONTAINER_VOLUME_OPTION_UNSUPPORTED')
+            need(deploy_inside(root,v['mountpoint']).is_dir(),'DEPLOY_CONTAINER_VOLUME_DATA_MISSING');volume_names.append(source)
+            mount={'Type':'volume','Source':source,'Target':dest,'ReadOnly':not m['RW'],'VolumeOptions':{'NoCopy':True}}
+        elif typ=='bind':
+            source=m.get('Source');need(isinstance(source,str) and not spec.get('VolumeOptions'),'DEPLOY_CONTAINER_BIND_INVALID')
+            owner=next((x for x in items if x['kind']=='data' and x['state'] in ('ready','restored') and (source==x['name'] or source.startswith(x['name']+'/'))),None)
+            need(owner and deploy_inside(root,source).exists(),'DEPLOY_CONTAINER_BIND_NOT_PORTABLE');depends.add(owner['id'])
+            mount={'Type':'bind','Source':source,'Target':dest,'ReadOnly':not m['RW']}
+        else:raise Failure('DEPLOY_CONTAINER_MOUNT_TYPE_UNSUPPORTED')
+        destinations.add(dest);mounts.append(mount)
+    need(set(cfg.get('Volumes') or {})<=destinations,'DEPLOY_CONTAINER_ANONYMOUS_VOLUME_UNSUPPORTED')
+    # Explicit bind/mount declarations must correspond to resolved destinations.
+    for bind in host.get('Binds') or []:
+        need(isinstance(bind,str) and len(bind.split(':')) in (2,3) and bind.split(':')[1] in destinations,'DEPLOY_CONTAINER_MOUNT_UNRESOLVED')
+    for mount in host.get('Mounts') or []:
+        need(isinstance(mount,dict) and mount.get('Target') in destinations,'DEPLOY_CONTAINER_MOUNT_UNRESOLVED')
+    body={k:v for k,v in cfg.items() if k in ENV_DOCKER_CONFIG}
+    if body.get('Hostname')==ident[:12]:body.pop('Hostname')
+    # Pin the verified local image ID, not a mutable tag, for actual creation.
+    body['Image']=image_id
+    body['HostConfig']={k:v for k,v in host.items() if k in ENV_DOCKER_HOST and v is not None}
+    body['HostConfig'].update(NetworkMode='bridge',Mounts=mounts)
+    for key in ('IpcMode','CgroupnsMode','Runtime'):
+        if host.get(key):body['HostConfig'][key]=host[key]
+    return body,image,image_id,sorted(set(volume_names)),sorted(depends)
+
+
+def env_standalone_items(root,inventory,data_items,completed):
+    docker=inventory.get('docker',{});rows=docker.get('containers',[]) if isinstance(docker,dict) else [];result=[]
+    if not isinstance(rows,list):return result
+    by_name={}
+    try:base=deploy_inside(root,'/var/lib/docker/containers')
+    except Failure:base=None
+    if base and base.is_dir():
+        for p in sorted(base.iterdir()):
+            if not ENV_CONTAINER_ID.fullmatch(p.name) or p.is_symlink() or not p.is_dir():continue
+            try:
+                c,_=env_container_config(root,p.name);name=c.get('Name')
+                if isinstance(name,str):by_name.setdefault(name,[]).append(p.name)
+            except (Failure,OSError,ValueError,TypeError):continue
+    for row in rows[:128]:
+        if not isinstance(row,dict) or row.get('compose_project'):continue
+        name=row.get('name')
+        if not isinstance(name,str) or not DEPLOY_NAME.fullmatch(name):continue
+        ident=deploy_item_id('container',name);matches=by_name.get('/'+name,[])
+        item={'id':ident,'kind':'container','name':name,'state':'ready','depends':[]}
+        try:
+            need(len(matches)==1,'DEPLOY_CONTAINER_METADATA_MISSING_OR_AMBIGUOUS')
+            _,_,_,volumes,depends=env_container_spec(root,matches[0],name,inventory,data_items)
+            status=row.get('status','');need(isinstance(status,str) and (status.startswith(('Up ','Exited ','Created')) or status=='Created') and '(Paused)' not in status and '(Restarting)' not in status,'DEPLOY_CONTAINER_STATE_UNSUPPORTED')
+            item.update(source_id=matches[0],depends=depends,volumes=volumes,start=status.startswith('Up '))
+            if ident in completed:item['state']='restored'
+        except (Failure,OSError,ValueError,TypeError,KeyError) as exc:item['state']=str(exc).split(' / ')[0] if isinstance(exc,Failure) else 'DEPLOY_CONTAINER_METADATA_INVALID'
+        result.append(item)
+    counts={}
+    for item in result:
+        if item['state']=='ready':
+            for v in item.get('volumes',[]):counts[v]=counts.get(v,0)+1
+    for item in result:
+        if item['state']=='ready' and any(counts[v]>1 for v in item.get('volumes',[])):item['state']='DEPLOY_CONTAINER_SHARED_VOLUME_REVIEW'
+    return result
+
+
+def env_docker_create(name,body):
+    # Use the local Engine API for vector entrypoints, commands and environment;
+    # never place archived secrets on a command line or in an operation log.
+    import http.client
+    class Local(http.client.HTTPConnection):
+        def connect(self):
+            self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);self.sock.settimeout(self.timeout);self.sock.connect('/var/run/docker.sock')
+    need(DEPLOY_NAME.fullmatch(name),'DEPLOY_CONTAINER_NAME_INVALID')
+    conn=Local('localhost',timeout=120)
+    try:
+        raw=json.dumps(body,ensure_ascii=True,separators=(',',':')).encode();need(len(raw)<=4*1024*1024,'DEPLOY_CONTAINER_CONFIG_TOO_LARGE')
+        conn.request('POST','/containers/create?name='+urllib.parse.quote(name,safe=''),body=raw,headers={'Content-Type':'application/json'})
+        reply=conn.getresponse();data=reply.read(1024*1024+1)
+        need(reply.status==201 and len(data)<=1024*1024,'DEPLOY_DOCKER_CREATE_FAILED / HTTP '+str(reply.status))
+        ident=json.loads(data).get('Id');need(isinstance(ident,str) and ENV_CONTAINER_ID.fullmatch(ident),'DEPLOY_DOCKER_CREATE_RESPONSE_INVALID');return ident
+    except (OSError,http.client.HTTPException,ValueError):raise Failure('DEPLOY_DOCKER_CREATE_UNAVAILABLE') from None
+    finally:conn.close()
+
+
+def env_container_restore(root,item,inventory,roots,target,call=deploy_command,create=env_docker_create):
+    name=item['name'];ident=item['source_id']
+    def docker(*args,**kwargs):return call(['docker','--host','unix:///var/run/docker.sock',*args],**kwargs)
+    data_items=[{'kind':'data','name':'/'+str(x.relative_to(target)),'id':'restored','state':'restored'} for x in roots]
+    body,image,image_id,volumes,_=env_container_spec(root,ident,name,inventory,data_items)
+    for m in body['HostConfig']['Mounts']:
+        if m['Type']=='bind':deploy_path_in_roots(m['Source'],roots,target)
+    existing=docker('ps','-a','--format','{{.Names}}',capture=True,timeout=30).splitlines();need(name not in existing,'DEPLOY_CONTAINER_EXISTS')
+    present=set(docker('volume','ls','--format','{{.Name}}',capture=True,timeout=30).splitlines());need(not present.intersection(volumes),'DEPLOY_TARGET_VOLUME_EXISTS')
+    try:found=docker('image','inspect','--format','{{.Id}}',image,capture=True,timeout=30).strip()
+    except Failure:
+        docker('pull',image,timeout=1800);found=docker('image','inspect','--format','{{.Id}}',image,capture=True,timeout=30).strip()
+    need(found==image_id,'DEPLOY_CONTAINER_IMAGE_VERSION_CHANGED')
+    token=uuid.uuid4().hex;created=[];container=None
+    def owned(v):return docker('volume','inspect','--format','{{index .Labels "com.routerforge.recovery"}}',v,capture=True,timeout=30).strip()==token
+    try:
+        for v in volumes:
+            docker('volume','create','--label','com.routerforge.recovery='+token,v,capture=True,timeout=30)
+            need(owned(v),'DEPLOY_TARGET_VOLUME_EXISTS');created.append(v)
+            location='/var/lib/docker/volumes/'+v+'/_data'
+            need(docker('volume','inspect','--format','{{.Mountpoint}}',v,capture=True,timeout=30).strip()==location,'DEPLOY_TARGET_VOLUME_LOCATION_UNSUPPORTED')
+            dst=deploy_inside(target,location);need(dst.is_dir() and not any(dst.iterdir()),'DEPLOY_TARGET_VOLUME_NOT_EMPTY')
+            deploy_rsync(deploy_inside(root,location),dst,call);deploy_sqlite(root,inventory,location,dst)
+        container=create(name,body)
+        if item['start']:
+            docker('start',container,capture=True,timeout=120)
+            deadline=time.monotonic()+180
+            while True:
+                state=docker('inspect','--format','{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}',container,capture=True,timeout=30).strip()
+                if state in ('running none','running healthy'):break
+                need(state=='running starting' and time.monotonic()<deadline,'DEPLOY_CONTAINER_NOT_RUNNING_OR_HEALTHY');time.sleep(2)
+        else:need(docker('inspect','--format','{{.State.Status}}',container,capture=True,timeout=30).strip()=='created','DEPLOY_CONTAINER_STATE_VERIFY_FAILED')
+    except Exception:
+        if container:
+            try:docker('rm','-f',container,capture=True,timeout=60)
+            except Failure:print('WARNING: DEPLOY_CONTAINER_CLEANUP_FAILED',flush=True)
+        for v in created:
+            try:
+                if owned(v):docker('volume','rm',v,capture=True,timeout=60)
+            except Failure:print('WARNING: DEPLOY_VOLUME_CLEANUP_FAILED / '+v,flush=True)
+        raise
+    return {'running':bool(item['start']),'volumes':len(volumes),'image_verified':True}
 
 
 def env_remaining_notes(root):
