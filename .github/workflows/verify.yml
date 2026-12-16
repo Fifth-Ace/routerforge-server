@@ -41,6 +41,10 @@ jobs:
         run: sudo /usr/bin/python3 -B tests/test_recovery_completion.py -v
       - name: W4.16A live isolated Docker recovery
         run: sudo env RFS_REQUIRE_DOCKER=1 /usr/bin/python3 -B tests/test_recovery_completion.py RealDocker -v
+      - name: W4.16B+C recovered layers and application configuration contracts
+        run: sudo /usr/bin/python3 -B tests/test_recovery_layers_settings.py -v
+      - name: W4.16B+C actual Docker load / whiteout / opaque directory
+        run: sudo env RFS_REQUIRE_DOCKER=1 /usr/bin/python3 -B tests/test_recovery_layers_settings.py RealDocker -v
       - name: Direct RFF rotation and backup round trip
         run: /usr/bin/python3 -B tests/test_direct_rff.py -v
       - name: Portable RFF V2 round trip

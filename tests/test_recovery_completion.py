@@ -62,11 +62,11 @@ class Completion(unittest.TestCase):
         body,image,image_id,volumes,depends=b.env_container_spec(self.root,ident,'standalone',self.inv,[])
         self.assertEqual(body['Entrypoint'],['/bin/app','--flag']);self.assertEqual(body['Cmd'],['one','two']);self.assertEqual(body['Env'],['PRIVATE_VALUE=fixture-secret']);self.assertNotIn('Hostname',body);self.assertEqual(body['Image'],image_id);self.assertEqual(image,'fixture:1');self.assertEqual(volumes,[]);self.assertEqual(depends,[])
     def test_container_unsupported_host_configuration(self):
-        for host in ({'NetworkMode':'host'},{'NetworkMode':'bridge','Privileged':True},{'NetworkMode':'bridge','Devices':[{'PathOnHost':'/dev/sda'}]},{'NetworkMode':'bridge','CapAdd':['NET_ADMIN']}):
-            self.container(host=host);self.assertNotEqual(self.item('container')['state'],'ready');self.assertIn('Docker: standalone',self.plan()['not_migrated'])
+        for host in ({'NetworkMode':'host'},{'NetworkMode':'bridge','Privileged':True},{'NetworkMode':'bridge','Devices':[{'PathOnHost':'/dev/sda'}]},{'NetworkMode':'bridge','CapAdd':['SYS_MODULE']}):
+            self.container(host=host);self.assertNotEqual(self.item('container')['state'],'ready');self.assertNotIn('Docker: standalone',self.plan()['not_migrated'])
     def test_container_writable_layer_not_silently_discarded(self):
         ident=self.container();diff=self.root/'var/lib/docker/overlay2'/ident/'diff';(diff/'changed').write_text('not in image')
-        self.assertEqual(self.item('container')['state'],'DEPLOY_CONTAINER_WRITABLE_LAYER_REVIEW')
+        self.assertEqual(self.item('container')['state'],'DEPLOY_CONTAINER_IMAGE_METADATA_MISSING')
         (diff/'changed').unlink();diff.rmdir();self.assertEqual(self.item('container')['state'],'DEPLOY_CONTAINER_WRITABLE_LAYER_UNKNOWN')
     def test_container_bind_dependency_and_unrestored_path(self):
         points={'/app':{'Type':'bind','Source':'/srv/app','Destination':'/app','RW':False,'Propagation':'rprivate'}}

@@ -45,7 +45,7 @@ class Deployment(unittest.TestCase):
         p=self.plan();self.assertFalse(p['whole_system']);self.assertEqual(self.item('data','/srv/app')['state'],'ready')
         self.assertEqual(self.item('data','/opt/existing')['state'],'TARGET_EXISTS')
         self.assertEqual(self.item('compose','app')['depends'],[self.item('data','/srv/app')['id']])
-        self.assertIn('Docker: standalone',p['not_migrated']);self.assertIn('systemd: custom.service',p['not_migrated'])
+        self.assertNotIn('Docker: standalone',p['not_migrated']);self.assertEqual(self.item('container','standalone')['state'],'DEPLOY_CONTAINER_METADATA_MISSING_OR_AMBIGUOUS');self.assertIn('systemd: custom.service',p['not_migrated'])
         self.assertFalse(any('routerforge' in x['name'] for x in p['items']))
         self.assertFalse((self.target/'srv/app').exists())
     def test_selection_binding_and_dependency(self):
