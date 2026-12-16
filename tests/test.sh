@@ -276,3 +276,42 @@ printf 'W46CD_PROXY_RPC: PASS\n'
 python3 -B tests/test_software_inventory.py
 python3 -B tests/test_apt_catalog.py
 python3 -B tests/test_nas.py -v
+# RFF installer tests use no network and no system package changes.
+(
+ source ./locale.sh
+ source ./ui.sh
+ source <(sed -n '/^info(){/p; /^rff_missing(){/,/^}/p; /^rff_apt(){/,/^}/p; /^backup_install(){/,/^}/p; /^backup_menu(){/,/^}/p' manager.sh)
+ root(){ :; }
+ ubuntu(){ :; }
+ confirm(){ exit 88; }
+ LOG_DIR="$D/rff"
+ missing_file="$D/missing"
+ rff_missing(){ cat "$missing_file"; }
+ apt-get(){
+   [[ "$DEBIAN_FRONTEND" == noninteractive ]] || return 1
+   printf '%s\n' "$*" >>"$D/apt"
+   if [[ "$*" == *' install '* ]]; then
+     case "$scenario" in success) : >"$missing_file";; fail) return 7;; esac
+   fi
+   return 0
+ }
+ scenario=success
+ printf 'rsync\nnfs-common\n' >"$missing_file"
+ RFS_LANG=ru
+ backup_menu <<< $'1\n0' >"$D/ru"
+ grep -q 'Установить систему резервного копирования RFF' "$D/ru"
+ grep -q 'Система резервного копирования RFF установлена' "$D/ru"
+ grep -q 'Резервное копирование и восстановление готовы' "$D/ru"
+ ! grep -Eq 'Restic|SMB / NFS' "$D/ru" || exit 1
+ grep -q -- '-y --no-remove .* install rsync nfs-common$' "$D/apt"
+ RFS_LANG=en
+ backup_install >"$D/ready"
+ grep -q 'Backup and recovery are ready' "$D/ready"
+ [[ $(wc -l <"$D/apt") == 2 ]]
+ printf 'restic\n' >"$missing_file"
+ for scenario in fail incomplete; do
+   if backup_install >"$D/failure"; then exit 1; fi
+   grep -q 'Could not install' "$D/failure"
+ done
+ printf 'RFF INSTALLER: PASS\n'
+)

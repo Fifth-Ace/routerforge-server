@@ -70,22 +70,55 @@ backup(){
  [[ -f "$script" && ! -L "$script" ]] || { die "backup.py missing"; return 1; }
  python3 -B "$script" "$@"
 }
+rff_missing(){
+ local tool
+ for tool in restic rsync zstd tar openssl; do
+   command -v "$tool" >/dev/null 2>&1 || printf '%s\n' "$tool"
+ done
+ if ! command -v python3 >/dev/null 2>&1; then
+   printf '%s\n' python3 python3-cryptography
+ elif ! python3 -B -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' >/dev/null 2>&1; then
+   printf '%s\n' python3-cryptography
+ fi
+ [[ -x /usr/sbin/mount.cifs ]] || printf '%s\n' cifs-utils
+ [[ -x /usr/sbin/mount.nfs ]] || printf '%s\n' nfs-common
+ for tool in ssh sftp ssh-keygen ssh-keyscan; do
+   if ! command -v "$tool" >/dev/null 2>&1; then printf '%s\n' openssh-client; break; fi
+ done
+}
+rff_apt(){
+ local log=$1
+ shift
+ DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o DPkg::Lock::Timeout=120 "$@" </dev/null >>"$log" 2>&1 || {
+   info 'Не удалось установить компоненты RFF. Журнал:'
+   printf '%s\n' "$log"
+   return 1
+ }
+}
 backup_install(){
  root || return 1
  ubuntu || return 1
- if command -v restic >/dev/null 2>&1 && command -v zstd >/dev/null 2>&1 && python3 -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' >/dev/null 2>&1; then
-   restic version
-   info 'STATE: PASS / RESTIC ALREADY AVAILABLE'
-   return 0
+ local log
+ local -a missing=()
+ info 'RFF · Проверка компонентов'
+ mapfile -t missing < <(rff_missing)
+ if (( ${#missing[@]} )); then
+   install -d -m 0750 "$LOG_DIR" || return 1
+   log=$(mktemp "$LOG_DIR/rff-install.XXXXXXXX") || return 1
+   info 'RFF · Обновление списка пакетов'
+   rff_apt "$log" update || return 1
+   info 'RFF · Установка недостающих компонентов'
+   rff_apt "$log" -y --no-remove --no-install-recommends -o Dpkg::Options::=--force-confold install "${missing[@]}" || return 1
+   hash -r
+   mapfile -t missing < <(rff_missing)
+   if (( ${#missing[@]} )); then
+     printf 'Missing: %s\n' "${missing[@]}" >>"$log"
+     info 'Не удалось установить компоненты RFF. Журнал:'
+     printf '%s\n' "$log"
+     return 1
+   fi
  fi
- rfs_heading 'RESTIC / INSTALL'
- info 'Restic, Zstd и поддержка AES-GCM будут установлены из настроенных репозиториев APT. Полное обновление ОС не запускается.'
- confirm 'Установить Restic?' || { info CANCELLED; return 0; }
- apt-get update || return 1
- DEBIAN_FRONTEND=noninteractive apt-get --no-remove --no-install-recommends install restic zstd python3-cryptography || return 1
- command -v restic >/dev/null 2>&1 || { die 'Restic installation not verified'; return 1; }
- restic version
- info 'STATE: PASS / RESTIC INSTALLED'
+ info 'RFF · Резервное копирование и восстановление готовы'
 }
 apt_refresh(){
  root || return 1
@@ -93,16 +126,6 @@ apt_refresh(){
  confirm 'Обновить индексы APT без установки пакетов?' || { info CANCELLED; return 0; }
  apt-get update || return 1
  info 'STATE: PASS / APT CACHE REFRESHED'
-}
-backup_install_nas(){
- root || return 1
- ubuntu || return 1
- if [[ -x /usr/sbin/mount.cifs && -x /usr/sbin/mount.nfs ]]; then info 'STATE: PASS / NAS SUPPORT AVAILABLE'; return 0; fi
- confirm 'Установить поддержку SMB / NFS?' || { info CANCELLED; return 0; }
- apt-get update || return 1
- DEBIAN_FRONTEND=noninteractive apt-get --no-remove --no-install-recommends install cifs-utils nfs-common || return 1
- [[ -x /usr/sbin/mount.cifs && -x /usr/sbin/mount.nfs ]] || { die 'NAS dependency installation not verified'; return 1; }
- info 'STATE: PASS / NAS SUPPORT INSTALLED'
 }
 backup_connect_nas(){
  local name protocol source folder create
@@ -125,34 +148,29 @@ backup_menu(){
  local choice name snapshot
  while :; do
   rfs_submenu_start 'Резервное копирование'
-  if command -v restic >/dev/null 2>&1; then
-   rfs_submenu_option '1|Restic установлен|проверить версию' on
+  if [[ -z "$(rff_missing)" ]]; then
+   rfs_submenu_option '1|Система резервного копирования RFF установлена|проверить' on
   else
-   rfs_submenu_option '1|Установить / проверить Restic|движок резервирования' off
+   rfs_submenu_option '1|Установить систему резервного копирования RFF|все компоненты' off
   fi
-  rfs_submenu_option '2|Статус резервирования|состояние движка'
+  rfs_submenu_option '2|Статус резервирования|диагностика'
   rfs_submenu_option '3|Хранилища|профили репозиториев'
   rfs_submenu_option '4|Команды Backup Center|справка CLI'
-  if [[ -x /usr/sbin/mount.cifs && -x /usr/sbin/mount.nfs ]]; then
-   rfs_submenu_option '5|Поддержка SMB / NFS установлена|проверить зависимости' on
-  else
-   rfs_submenu_option '5|Установить поддержку SMB / NFS|сетевые зависимости' off
-  fi
-  rfs_submenu_option '6|Подключить NAS|новый сетевой профиль'
-  rfs_submenu_option '7|Задания резервирования|список заданий'
-  rfs_submenu_option '8|Запустить задание|резервирование с прогрессом'
-  rfs_submenu_option '9|Снимки хранилища|доступные копии'
-  rfs_submenu_option '10|Восстановить снимок|извлечение файлов'
+  rfs_submenu_option '5|Подключить NAS|новый сетевой профиль'
+  rfs_submenu_option '6|Задания резервирования|список заданий'
+  rfs_submenu_option '7|Запустить задание|резервирование с прогрессом'
+  rfs_submenu_option '8|Снимки хранилища|доступные копии'
+  rfs_submenu_option '9|Восстановить снимок|извлечение файлов'
   rfs_submenu_option '0|Назад'
   rfs_submenu_read || return 0; choice=$RFS_SUBMENU_CHOICE
   case "$choice" in
    1) rfs_submenu_action backup_install;; 2) rfs_submenu_action backup status;;
    3) rfs_submenu_action backup profiles;; 4) rfs_submenu_action backup --help;;
-   5) rfs_submenu_action backup_install_nas;; 6) rfs_submenu_action backup_connect_nas;;
-   7) rfs_submenu_action backup tasks;;
-   8) read -r -p "$(rfs_t 'Имя задания: ')" name || continue; [[ -n "$name" ]] && rfs_submenu_action backup task-run "$name" --watch;;
-   9) read -r -p "$(rfs_t 'Имя профиля: ')" name || continue; [[ -n "$name" ]] && rfs_submenu_action backup snapshots "$name";;
-   10) read -r -p "$(rfs_t 'Имя профиля: ')" name || continue; [[ -n "$name" ]] || continue; read -r -p 'Snapshot SHA256: ' snapshot || continue; [[ -n "$snapshot" ]] || continue; if confirm 'Извлечь снимок в отдельный каталог?'; then rfs_submenu_action backup start-restore "$name" "$snapshot" --watch; fi;;
+   5) rfs_submenu_action backup_connect_nas;;
+   6) rfs_submenu_action backup tasks;;
+   7) read -r -p "$(rfs_t 'Имя задания: ')" name || continue; [[ -n "$name" ]] && rfs_submenu_action backup task-run "$name" --watch;;
+   8) read -r -p "$(rfs_t 'Имя профиля: ')" name || continue; [[ -n "$name" ]] && rfs_submenu_action backup snapshots "$name";;
+   9) read -r -p "$(rfs_t 'Имя профиля: ')" name || continue; [[ -n "$name" ]] || continue; read -r -p 'Snapshot SHA256: ' snapshot || continue; [[ -n "$snapshot" ]] || continue; if confirm 'Извлечь снимок в отдельный каталог?'; then rfs_submenu_action backup start-restore "$name" "$snapshot" --watch; fi;;
    0|'') return 0;; *) rfs_submenu_action info 'Неизвестный пункт';;
   esac
  done
