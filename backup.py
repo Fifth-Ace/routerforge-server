@@ -2563,6 +2563,15 @@ ENV_SYSTEM_PACKAGE=re.compile(r'^(?:linux(?:-|$)|grub(?:-|$)|shim(?:-|$)|initram
 ENV_CONTROL_UNIT=re.compile(r'^(?:routerforge|ssh|sshd|systemd|network|netplan|ufw|firewalld|nftables|iptables|cloud-|cron|dbus|nginx|docker|containerd|postgresql|mysql|mariadb)(?:[.@-]|$)')
 
 
+# Development tools are separate binary packages from their runtime.
+APT_BUILD_TOOLS=frozenset(('dpkg-dev','libc6-dev','libc6-dev-i386','libc6-dev-amd64','linux-libc-dev','libsystemd-dev','libudev-dev','libpam0g-dev','libapt-pkg-dev','systemd-dev'))
+
+
+def protected_package(name):
+    binary=name.partition(':')[0]
+    return binary not in APT_BUILD_TOOLS and bool(ENV_SYSTEM_PACKAGE.match(binary))
+
+
 def env_status(root):
     try: raw=deploy_read(root,'/var/lib/dpkg/status',64*1024*1024)
     except (Failure,OSError,UnicodeError):return None
@@ -2586,7 +2595,7 @@ def env_packages(root,target,inventory,completed):
     for name in sorted(set(manual['output'].splitlines())):
         name=name.strip();row=source.get(name)
         if not ENV_PACKAGE.fullmatch(name) or not row:continue
-        if row.get('Essential')=='yes' or row.get('Priority') in ('required','important') or ENV_SYSTEM_PACKAGE.match(name):continue
+        if row.get('Essential')=='yes' or row.get('Priority') in ('required','important') or protected_package(name):continue
         if name in current:continue
         if name=='mtr' and 'mtr-tiny' in current:
             omitted.append('APT: mtr — сохранён установленный mtr-tiny (CLI)')
@@ -2816,7 +2825,7 @@ def apt_preview(names,call):
         if re.match(r'^Inst \S+ \[',line) and line.split()[1].split(':')[0] in APT_PYTHON_DEPS:continue
         if line.startswith('Remv ') or re.match(r'^Inst \S+ \[',line):raise Failure('DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+line[:240])
         match=re.match(r'^Inst (\S+)',line)
-        if match and ENV_SYSTEM_PACKAGE.match(match[1].split(':',1)[0]):raise Failure('DEPLOY_APT_WOULD_INSTALL_SYSTEM_PACKAGE / '+match[1])
+        if match and protected_package(match[1]):raise Failure('DEPLOY_APT_WOULD_INSTALL_SYSTEM_PACKAGE / '+match[1])
 
 
 def apt_filter_tools(rows,notes,call):
@@ -2843,7 +2852,7 @@ def apt_filter_tools(rows,notes,call):
 
 def env_apt_apply(names,call=deploy_command):
     if not names:return
-    need(all(ENV_PACKAGE.fullmatch(x) and not ENV_SYSTEM_PACKAGE.match(x) for x in names),'DEPLOY_PACKAGE_PROTECTED')
+    need(all(ENV_PACKAGE.fullmatch(x) and not protected_package(x) for x in names),'DEPLOY_PACKAGE_PROTECTED')
     names=sorted(set(names));common=APT_RECOVERY_FLAGS
     call(['apt-get','update'],timeout=600)
     apt_preview(names,call)

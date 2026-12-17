@@ -41,6 +41,23 @@ class Networks(unittest.TestCase):
                 with self.assertRaisesRegex(b.Failure,'AWG_MODULE_REQUIRED'):b.portable_caps(['SYS_MODULE'],'bridge',points,awg=True)
             with self.assertRaises(b.Failure):b.portable_caps(['SYS_MODULE'],'host',points)
 
+    def test_build_dependencies_resolute(self):
+        packages='build-essential dpkg-dev libdpkg-perl gcc g++ make dkms libmnl-dev docker.io containerd runc python3-pip python3-venv'.split()
+        preview=['Inst '+n+' (1 Ubuntu)' for n in packages]+['Inst python3-setuptools [1] (2 Ubuntu)','Inst python3-pkg-resources [1] (2 Ubuntu)']
+        commands=[]
+        def call(cmd,**kw):
+            commands.append(cmd)
+            if '-s' in cmd:return '\n'.join(preview)
+            if cmd[0]=='dpkg-query':return 'install ok installed'
+        b.env_apt_apply(['build-essential','dkms','docker.io','python3-pip'],call)
+        self.assertEqual(len([c for c in commands if '-y' in c and '--no-remove' in c]),1)
+        for n in b.APT_BUILD_TOOLS:self.assertFalse(b.protected_package(n+':amd64'))
+        for n in ['dpkg','dpkg:amd64','apt','systemd','linux-image-generic','libc6','openssh-server']:
+            with self.assertRaisesRegex(b.Failure,'WOULD_INSTALL_SYSTEM_PACKAGE'):
+                b.apt_preview(['build-essential'],lambda *a,**kw:'Inst '+n+' (1 Ubuntu)')
+        with self.assertRaisesRegex(b.Failure,'WOULD_CHANGE_INSTALLED_PACKAGE'):
+            b.apt_preview(['build-essential'],lambda *a,**kw:'Inst dpkg-dev [1] (2 Ubuntu)')
+
     def test_apt_resolute(self):
         from unittest.mock import patch
         status=[{'mtr':{'Version':'1'},'docker.io':{'Version':'1'}},{'mtr-tiny':{}}]
