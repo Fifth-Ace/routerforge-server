@@ -2168,7 +2168,29 @@ def deploy_completed(e,stage):
     return result
 
 
+from contextvars import ContextVar
+from functools import wraps
+_plan_reads=ContextVar('plan_reads',default=None)
+
+
+def plan_read(fn):
+    @wraps(fn)
+    def read(*args,**kw):
+        cache=_plan_reads.get()
+        if cache is None or kw:return fn(*args,**kw)
+        key=(fn,args)
+        if key not in cache:cache[key]=fn(*args)
+        return cache[key]
+    return read
+
+
 def deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
+    token=_plan_reads.set({})
+    try:return _build_deploy_plan(e,ident,target,account_state)
+    finally:_plan_reads.reset(token)
+
+
+def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
     root,meta,inventory=deploy_stage(e,ident)
     users=deploy_accounts(root);completed=deploy_completed(e,ident);items=[];omitted=[]
     for prefix in DEPLOY_ROOTS:
@@ -2551,6 +2573,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__;persist()
                 if not isinstance(exc,Failure):raise
                 if not (str(exc).startswith('DEPLOY_DEPENDENCY_INCOMPLETE / ') or
+                        (kind=='container' and str(exc).startswith('DEPLOY_AWG_SETUP_FAILED / ')) or
                         (kind=='data' and str(exc)=='DEPLOY_TARGET_CHANGED') or
                         (kind=='schedule' and str(exc).startswith(('DEPLOY_COMMAND_FAILED / crontab / rc=', 'DEPLOY_CRON_TARGET_CHANGED','DEPLOY_CRON_USER_MISSING','DEPLOY_CRON_SYNTAX_INVALID'))) or
                         (kind=='unit-activate' and str(exc).startswith(('DEPLOY_UNIT_START_FAILED / ','DEPLOY_UNIT_NOT_ACTIVE')))):raise
@@ -2584,6 +2607,7 @@ def protected_package(name):
     return binary not in APT_BUILD_TOOLS and bool(ENV_SYSTEM_PACKAGE.match(binary))
 
 
+@plan_read
 def env_status(root):
     try: raw=deploy_read(root,'/var/lib/dpkg/status',64*1024*1024)
     except (Failure,OSError,UnicodeError):return None
@@ -2755,6 +2779,7 @@ def env_grant_restore(item,dbcall=None):
 def env_database_items(root,inventory,completed):
     result=[];omitted=[];seen=set()
     cap=inventory['_deploy_capture']
+    if not cap['databases']:return [],[]
     source=env_status(root) or {}
     for db in cap['databases']:
         if not isinstance(db,dict) or db.get('type') not in ('postgresql','mysql'):continue
@@ -3280,6 +3305,7 @@ def env_network_verify(container,mode,endpoints,docker):
                 expected=ep['IPAMConfig']['IPv4Address'];need((got.get('IPAMConfig') or {}).get('IPv4Address')==expected and (not got.get('IPAddress') or got['IPAddress']==expected),'DEPLOY_NETWORK_VERIFY_FAILED')
 
 
+@plan_read
 def env_container_config(root,ident):
     need(isinstance(ident,str) and ENV_CONTAINER_ID.fullmatch(ident),'DEPLOY_CONTAINER_ID_INVALID')
     base='/var/lib/docker/containers/'+ident
@@ -3294,15 +3320,15 @@ def recovery_bind(root,source):
     # Match a moved configuration within the same application only.
     parts=source.split('/')
     if len(parts)!=5 or parts[1] not in ('opt','srv') or parts[-1]!='config.toml':return source
-    folder=deploy_inside(root,'/'.join(parts[:3]))
-    if not folder.is_dir():return source
+    app=parts[2]
+    if not DEPLOY_NAME.fullmatch(app) or 'routerforge' in app.lower():return source
     matches=[]
-    for parent,dirs,files in os.walk(folder,followlinks=False):
-        if Path(parent).relative_to(folder).parts:dirs.clear()
-        else:dirs[:]=[d for d in dirs if d in ('config','conf',parts[2],parts[3])]
-        if 'config.toml' in files:
-            candidate=Path(parent)/'config.toml'
-            if not candidate.is_symlink() and candidate.is_file():matches.append(candidate)
+    for base in ('opt','srv','etc','var/lib'):
+        folder=root/base/app
+        if folder.resolve()!=folder or not folder.is_dir():continue
+        for sub in ('','config','conf',app,parts[3],parts[3]+'/config',parts[3]+'/conf','config/'+parts[3]):
+            candidate=folder/sub/'config.toml'
+            if candidate.resolve()==candidate and candidate.is_file() and candidate not in matches:matches.append(candidate)
     if len(matches)!=1:return source
     return '/'+matches[0].relative_to(root).as_posix()
 
@@ -3312,21 +3338,51 @@ def optional_env(texts,path):
     return bool(refs) and all(re.fullmatch(r'EnvironmentFile\s*=\s*-'+re.escape(path),line) for line in refs)
 
 
-def portable_caps(caps,mode,points,awg=False):
+def awg_loaded():
+    return any(Path('/sys/module',n).is_dir() for n in ('amneziawg','awg'))
+
+
+def awg_action(call=deploy_command):
+    if awg_loaded():return 'loaded'
+    for name in ('amneziawg','awg'):
+        try:
+            if call(['modinfo','-F','filename',name],capture=True,timeout=8).strip():return name
+        except Failure:pass
+    if (Path('/lib/modules')/os.uname().release/'build/Makefile').is_file():
+        try:
+            policy=call(['apt-cache','policy','amneziawg-dkms'],capture=True,timeout=15)
+            if re.search(r'^\s*Candidate:\s+[0-9]',policy,re.M):return 'amneziawg-dkms'
+        except Failure:pass
+    return ''
+
+
+def prepare_awg(action,call):
+    if awg_loaded():return
+    try:
+        if action=='amneziawg-dkms':
+            env_apt_apply([action],call)
+            action='amneziawg'
+        need(action in ('amneziawg','awg'),'DEPLOY_AWG_MODULE_REQUIRED')
+        if not awg_loaded():call(['modprobe',action],timeout=45)
+        need(awg_loaded(),'DEPLOY_AWG_MODULE_REQUIRED')
+    except Failure as exc:raise Failure('DEPLOY_AWG_SETUP_FAILED / '+str(exc)) from None
+
+
+def portable_caps(caps,mode,points,awg=False,planned=False):
     if not isinstance(caps,list):raise Failure('DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / CapAdd')
     need(isinstance(points,dict),'DEPLOY_CONTAINER_MOUNTS_INVALID')
     result=[]
     for cap in caps:
         name=cap.upper().removeprefix('CAP_') if isinstance(cap,str) else ''
         if name=='SYS_MODULE' and mode=='bridge' and awg and any(isinstance(m,dict) and m.get('Source')=='/lib/modules' for m in points.values()):
-            need(any(Path('/sys/module',n).is_dir() for n in ('amneziawg','awg')),'DEPLOY_AWG_MODULE_REQUIRED')
+            need(planned or awg_loaded(),'DEPLOY_AWG_MODULE_REQUIRED')
             continue
         need(name in ('NET_ADMIN','NET_RAW','NET_BIND_SERVICE','IPC_LOCK'),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / CapAdd.'+(name if re.fullmatch('[A-Z_]{1,40}',name) else 'unknown'))
         result.append(cap)
     return result
 
 
-def env_container_spec(root,ident,name,inventory,items):
+def env_container_spec(root,ident,name,inventory,items,planned=False):
     config,host=env_container_config(root,ident)
     diff=env_overlay_diff(root,ident)
     need(config.get('Name')=='/'+name and isinstance(config.get('Config'),dict),'DEPLOY_CONTAINER_CONFIG_INVALID')
@@ -3337,7 +3393,7 @@ def env_container_spec(root,ident,name,inventory,items):
     try:mode,endpoints,profiles=env_network_recipe(config,host,inventory)
     except (ValueError,TypeError,KeyError,AttributeError):raise Failure('DEPLOY_CONTAINER_NETWORK_METADATA_INVALID') from None
     caps=host.get('CapAdd') or [];devices=host.get('Devices') or []
-    caps=portable_caps(caps,mode,config.get('MountPoints') or {},name.startswith('amnezia-awg'))
+    caps=portable_caps(caps,mode,config.get('MountPoints') or {},name.startswith('amnezia-awg'),planned)
     need(isinstance(devices,list) and all(isinstance(x,dict) and set(x)<={'PathOnHost','PathInContainer','CgroupPermissions'} and x.get('PathOnHost')==x.get('PathInContainer')=='/dev/net/tun' and isinstance(x.get('CgroupPermissions'),str) and bool(x['CgroupPermissions']) and set(x['CgroupPermissions'])<=set('rwm') for x in devices),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Devices')
     sysctls=host.get('Sysctls') or {}
     need(isinstance(sysctls,dict) and (not sysctls or mode not in ('host','none') and all(k in ('net.ipv4.conf.all.src_valid_mark','net.ipv4.ip_forward','net.ipv6.conf.all.disable_ipv6','net.ipv6.conf.all.forwarding','net.ipv6.conf.default.disable_ipv6','net.ipv6.conf.default.forwarding','net.ipv4.conf.all.route_localnet') and v in ('0','1') for k,v in sysctls.items())),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Sysctls')
@@ -3428,7 +3484,11 @@ def env_standalone_items(root,inventory,data_items,completed):
             points=source_cfg.get('MountPoints') or {}
             if isinstance(points,dict):
                 item['bind_paths']=[m['Source'] for m in points.values() if isinstance(m,dict) and m.get('Type')=='bind' and isinstance(m.get('Source'),str)]
-            body,_,_,volumes,depends=env_container_spec(root,matches[0],name,inventory,data_items)
+            if name.startswith('amnezia-awg') and source_mode in ('default','bridge') and any(isinstance(c,str) and c.upper().removeprefix('CAP_')=='SYS_MODULE' for c in source_host.get('CapAdd') or []):
+                action=awg_action()
+                need(action,'DEPLOY_AWG_MODULE_REQUIRED')
+                item.update(awg_action=action,default_select=False,network_review=True)
+            body,_,_,volumes,depends=env_container_spec(root,matches[0],name,inventory,data_items,planned=bool(item.get('awg_action')))
             if any(isinstance(c,str) and c.upper().removeprefix('CAP_')=='SYS_MODULE' for c in source_host.get('CapAdd') or []):item['target_module']=True
             item['resolved_binds']=[m['Source'] for m in body['HostConfig']['Mounts'] if m['Type']=='bind' and m['Target']!='/lib/modules' and m['Source'] not in item.get('bind_paths',[])]
             status=row.get('status','');need(isinstance(status,str) and (status.startswith(('Up ','Exited ','Created')) or status=='Created') and '(Paused)' not in status and '(Restarting)' not in status,'DEPLOY_CONTAINER_STATE_UNSUPPORTED')
@@ -3473,6 +3533,7 @@ def env_docker_create(name,body):
 
 def env_container_restore(root,item,inventory,roots,target,call=deploy_command,create=env_docker_create):
     name=item['name'];ident=item['source_id']
+    if item.get('awg_action'):prepare_awg(item['awg_action'],call)
     def docker(*args,**kwargs):return call(['docker','--host','unix:///var/run/docker.sock',*args],**kwargs)
     data_items=[{'kind':'data','name':'/'+str(x.relative_to(target)),'id':'restored','state':'restored'} for x in roots]
     body,image,image_id,volumes,_=env_container_spec(root,ident,name,inventory,data_items)

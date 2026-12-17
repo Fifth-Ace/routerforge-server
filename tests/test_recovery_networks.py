@@ -16,6 +16,34 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_module_plan_and_install(self):
+        from unittest.mock import patch,Mock
+        call=Mock(return_value='/lib/modules/awg.ko')
+        with patch.object(b,'awg_loaded',return_value=False):
+            self.assertEqual(b.awg_action(call),'amneziawg')
+            with self.assertRaisesRegex(b.Failure,'AWG_SETUP_FAILED'):b.prepare_awg('awg',call)
+        with patch.object(b,'awg_loaded',side_effect=[False,False,True]),patch.object(b,'env_apt_apply') as apt:
+            b.prepare_awg('amneziawg-dkms',call)
+            apt.assert_called_once_with(['amneziawg-dkms'],call)
+            call.assert_called_with(['modprobe','amneziawg'],timeout=45)
+
+    def test_config_move_and_plan_scope(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();old='/opt/mtproxymax/mtproxyl/config.toml'
+            dest=root/'srv/mtproxymax/mtproxyl/conf/config.toml'
+            dest.parent.mkdir(parents=True);dest.write_text('a')
+            self.assertEqual(b.recovery_bind(root,old),'/srv/mtproxymax/mtproxyl/conf/config.toml')
+            (root/'srv/mtproxymax/config.toml').write_text('b')
+            self.assertEqual(b.recovery_bind(root,old),old)
+        calls=[]
+        @b.plan_read
+        def read(x):calls.append(x)
+        with patch.object(b,'_build_deploy_plan',side_effect=lambda *a:(read(1),read(1))):
+            b.deploy_plan(None,None);b.deploy_plan(None,None)
+        self.assertEqual(calls,[1,1])
+
     def test_ipset_input(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
