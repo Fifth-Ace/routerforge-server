@@ -99,6 +99,22 @@ class Networks(unittest.TestCase):
             self.assertEqual(rows[2]['state'],'success')
             self.assertIn('DEPENDENCY_INCOMPLETE',rows[3]['error'])
 
+    def test_long_crontab_stdin(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp)/('a'*120)/'var/spool/cron/crontabs/root'
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b'# schedule\n0 4 * * * /bin/true\n')
+            def fake(argv,**kw):
+                self.assertEqual(argv,['crontab','-u','root','-'])
+                self.assertEqual(kw['stdin'].read(),src.read_bytes())
+                return subprocess.CompletedProcess(argv,0)
+            with patch.object(b.subprocess,'run',side_effect=fake) as run:
+                b.install_user_crontab(src,'root',b.deploy_command)
+                self.assertEqual(run.call_count,1)
+                self.assertTrue(run.call_args.kwargs['stdin'].closed)
+
     def test_setup_one_action(self):
         from unittest.mock import patch
         with patch.object(b.subprocess,'run') as run,patch.object(b,'dependency_status',return_value={'suite':True}):

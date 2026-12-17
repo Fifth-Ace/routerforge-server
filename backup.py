@@ -2291,12 +2291,12 @@ def deploy_stream_copy(argv,env,timeout,progress):
             raise
 
 
-def deploy_command(argv, capture=False, cwd=None, timeout=None, progress=None):
+def deploy_command(argv, capture=False, cwd=None, timeout=None, progress=None, stdin=None):
     env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/root','LC_ALL':'C.UTF-8','DEBIAN_FRONTEND':'noninteractive','NEEDRESTART_MODE':'l'}
     try:
         if progress is not None and argv[0]=='rsync':
             return deploy_stream_copy(argv,env,timeout,progress)
-        p=subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE if capture else None,stderr=subprocess.PIPE if capture else None,cwd=cwd,env=env,timeout=timeout,check=False,text=capture)
+        p=subprocess.run(argv,stdin=subprocess.DEVNULL if stdin is None else stdin,stdout=subprocess.PIPE if capture else None,stderr=subprocess.PIPE if capture else None,cwd=cwd,env=env,timeout=timeout,check=False,text=capture)
     except (OSError,subprocess.TimeoutExpired):raise Failure('DEPLOY_COMMAND_UNAVAILABLE_OR_TIMEOUT / '+str(argv[0])) from None
     if p.returncode and argv[0]=='apt-get' and capture:
         lines=[l.strip() for l in ((p.stderr or '')+'\n'+(p.stdout or '')).splitlines() if l.strip().startswith(('E:','Error:')) or 'Depends:' in l or 'Conflicts:' in l]
@@ -2552,6 +2552,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 if not isinstance(exc,Failure):raise
                 if not (str(exc).startswith('DEPLOY_DEPENDENCY_INCOMPLETE / ') or
                         (kind=='data' and str(exc)=='DEPLOY_TARGET_CHANGED') or
+                        (kind=='schedule' and str(exc).startswith(('DEPLOY_COMMAND_FAILED / crontab / rc=', 'DEPLOY_CRON_TARGET_CHANGED','DEPLOY_CRON_USER_MISSING','DEPLOY_CRON_SYNTAX_INVALID'))) or
                         (kind=='unit-activate' and str(exc).startswith(('DEPLOY_UNIT_START_FAILED / ','DEPLOY_UNIT_NOT_ACTIVE')))):raise
                 need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
                 incomplete[item['id']]=item['name']
@@ -4091,6 +4092,12 @@ def env_cron_items(root,target,completed,items):
     return rows,notes
 
 
+def install_user_crontab(src,user,call):
+    # Feed the validated file directly to cron. Never pass the staging path.
+    with src.open('rb') as stream:
+        call(['crontab','-u',user,'-'],stdin=stream,timeout=30)
+
+
 def env_cron_restore(root,item,target,call=deploy_command):
     name=item['name'];need(name.startswith(('/etc/cron.d/','/var/spool/cron/crontabs/')),'DEPLOY_CRON_PATH_INVALID')
     src=env_cron_source(root,name);dst=deploy_inside(target,name)
@@ -4104,7 +4111,7 @@ def env_cron_restore(root,item,target,call=deploy_command):
         import pwd
         try:pwd.getpwnam(dst.name)
         except KeyError:raise Failure('DEPLOY_CRON_USER_MISSING') from None
-        call(['crontab','-u',dst.name,str(src)],timeout=30)
+        install_user_crontab(src,dst.name,call)
     need(dst.is_file() and not dst.is_symlink(),'DEPLOY_CRON_COPY_FAILED')
     return {'schedule_installed':True,'execution_verified':False,**({'previous':str(old)} if item.get('replace_hash') else {})}
 
