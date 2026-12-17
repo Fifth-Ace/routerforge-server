@@ -77,6 +77,28 @@ class Networks(unittest.TestCase):
             with self.assertRaisesRegex(b.Failure,'E: conflict') as ctx:b.deploy_command(['apt-get','-s','install','ncdu'],capture=True)
             self.assertNotIn('pass@',str(ctx.exception))
 
+    def test_partial_resume(self):
+        import tempfile,contextlib,io
+        from unittest.mock import patch
+        self.assertIn('/opt/containerd',b.DEPLOY_PROTECTED)
+        items=[dict(id=str(i)*24,kind=k,name=n,state='ready') for i,(k,n) in enumerate([('data','/opt/newdir'),('unit-activate','broken.service'),('unit-activate','next.service'),('schedule','cron')])]
+        items[3]['depends']=[items[0]['id']]
+        data=dict(id='a'*32,snapshot='b'*32,deploy_digest='c'*64,deploy_items=[x['id'] for x in items])
+        plan=dict(items=items,digest=data['deploy_digest'],not_migrated=[],not_migrated_count=0)
+        def activate(root,item,*args):
+            if item['name']=='broken.service':raise b.Failure('DEPLOY_UNIT_START_FAILED / broken.service')
+            return {}
+        with tempfile.TemporaryDirectory() as tmp,contextlib.ExitStack() as stack:
+            for fn,value in [('deploy_stage',(Path(tmp),{},{})),('deploy_plan',plan),('deploy_dependencies',None),('deploy_control_state',['ssh.service']),('run_path',Path(tmp)/'run.json')]:
+                stack.enter_context(patch.object(b,fn,return_value=value))
+            stack.enter_context(patch.object(b,'deploy_copy_item',side_effect=b.Failure('DEPLOY_TARGET_CHANGED')))
+            stack.enter_context(patch.object(b,'env_unit_activate',side_effect=activate))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            with self.assertRaisesRegex(b.Failure,'DEPLOY_PARTIAL / 1/4'):b.deploy_execute(None,data,Path(tmp))
+            rows=data['deployment']['items']
+            self.assertEqual(rows[2]['state'],'success')
+            self.assertIn('DEPENDENCY_INCOMPLETE',rows[3]['error'])
+
     def test_setup_one_action(self):
         from unittest.mock import patch
         with patch.object(b.subprocess,'run') as run,patch.object(b,'dependency_status',return_value={'suite':True}):

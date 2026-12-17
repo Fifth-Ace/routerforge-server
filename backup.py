@@ -2084,7 +2084,7 @@ DEPLOY_PHASES=['deploy-preflight','deploy-dependencies','deploy-data','deploy-da
 DEPLOY_PATH_LIMIT=256
 DEPLOY_NAME=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z')
 DEPLOY_PROJECT=re.compile(r'[a-z0-9][a-z0-9_-]{0,62}\Z')
-DEPLOY_PROTECTED=('/opt/routerforge-server','/var/www/routerforge-acme','/usr/local/bin/rfs','/root/.ssh')
+DEPLOY_PROTECTED=('/opt/containerd','/opt/routerforge-server','/var/www/routerforge-acme','/usr/local/bin/rfs','/root/.ssh')
 DEPLOY_ROOTS=('/home','/srv','/opt','/var/www','/root','/usr/local')
 
 
@@ -2523,12 +2523,15 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
             else:report['items'].remove(row)
         persist();raise
     persist()
+    incomplete={}
     for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('certificates','deploy-data'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services')):
         if progress.phase!=phase:progress.begin(phase,entries=len(report['items']))
         for item in (x for x in chosen if x['kind']==kind):
             row={'id':item['id'],'kind':kind,'name':item['name'],'state':'running'};report['items'].append(row);persist()
             print('DEPLOY / '+kind+' / '+item['name'],flush=True)
             try:
+                blocked=next((dep for dep in item.get('depends',[]) if dep in incomplete),None)
+                if blocked:raise Failure('DEPLOY_DEPENDENCY_INCOMPLETE / '+incomplete[blocked])
                 if kind=='data':
                     row['sqlite_restored']=deploy_copy_item(root,item,target,call,account_create,inventory);roots.append(deploy_inside(target,item['name']))
                 elif kind=='merge':row.update(env_merge_restore(root,item,target,inventory,call));merged.append(deploy_inside(target,item['name']))
@@ -2545,10 +2548,18 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 else:raise Failure('DEPLOY_KIND_UNSUPPORTED')
                 row['state']='success';persist();progress.report(force=True,entries=len(report['items']))
             except Exception as exc:
-                row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__;persist();raise
+                row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__;persist()
+                if not isinstance(exc,Failure):raise
+                if not (str(exc).startswith('DEPLOY_DEPENDENCY_INCOMPLETE / ') or
+                        (kind=='data' and str(exc)=='DEPLOY_TARGET_CHANGED') or
+                        (kind=='unit-activate' and str(exc).startswith(('DEPLOY_UNIT_START_FAILED / ','DEPLOY_UNIT_NOT_ACTIVE')))):raise
+                need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
+                incomplete[item['id']]=item['name']
+                print('INCOMPLETE /',item['name'],row['error'],flush=True)
     progress.begin('deploy-verify')
     need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
-    report['control_services_verified']=control;report['selected_items_verified']=len(chosen);persist()
+    report['control_services_verified']=control;report['selected_items_verified']=len(chosen)-len(incomplete);persist()
+    if incomplete:raise Failure('DEPLOY_PARTIAL / '+str(len(chosen)-len(incomplete))+'/'+str(len(chosen))+' / '+', '.join(incomplete.values())[:300])
     progress.report(force=True,entries=len(chosen))
     print('PHASE: ENVIRONMENT SELECTION COMPLETE / TARGET OS PRESERVED',flush=True)
 
@@ -4143,7 +4154,15 @@ def env_unit_activate(root,item,target,call=deploy_command):
         enabled=call(['systemctl','show','--property=UnitFileState','--value',name],capture=True,timeout=20).strip()
         need(enabled in ('disabled','enabled'),'DEPLOY_UNIT_ENABLE_STATE')
     try:
-        call(['systemctl','start',name],timeout=120)
+        try:call(['systemctl','start',name],timeout=120)
+        except Failure as exc:
+            if not str(exc).startswith('DEPLOY_COMMAND_FAILED / systemctl / rc='):raise
+            detail=[]
+            try:
+                raw=call(['systemctl','show','--property=Result,ExecMainCode,ExecMainStatus',name],capture=True,timeout=10)
+                detail=[line for line in raw.splitlines() if re.fullmatch(r'(Result|ExecMainCode|ExecMainStatus)=[a-z0-9_-]{1,48}',line)]
+            except Failure:pass
+            raise Failure('DEPLOY_UNIT_START_FAILED / '+name+' / '+(' '.join(detail) or str(exc))) from None
         status=call(['systemctl','show','--property=ActiveState,SubState,Result,Type','--value',name],capture=True,timeout=20).splitlines()
         # systemctl show property order is not guaranteed. A successful
         # oneshot can be inactive by design, other services must be active.
