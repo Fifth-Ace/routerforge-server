@@ -2254,6 +2254,7 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
     represented={'systemd: '+x['name'] for x in definitions};omitted.extend(x for x in unit_notes if x not in represented)
     configs,notes=env_settings_items(root,target,completed);items.extend(configs);omitted.extend(notes)
     schedules,notes=env_cron_items(root,target,completed,items);items.extend(schedules);omitted.extend(notes)
+    items.extend(cli_items(root,target,items,omitted))
     need(len(items)<=DEPLOY_PATH_LIMIT,'DEPLOY_TOO_MANY_ITEMS')
     # A data migration never silently claims the old system or native services
     # have been restored. Do not expose package environment or Docker secrets.
@@ -2406,7 +2407,76 @@ def deploy_sqlite(root,inventory,prefix,dest):
     return count
 
 
+CLI_DIRS=('/usr/local/bin','/usr/local/sbin','/usr/bin','/usr/sbin')
+CLI_APPS={'x-ui':('x-ui',),'rkn':('rkn','rkn-guard','antiscan')}
+
+
+def cli_digest(path):
+    st=path.lstat()
+    need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode&0o100 and not st.st_mode&0o7022 and 0<st.st_size<=8*1024*1024,'DEPLOY_CLI_UNSAFE')
+    with path.open('rb') as f:
+        need(f.read(2)==b'#!','DEPLOY_CLI_NOT_SCRIPT')
+        f.seek(0)
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def cli_items(root,target,items,notes):
+    result=[]
+    for cmd,apps in CLI_APPS.items():
+        names=[base+'/'+cmd for base in CLI_DIRS]
+        found=[n for n in names if deploy_exists(root/n[1:])]
+        if not found:continue
+        if any(deploy_exists(target/n[1:]) for n in names):continue
+        name=found[0]
+        try:
+            need(len(found)==1,'DEPLOY_CLI_AMBIGUOUS')
+            env_safe_config_dir(deploy_inside(target,name).parent)
+            resolved=env_archive_path(root,name)
+            src=deploy_inside(root,resolved)
+            digest=cli_digest(src)
+            deps=[]
+            if resolved!=name:
+                bases=tuple('/'+p+'/'+a+'/' for a in apps for p in ('opt','usr/local','etc','var/lib','srv'))
+                sibling=resolved.rsplit('/',1)[0] in CLI_DIRS and src.name in {a+ext for a in apps for ext in ('','.sh')}
+                need(resolved.startswith(bases) or sibling,'DEPLOY_CLI_UNRELATED')
+                dst=deploy_inside(target,resolved)
+                if deploy_exists(dst):need(cli_digest(dst)==digest,'DEPLOY_CLI_TARGET_DIFFERS')
+                else:
+                    owner=next((x for x in items if x['kind']=='data' and x['state']=='ready' and resolved.startswith(x['name']+'/')),None)
+                    if owner:deps.append(owner['id'])
+                    elif sibling:
+                        env_safe_config_dir(dst.parent)
+                        deps.append(deploy_item_id('data',resolved))
+                        result.append(dict(id=deps[0],name=resolved,kind='data',state='ready',cli_source=resolved,cli_sha=digest,default_select=False))
+                    else:raise Failure('DEPLOY_CLI_TARGET_MISSING')
+            result.append(dict(id=deploy_item_id('data',name),name=name,kind='data',state='ready',depends=deps,cli_source=resolved,cli_sha=digest,default_select=False))
+        except (OSError,Failure,RuntimeError) as exc:
+            notes.append('CLI: '+name+' / '+(str(exc) if isinstance(exc,Failure) else 'DEPLOY_CLI_PATH_INVALID'))
+    return result
+
+
+def cli_copy(root,item,target):
+    name=item['name'];source=item['cli_source']
+    dst=deploy_inside(target,name)
+    need(str(Path(name).parent) in CLI_DIRS and not deploy_exists(dst),'DEPLOY_TARGET_CHANGED')
+    env_safe_config_dir(dst.parent)
+    need(env_archive_path(root,name)==source,'DEPLOY_TARGET_CHANGED')
+    with tempfile.TemporaryDirectory(dir=dst.parent,prefix='.rfs-cli-') as tmp:
+        staged=Path(tmp)/'command'
+        if name==source:
+            src=deploy_inside(root,source)
+            need(cli_digest(src)==item['cli_sha'],'DEPLOY_TARGET_CHANGED')
+            shutil.copyfile(src,staged);staged.chmod(src.stat().st_mode&0o755)
+            need(cli_digest(staged)==item['cli_sha'],'DEPLOY_TARGET_CHANGED')
+        else:
+            need(cli_digest(deploy_inside(target,source))==item['cli_sha'],'DEPLOY_TARGET_CHANGED')
+            staged.symlink_to(source)
+        deploy_rename_new(staged,dst)
+    return 0
+
+
 def deploy_copy_item(root,item,target=Path('/'),call=deploy_command,account_create=deploy_create_account,inventory=None):
+    if item.get('cli_source'):return cli_copy(root,item,target)
     source=deploy_inside(root,item['name']);dest=deploy_inside(target,item['name'])
     if item.get('bind_only'):
         if not dest.parent.exists():
@@ -2555,7 +2625,8 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 blocked=next((dep for dep in item.get('depends',[]) if dep in incomplete),None)
                 if blocked:raise Failure('DEPLOY_DEPENDENCY_INCOMPLETE / '+incomplete[blocked])
                 if kind=='data':
-                    row['sqlite_restored']=deploy_copy_item(root,item,target,call,account_create,inventory);roots.append(deploy_inside(target,item['name']))
+                    row['sqlite_restored']=deploy_copy_item(root,item,target,call,account_create,inventory)
+                    if not item.get('cli_source'):roots.append(deploy_inside(target,item['name']))
                 elif kind=='merge':row.update(env_merge_restore(root,item,target,inventory,call));merged.append(deploy_inside(target,item['name']))
                 elif kind=='compose':row.update(deploy_compose(root,item,inventory,roots,target,call))
                 elif kind=='container':row.update(env_container_restore(root,item,inventory,roots+merged,target,call))

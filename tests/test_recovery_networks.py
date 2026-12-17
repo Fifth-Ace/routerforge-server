@@ -16,6 +16,26 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_cli_recovery(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();target=root/'target'
+            for base in (root,target):
+                for sub in ('usr/bin','usr/local/bin','usr/local/x-ui'):(base/sub).mkdir(parents=True)
+                f=base/'usr/local/x-ui/x-ui.sh';f.write_text('#!/bin/sh\nexit 0\n');f.chmod(0o755)
+            (root/'usr/bin/x-ui').symlink_to('/usr/local/x-ui/x-ui.sh')
+            rkn=root/'usr/local/bin/rkn';rkn.write_text('#!/bin/bash\nexit 0\n');rkn.chmod(0o755)
+            rows=b.cli_items(root,target,[],[])
+            self.assertEqual(len(rows),2)
+            for x in rows:b.deploy_copy_item(root,x,target)
+            self.assertEqual(os.readlink(target/'usr/bin/x-ui'),'/usr/local/x-ui/x-ui.sh')
+            self.assertEqual((target/'usr/local/bin/rkn').read_bytes(),rkn.read_bytes())
+            self.assertFalse(b.cli_items(root,target,[],[]))
+            (target/'usr/local/bin/rkn').unlink();rkn.chmod(0o777)
+            self.assertFalse(b.cli_items(root,target,[],[]))
+            rkn.unlink();rkn.symlink_to('/usr/local/x-ui/x-ui.sh')
+            self.assertFalse(b.cli_items(root,target,[],[]))
+
     def test_module_plan_and_install(self):
         from unittest.mock import patch,Mock
         call=Mock(return_value='/lib/modules/awg.ko')
