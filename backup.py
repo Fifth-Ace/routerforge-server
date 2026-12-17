@@ -2298,6 +2298,10 @@ def deploy_command(argv, capture=False, cwd=None, timeout=None, progress=None):
             return deploy_stream_copy(argv,env,timeout,progress)
         p=subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE if capture else None,stderr=subprocess.PIPE if capture else None,cwd=cwd,env=env,timeout=timeout,check=False,text=capture)
     except (OSError,subprocess.TimeoutExpired):raise Failure('DEPLOY_COMMAND_UNAVAILABLE_OR_TIMEOUT / '+str(argv[0])) from None
+    if p.returncode and argv[0]=='apt-get' and capture:
+        lines=[l.strip() for l in ((p.stderr or '')+'\n'+(p.stdout or '')).splitlines() if l.strip().startswith(('E:','Error:')) or 'Depends:' in l or 'Conflicts:' in l]
+        detail=re.sub(r'\S+://\S+','[repository]', ' | '.join(lines[:4]))[:380]
+        raise Failure('DEPLOY_APT_PREVIEW / rc='+str(p.returncode)+' / '+(detail or 'dependency resolution failed'))
     if p.returncode:raise Failure('DEPLOY_COMMAND_FAILED / '+str(argv[0])+' / rc='+str(p.returncode))
     return p.stdout if capture else None
 
@@ -2509,8 +2513,14 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
         deploy_dependencies(chosen,call)
         for row in package_rows:row['state']='success';row['version']=call(['dpkg-query','-W','-f=${Version}',row['name']],capture=True,timeout=20).strip()
     except Exception as exc:
+        # A failed batch is not evidence that every package failed.
         for row in package_rows:
-            if row['state']=='running':row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__
+            if row['state']!='running':continue
+            try:
+                status=call(['dpkg-query','-W','-f=${Status}',row['name']],capture=True,timeout=20).strip()
+            except Exception:status=''
+            if status=='install ok installed':row['state']='success'
+            else:report['items'].remove(row)
         persist();raise
     persist()
     for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('certificates','deploy-data'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services')):
@@ -2578,6 +2588,9 @@ def env_packages(root,target,inventory,completed):
         if not ENV_PACKAGE.fullmatch(name) or not row:continue
         if row.get('Essential')=='yes' or row.get('Priority') in ('required','important') or ENV_SYSTEM_PACKAGE.match(name):continue
         if name in current:continue
+        if name=='mtr' and 'mtr-tiny' in current:
+            omitted.append('APT: mtr — сохранён установленный mtr-tiny (CLI)')
+            continue
         ident=deploy_item_id('package',name)
         selected.append({'id':ident,'kind':'package','name':name,'state':'ready','source_version':row.get('Version','')[:128]})
     if target==Path('/') and selected:
@@ -2590,6 +2603,8 @@ def env_packages(root,target,inventory,completed):
             for item in selected:
                 if candidates.get(item['name'],'(none)')=='(none)':item['state']='PACKAGE_REPOSITORY_REQUIRED'
         except Failure:omitted.append('APT: candidate availability must be checked during installation')
+    if target==Path('/'):
+        selected=apt_filter_tools(selected,omitted,deploy_command)
     return selected,omitted
 
 
@@ -2788,18 +2803,50 @@ def env_custom_units(root,target,inventory,items,completed):
     return result,omitted
 
 
-def env_apt_apply(names,call=deploy_command):
-    if not names:return
-    need(all(ENV_PACKAGE.fullmatch(x) and not ENV_SYSTEM_PACKAGE.match(x) for x in names),'DEPLOY_PACKAGE_PROTECTED')
-    names=sorted(set(names));common=['apt-get','--no-remove','--no-upgrade','--no-install-recommends','-o','DPkg::Lock::Timeout=60','-o','Dpkg::Options::=--force-confold']
-    call(['apt-get','update'],timeout=600)
+APT_RECOVERY_FLAGS=['apt-get','--no-remove','--no-upgrade','--no-install-recommends','-o','DPkg::Lock::Timeout=60','-o','Dpkg::Options::=--force-confold']
+APT_OPTIONAL_TOOLS={'mtr','iftop','iotop-c','iptraf-ng','ncdu','speedtest-cli','whois'}
+APT_PYTHON_DEPS={'python3-setuptools','python3-pkg-resources'}
+
+
+def apt_preview(names,call):
+    common=APT_RECOVERY_FLAGS
     preview=call([*common,'-s','install',*names],capture=True,timeout=180)
-    # Reject removals and any upgrade of an installed package, including a
-    # dependency upgrade. Installing applications must not upgrade the OS.
+    # Allow only the paired packaging dependencies selected by the resolver.
     for line in preview.splitlines():
+        if re.match(r'^Inst \S+ \[',line) and line.split()[1].split(':')[0] in APT_PYTHON_DEPS:continue
         if line.startswith('Remv ') or re.match(r'^Inst \S+ \[',line):raise Failure('DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+line[:240])
         match=re.match(r'^Inst (\S+)',line)
         if match and ENV_SYSTEM_PACKAGE.match(match[1].split(':',1)[0]):raise Failure('DEPLOY_APT_WOULD_INSTALL_SYSTEM_PACKAGE / '+match[1])
+
+
+def apt_filter_tools(rows,notes,call):
+    ready=[x['name'] for x in rows if x['state']=='ready']
+    extras=sorted(set(ready)&APT_OPTIONAL_TOOLS)
+    if not extras:return rows
+    def works(names):
+        if not names:return True
+        try:apt_preview(names,call);return True
+        except Failure as exc:
+            if not str(exc).startswith(('DEPLOY_APT_PREVIEW / rc=100','DEPLOY_APT_WOULD_')):raise
+            return False
+    if works(ready):return rows
+    keep=sorted(set(ready)-set(extras))
+    if not works(keep):return rows
+    skipped=set()
+    for name in extras:
+        if works(keep+[name]):keep.append(name)
+        else:
+            skipped.add(name)
+            notes.append('APT: '+name+' — конфликт зависимостей на целевой ОС')
+    return [x for x in rows if x['name'] not in skipped]
+
+
+def env_apt_apply(names,call=deploy_command):
+    if not names:return
+    need(all(ENV_PACKAGE.fullmatch(x) and not ENV_SYSTEM_PACKAGE.match(x) for x in names),'DEPLOY_PACKAGE_PROTECTED')
+    names=sorted(set(names));common=APT_RECOVERY_FLAGS
+    call(['apt-get','update'],timeout=600)
+    apt_preview(names,call)
     call([*common,'-y','install',*names],timeout=3600)
     for name in names:
         state=call(['dpkg-query','-W','-f=${Status}',name],capture=True,timeout=20).strip()

@@ -41,6 +41,25 @@ class Networks(unittest.TestCase):
                 with self.assertRaisesRegex(b.Failure,'AWG_MODULE_REQUIRED'):b.portable_caps(['SYS_MODULE'],'bridge',points,awg=True)
             with self.assertRaises(b.Failure):b.portable_caps(['SYS_MODULE'],'host',points)
 
+    def test_apt_resolute(self):
+        from unittest.mock import patch
+        status=[{'mtr':{'Version':'1'},'docker.io':{'Version':'1'}},{'mtr-tiny':{}}]
+        with patch.object(b,'env_status',side_effect=status):
+            rows,notes=b.env_packages(Path('/src'),Path('/dst'),{'commands':{'manual_packages':{'ok':True,'output':'mtr\ndocker.io'}}},set())
+        self.assertEqual([x['name'] for x in rows],['docker.io'])
+        self.assertIn('mtr-tiny',notes[0])
+        def call(argv,**kw):
+            self.assertIn('--no-remove',argv)
+            if 'ncdu' in argv:raise b.Failure('DEPLOY_APT_PREVIEW / rc=100 / conflict')
+            return 'Inst python3-setuptools [1] (2 Ubuntu)\nInst python3-pkg-resources [1] (2 Ubuntu)'
+        packages=[dict(name=x,state='ready') for x in ['ncdu','whois','docker.io']]
+        self.assertEqual([x['name'] for x in b.apt_filter_tools(packages,[],call)],['whois','docker.io'])
+        for output in ['Remv mtr-tiny','Inst openssh-server [1] (2 Ubuntu)','Inst libc6 (2 Ubuntu)']:
+            with self.assertRaises(b.Failure):b.apt_preview(['docker.io'],lambda *a,**kw:output)
+        with patch.object(b.subprocess,'run',return_value=subprocess.CompletedProcess([],100,'','E: conflict https://user:pass@example.org')):
+            with self.assertRaisesRegex(b.Failure,'E: conflict') as ctx:b.deploy_command(['apt-get','-s','install','ncdu'],capture=True)
+            self.assertNotIn('pass@',str(ctx.exception))
+
     def test_setup_one_action(self):
         from unittest.mock import patch
         with patch.object(b.subprocess,'run') as run,patch.object(b,'dependency_status',return_value={'suite':True}):
