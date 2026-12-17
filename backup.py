@@ -2211,7 +2211,9 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
                 elif not dest.parent.is_dir():state='TARGET_PARENT_MISSING'
             except Failure:state='TARGET_PATH_LINK'
             items.append({'id':ident_item,'kind':'data','name':name,'state':state,'account':account})
-    items.extend(env_extra_data(root,target,completed))
+    commands,owned=local_inventory(root,omitted)
+    discovered=application_roots(root,items,commands,owned) if owned else []
+    items.extend(env_extra_data(root,target,completed,discovered))
     env_web_merge_items(items,root,target,completed)
     env_bind_items(root,target,items,completed)
     data_items=list(items)
@@ -2254,7 +2256,10 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
     represented={'systemd: '+x['name'] for x in definitions};omitted.extend(x for x in unit_notes if x not in represented)
     configs,notes=env_settings_items(root,target,completed);items.extend(configs);omitted.extend(notes)
     schedules,notes=env_cron_items(root,target,completed,items);items.extend(schedules);omitted.extend(notes)
-    items.extend(cli_items(root,target,items,omitted))
+    launchers=cli_items(root,target,items,omitted,commands,owned)
+    room=max(0,DEPLOY_PATH_LIMIT-len(items))
+    if len(launchers)>room:omitted.insert(0,'CLI: '+str(len(launchers)-room)+' pending next pass')
+    items.extend(launchers[:room])
     need(len(items)<=DEPLOY_PATH_LIMIT,'DEPLOY_TOO_MANY_ITEMS')
     # A data migration never silently claims the old system or native services
     # have been restored. Do not expose package environment or Docker secrets.
@@ -2411,6 +2416,60 @@ CLI_DIRS=('/usr/local/bin','/usr/local/sbin','/usr/bin','/usr/sbin')
 CLI_APPS={'x-ui':('x-ui',),'rkn':('rkn','rkn-guard','antiscan')}
 
 
+def local_inventory(root,notes):
+    # Scan package manifests once. Merged /usr aliases refer to the same files.
+    commands=set();owned=set();seen=False
+    try:
+        info=deploy_inside(root,'/var/lib/dpkg/info')
+        for f in info.glob('*.list'):
+            if f.is_symlink() or not f.is_file():continue
+            with f.open(errors='replace') as lines:
+                for line in lines:
+                    path=line.rstrip('\n')
+                    if path.startswith(('/bin/','/sbin/')):path='/usr'+path
+                    if path.startswith(('/usr/bin/','/usr/sbin/','/usr/local/bin/','/usr/local/sbin/')):
+                        owned.add(path);seen=True
+                    elif path.startswith('/etc/'):owned.add('/'.join(path.split('/')[:3]))
+                    elif path.startswith('/var/lib/'):owned.add('/'.join(path.split('/')[:4]))
+    except (Failure,OSError):seen=False
+    for base in CLI_DIRS:
+        if not seen and not base.startswith('/usr/local/'):continue
+        try:
+            folder=deploy_inside(root,base)
+            if not folder.is_dir():continue
+            for f in folder.iterdir():
+                name=f.name
+                if not DEPLOY_NAME.fullmatch(name) or base+'/'+name in owned or name in ('rfs','rf') or 'routerforge' in name.lower():continue
+                if f.is_symlink() and os.readlink(f).startswith('/etc/alternatives/'):continue
+                if f.is_symlink() or f.is_file() and f.stat().st_mode&0o100:commands.add(name)
+        except (Failure,OSError):notes.append('CLI: '+base+' / unavailable')
+    if not seen and (root/'usr/bin').is_dir():notes.append('CLI: dpkg inventory unavailable, limited system directory discovery')
+    return commands,owned if seen else set()
+
+
+def application_roots(root,items,commands,owned):
+    apps={x['name'].split('/')[-1] for x in items if x['name'].startswith(('/opt/','/srv/','/usr/local/'))}
+    apps.update(commands)
+    try:
+        units=deploy_inside(root,'/etc/systemd/system')
+        for f in units.glob('*.service'):
+            if f.is_symlink() or not ENV_UNIT.fullmatch(f.name) or ENV_CONTROL_UNIT.match(f.name):continue
+            try:text=deploy_read(root,'/etc/systemd/system/'+f.name,65536)
+            except (Failure,OSError,UnicodeError):continue
+            if re.search(r'(?m)^\s*ExecStart\s*=.*?/(?:opt|srv|usr/local)/',text):
+                apps.add(f.stem)
+                for key,value in re.findall(r'(?m)^\s*(StateDirectory|ConfigurationDirectory)\s*=\s*([A-Za-z0-9_.-]+)\s*$',text):apps.add(value)
+    except (Failure,OSError):pass
+    extra=set()
+    for app in apps:
+        if not DEPLOY_NAME.fullmatch(app) or ENV_CONTROL_UNIT.match(app+'.service') or 'routerforge' in app.lower():continue
+        for base in ('/etc/','/var/lib/'):
+            name=base+app
+            if name in owned or name in ENV_EXTRA_ROOTS or name in DEPLOY_PROTECTED:continue
+            if (root/name[1:]).is_dir():extra.add(name)
+    return sorted(extra)
+
+
 def cli_digest(path):
     st=path.lstat()
     need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode&0o100 and not st.st_mode&0o7022 and 0<st.st_size<=8*1024*1024,'DEPLOY_CLI_UNSAFE')
@@ -2420,12 +2479,13 @@ def cli_digest(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
-def cli_items(root,target,items,notes):
+def cli_items(root,target,items,notes,commands=(),owned=()):
     result=[]
-    for cmd,apps in CLI_APPS.items():
+    for cmd in [*CLI_APPS,*sorted(set(commands)-set(CLI_APPS))]:
+        apps=CLI_APPS.get(cmd,(cmd,))
         names=[base+'/'+cmd for base in CLI_DIRS]
         found=[n for n in names if deploy_exists(root/n[1:])]
-        if not found:continue
+        if not found or any(n in owned for n in found) or any(x.get('name') in found for x in items):continue
         if any(deploy_exists(target/n[1:]) for n in names):continue
         name=found[0]
         try:
@@ -2438,11 +2498,12 @@ def cli_items(root,target,items,notes):
             if resolved!=name:
                 bases=tuple('/'+p+'/'+a+'/' for a in apps for p in ('opt','usr/local','etc','var/lib','srv'))
                 sibling=resolved.rsplit('/',1)[0] in CLI_DIRS and src.name in {a+ext for a in apps for ext in ('','.sh')}
-                need(resolved.startswith(bases) or sibling,'DEPLOY_CLI_UNRELATED')
+                tracked=any(x['kind'] in ('data','merge') and x['name'].startswith(('/opt/','/srv/','/usr/local/')) and resolved.startswith(x['name']+'/') for x in items)
+                need(resolved.startswith(bases) or sibling or tracked,'DEPLOY_CLI_UNRELATED')
                 dst=deploy_inside(target,resolved)
                 if deploy_exists(dst):need(cli_digest(dst)==digest,'DEPLOY_CLI_TARGET_DIFFERS')
                 else:
-                    owner=next((x for x in items if x['kind']=='data' and x['state']=='ready' and resolved.startswith(x['name']+'/')),None)
+                    owner=next((x for x in items if x['kind'] in ('data','merge') and x['state']=='ready' and resolved.startswith(x['name']+'/')),None)
                     if owner:deps.append(owner['id'])
                     elif sibling:
                         env_safe_config_dir(dst.parent)
@@ -2452,7 +2513,7 @@ def cli_items(root,target,items,notes):
             result.append(dict(id=deploy_item_id('data',name),name=name,kind='data',state='ready',depends=deps,cli_source=resolved,cli_sha=digest,default_select=False))
         except (OSError,Failure,RuntimeError) as exc:
             notes.append('CLI: '+name+' / '+(str(exc) if isinstance(exc,Failure) else 'DEPLOY_CLI_PATH_INVALID'))
-    return result
+    return list({x['id']:x for x in result}.values())
 
 
 def cli_copy(root,item,target):
@@ -2645,6 +2706,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 if not isinstance(exc,Failure):raise
                 if not (str(exc).startswith('DEPLOY_DEPENDENCY_INCOMPLETE / ') or
                         (kind=='container' and str(exc).startswith('DEPLOY_AWG_SETUP_FAILED / ')) or
+                        (kind=='merge' and str(exc)=='DEPLOY_MERGE_SYMLINK_REQUIRES_REVIEW') or
                         (kind=='data' and str(exc)=='DEPLOY_TARGET_CHANGED') or
                         (kind=='schedule' and str(exc).startswith(('DEPLOY_COMMAND_FAILED / crontab / rc=', 'DEPLOY_CRON_TARGET_CHANGED','DEPLOY_CRON_USER_MISSING','DEPLOY_CRON_SYNTAX_INVALID'))) or
                         (kind=='unit-activate' and str(exc).startswith(('DEPLOY_UNIT_START_FAILED / ','DEPLOY_UNIT_NOT_ACTIVE')))):raise
@@ -2724,9 +2786,9 @@ def env_packages(root,target,inventory,completed):
     return selected,omitted
 
 
-def env_extra_data(root,target,completed):
+def env_extra_data(root,target,completed,extra=()):
     result=[]
-    for name in ENV_EXTRA_ROOTS:
+    for name in (*ENV_EXTRA_ROOTS,*extra):
         try:
             source=deploy_inside(root,name)
             if not source.is_dir():continue
@@ -3151,7 +3213,7 @@ def env_bind_items(root,target,items,completed):
 
 
 def env_merge_allowed(name):
-    return name not in DEPLOY_PROTECTED and (name.startswith('/var/www/') or name in ENV_EXTRA_ROOTS or name in {prefix+'/'+app for prefix in ('/srv','/opt','/root') for app in ENV_APP_DIRS})
+    return name not in DEPLOY_PROTECTED and (name.startswith(('/var/www/','/opt/','/srv/')) or name in ENV_EXTRA_ROOTS or name in {prefix+'/'+app for prefix in ('/srv','/opt','/root') for app in ENV_APP_DIRS})
 
 
 def env_web_merge_items(items,root,target,completed):
@@ -3161,6 +3223,7 @@ def env_web_merge_items(items,root,target,completed):
         try:
             src=deploy_inside(root,name);dst=deploy_inside(target,name)
             if not src.is_dir() or not dst.is_dir():continue
+            if name.startswith(("/opt/","/srv/")) and not any(src.iterdir()):continue
             st=dst.stat();parent=dst.parent.stat()
             if st.st_uid!=os.geteuid() or st.st_mode&0o022 or parent.st_uid!=os.geteuid() or parent.st_mode&0o022 or os.path.ismount(dst):continue
             ident=deploy_item_id('merge',name)

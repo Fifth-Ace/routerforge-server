@@ -16,6 +16,32 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_unknown_application_inventory(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();target=root/'target'
+            for d in ('usr/bin','usr/local/bin','opt/asterdemo','etc/asterdemo','var/lib/asterstate','etc/systemd/system','var/lib/dpkg/info'):
+                (root/d).mkdir(parents=True)
+            for d in ('usr/bin','usr/local/bin','etc','var/lib','opt/asterdemo'):
+                (target/d).mkdir(parents=True)
+            (root/'var/lib/dpkg/info/base.list').write_text('/bin/syscmd\n/etc/syscmd\n')
+            for n in ('usr/bin/syscmd','usr/local/bin/othercli','opt/asterdemo/start.sh'):
+                f=root/n;f.write_text('#!/bin/sh\nexit 0\n');f.chmod(0o755)
+            (root/'usr/bin/asterctl').symlink_to('/opt/asterdemo/start.sh')
+            (root/'etc/systemd/system/asterdemo.service').write_text('[Service]\nExecStart=/opt/asterdemo/start.sh\nStateDirectory=asterstate\n')
+            commands,owned=b.local_inventory(root,[])
+            self.assertEqual(commands,{'asterctl','othercli'})
+            items=[dict(id='app',name='/opt/asterdemo',kind='data',state='ready')]
+            self.assertEqual(b.application_roots(root,items,commands,owned),['/etc/asterdemo','/var/lib/asterstate'])
+            rows=b.cli_items(root,target,items,[],commands,owned)
+            self.assertEqual(len(rows),2);self.assertEqual(rows[0]['depends'],['app'])
+            (target/'opt/asterdemo/start.sh').write_bytes((root/'opt/asterdemo/start.sh').read_bytes())
+            (target/'opt/asterdemo/start.sh').chmod(0o755)
+            for row in rows:b.deploy_copy_item(root,row,target)
+            self.assertEqual(os.readlink(target/'usr/bin/asterctl'),'/opt/asterdemo/start.sh')
+            self.assertTrue(b.env_merge_allowed('/opt/asterdemo'))
+            self.assertFalse(b.env_merge_allowed('/opt/routerforge-server'))
+
     def test_cli_recovery(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
