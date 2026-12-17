@@ -2524,7 +2524,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
         persist();raise
     persist()
     incomplete={}
-    for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('certificates','deploy-data'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services')):
+    for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('certificates','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services')):
         if progress.phase!=phase:progress.begin(phase,entries=len(report['items']))
         for item in (x for x in chosen if x['kind']==kind):
             row={'id':item['id'],'kind':kind,'name':item['name'],'state':'running'};report['items'].append(row);persist()
@@ -4116,6 +4116,26 @@ def env_cron_restore(root,item,target,call=deploy_command):
     return {'schedule_installed':True,'execution_verified':False,**({'previous':str(old)} if item.get('replace_hash') else {})}
 
 
+def env_ipset_input(root,target,texts,apply=False):
+    path='/etc/ipset.conf'
+    if not any(re.search(r'^\s*ExecStart\s*=\s*/usr/sbin/ipset\s+restore\s+-exist\s+-f\s+/etc/ipset[.]conf\s*$',text,re.M) for text in texts):return ''
+    try:
+        dst=deploy_inside(target,path)
+        existing=deploy_exists(dst)
+        src=dst if existing else deploy_inside(root,path)
+        if not deploy_exists(src):return 'IPSET_INPUT_MISSING'
+        st=src.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode&0o7022 or not 0<st.st_size<=64*1024*1024:return 'IPSET_INPUT_INVALID'
+        if existing:return 'target'
+        if apply:
+            env_safe_config_dir(dst.parent)
+            with tempfile.TemporaryDirectory(prefix='.rfs-ipset-',dir=dst.parent) as tmp:
+                f=Path(tmp)/'config'
+                shutil.copyfile(src,f);f.chmod(0o600);deploy_rename_new(f,dst)
+        return 'backup'
+    except (Failure,OSError):return 'IPSET_INPUT_INVALID'
+
+
 def env_unit_activation_items(root,target,inventory,definitions,completed):
     # Activation is deliberately an explicit selection. It is not safe to run
     # arbitrary old root scripts automatically as part of default environment
@@ -4142,7 +4162,9 @@ def env_unit_activation_items(root,target,inventory,definitions,completed):
             network=False
             if re.search(r'(?:firewall|ipset|iptables|nftables|netplan|netfilter|antiscan|zapret)',name,re.I) or any(re.search(r'\b(?:iptables|ipset|nft|ufw|firewall-cmd|netplan|wg-quick)\b',x) for x in texts):network=True
             if ident in completed and row['state']=='restored':state='restored'
-            result.append({'id':ident,'kind':'unit-activate','network_review':network,'start_only':start_only,'review_directives':review,'name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
+            config=env_ipset_input(root,target,texts) if state=='ready' else ''
+            if config.startswith('IPSET_'):state=config
+            result.append({'id':ident,'kind':'unit-activate',**({'ipset_input':config} if config else {}),'network_review':network,'start_only':start_only,'review_directives':review,'name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
         except (Failure,OSError,ValueError):continue
     return result
 
@@ -4160,6 +4182,10 @@ def env_unit_activate(root,item,target,call=deploy_command):
         need(prior in ('inactive','failed'),'DEPLOY_UNIT_ALREADY_ACTIVE')
         enabled=call(['systemctl','show','--property=UnitFileState','--value',name],capture=True,timeout=20).strip()
         need(enabled in ('disabled','enabled'),'DEPLOY_UNIT_ENABLE_STATE')
+    texts=[deploy_read(root,'/etc/systemd/system/'+rel,64*1024) for rel in item['files']]
+    config=env_ipset_input(root,target,texts,apply=True)
+    need(not config.startswith('IPSET_'),'DEPLOY_UNIT_START_FAILED / '+name+' / '+config)
+    if config:print('IPSET / /etc/ipset.conf /',config,flush=True)
     try:
         try:call(['systemctl','start',name],timeout=120)
         except Failure as exc:

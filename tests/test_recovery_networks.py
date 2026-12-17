@@ -16,6 +16,22 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_ipset_input(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();target=root/'dest'
+            for d in (root,target):(d/'etc').mkdir(parents=True)
+            cmd=['[Service]\nExecStart=/usr/sbin/ipset restore -exist -f /etc/ipset.conf\n']
+            check=lambda apply=False:b.env_ipset_input(root,target,cmd,apply)
+            src=root/'etc/ipset.conf';dst=target/'etc/ipset.conf'
+            self.assertEqual(check(),'IPSET_INPUT_MISSING')
+            src.write_text('create test hash:ip\n');src.chmod(0o600)
+            self.assertEqual(check(),'backup');self.assertFalse(dst.exists())
+            self.assertEqual(check(True),'backup');self.assertEqual(src.read_bytes(),dst.read_bytes())
+            dst.write_text('local');self.assertEqual(check(True),'target');self.assertEqual(dst.read_text(),'local')
+            dst.unlink();dst.symlink_to(src);self.assertEqual(check(True),'IPSET_INPUT_INVALID')
+            self.assertEqual(b.env_ipset_input(root,target,['ExecStart=/bin/true'],True),'')
+
     def test_lan_recovery_choices(self):
         import tempfile
         from unittest.mock import patch
