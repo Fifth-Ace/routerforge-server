@@ -539,6 +539,105 @@ def full_server_plan(e, mountinfo=None):
     return plan
 
 
+def sqlite_candidates(plan,notes):
+    # Only real local application trees. Never follow links or enter an
+    # excluded repository, nested mount, Docker layer or remote filesystem.
+    boundaries=set(plan.get('mount_boundaries',()))
+    mounts=set(plan.get('local_mounts',()))
+    excludes=set(plan['excludes'])
+    def problem(_):notes.add('SQLite: incomplete directory scan')
+    blocked=boundaries-mounts
+    for base in ('/etc','/opt','/home','/root','/srv','/usr/local','/var/www','/var/lib'):
+        folder=Path(base)
+        if folder.resolve()!=folder or not folder.is_dir():continue
+        if any(str(x) in excludes or str(x) in blocked for x in (folder,*folder.parents)):continue
+        for parent,dirs,files in os.walk(base,onerror=problem):
+            dirs[:]=[d for d in dirs if os.path.join(parent,d) not in excludes and os.path.join(parent,d) not in blocked and os.path.join(parent,d) not in ('/var/lib/containerd','/var/lib/docker/overlay2','/var/lib/docker/buildkit','/var/lib/docker/image')]
+            for leaf in files:
+                if not leaf.lower().endswith(('.db','.sqlite','.sqlite3','.db3')):continue
+                path=os.path.join(parent,leaf)
+                if path in excludes or path in boundaries:continue
+                try:
+                    st=os.lstat(path)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size<100:continue
+                    with open(path,'rb') as src:
+                        if src.read(16)!=b'SQLite format 3\0':continue
+                    absolute(path)
+                    if st.st_nlink!=1:notes.add('SQLite: linked database retained as files');continue
+                    yield path
+                except (Failure,OSError):notes.add('SQLite: database scan incomplete')
+
+
+def local_sql(kind,notes):
+    if kind=='postgresql':
+        if not Path('/run/postgresql').is_dir() and not Path('/var/lib/postgresql').is_dir():return []
+        cmd=['/usr/sbin/runuser','-u','postgres','--','/usr/bin/psql','-X','-w','-At','-d','postgres','-c','SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate']
+    else:
+        if not Path('/run/mysqld').is_dir() and not Path('/var/lib/mysql').is_dir():return []
+        cmd=[shutil.which('mysql') or shutil.which('mariadb') or 'mysql','--protocol=socket','-N','-B','-e','SHOW DATABASES']
+    try:
+        r=subprocess.run(cmd,capture_output=True,text=True,timeout=25,stdin=subprocess.DEVNULL,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/root','LC_ALL':'C.UTF-8'})
+        if r.returncode:raise Failure('DATABASE_LIST_FAILED')
+        names=[]
+        for name in r.stdout.splitlines():
+            if name.lower() in (('postgres','template0','template1') if kind=='postgresql' else ('mysql','sys','performance_schema','information_schema')):continue
+            if DB.fullmatch(name):names.append(name)
+            else:notes.add(kind+': unsupported database name')
+        return sorted(set(names))
+    except (Failure,OSError,UnicodeError,subprocess.SubprocessError):
+        notes.add(kind+': local database discovery unavailable')
+        return []
+
+
+def auto_databases(t,plan,stage,manifest):
+    notes=set()
+    for kind in ('sqlite','postgresql','mysql'):
+        candidates=sqlite_candidates(plan,notes) if kind=='sqlite' else local_sql(kind,notes)
+        i=len(t[kind])
+        for source in candidates:
+            if source in t[kind]:continue
+            if i>=1024:notes.add(kind+': capture limit reached');break
+            name='%s-%03d.%s'%(kind,i,{'sqlite':'db','postgresql':'dump','mysql':'sql'}[kind]);i+=1
+            dst=stage/name
+            entry=dict(type=kind,file=name,automatic=True)
+            try:
+                if kind=='sqlite':
+                    st=os.stat(source,follow_symlinks=False)
+                    sqlite_copy(source,dst)
+                    entry.update(source=source,uid=st.st_uid,gid=st.st_gid,mode=st.st_mode&0o777)
+                    plan['excludes'].extend(source+x for x in ('','-wal','-shm','-journal'))
+                else:
+                    dump_database(kind,source,dst);entry['database']=source
+                    try:entry['db_grants']=env_db_grants(kind,source)
+                    except (Failure,OSError,ValueError,subprocess.SubprocessError):print('WARNING: DB grants unavailable',flush=True)
+                manifest['databases'].append(entry)
+            except Cancelled:raise
+            except (Failure,OSError,sqlite3.Error,subprocess.SubprocessError):
+                dst.unlink(missing_ok=True)
+                notes.add(kind+': automatic dump failed')
+                print('WARNING: AUTO DATABASE FAILED /',kind,source,flush=True)
+    manifest['capture_warnings']=sorted(notes)
+    for note in sorted(notes):print('WARNING:',note,flush=True)
+    print('DATABASE CAPTURE /',len(manifest['databases']),'WARNINGS /',len(notes),flush=True)
+    plan['capture_warnings']=len(notes)
+
+
+def materialize_sqlite(root,manifest_path):
+    manifest=deploy_inside(root,'/'+manifest_path)
+    content=json.loads(deploy_read(root,'/'+manifest_path))
+    for db in content.get('databases',[]):
+        if db.get('type')!='sqlite' or db.get('automatic') is not True:continue
+        need(re.fullmatch(r'sqlite-[0-9]{3,}\.db',db['file']),'DEPLOY_SQLITE_MANIFEST_INVALID')
+        src=deploy_inside(root,'/'+str(manifest.parent.relative_to(root))+'/'+db['file'])
+        dst=deploy_inside(root,db['source'])
+        need(src.is_file() and dst.parent.is_dir() and not deploy_exists(dst),'DEPLOY_SQLITE_TARGET_INVALID')
+        for k in ('uid','gid'):need(type(db[k]) is int and 0<=db[k]<4294967295,'DEPLOY_SQLITE_OWNER_INVALID')
+        with contextlib.closing(sqlite3.connect(src.as_uri()+'?mode=ro&immutable=1',uri=True)) as conn:
+            need(conn.execute('PRAGMA quick_check').fetchall()==[('ok',)],'DEPLOY_SQLITE_INTEGRITY_FAILED')
+        with src.open('rb') as reader,dst.open('xb') as writer:shutil.copyfileobj(reader,writer,1024*1024)
+        os.chown(dst,db['uid'],db['gid']);dst.chmod(db['mode']&0o777)
+
+
 def task_backup(e, t, queued_key=None):
     spec = e.profile(t['profile'])
     if t.get('format')=='rff': RFFProgress(spec.get('backend')=='sftp').begin('prepare')
@@ -589,6 +688,7 @@ def task_backup(e, t, queued_key=None):
                 try:database['db_grants']=env_db_grants(kind,db)
                 except (Failure,OSError,ValueError):print('WARNING: DB grants unavailable',flush=True)
                 manifest['databases'].append(database)
+        if mode=='full' and '/' in plan['sources'] and t.get('format')=='rff':auto_databases(t,plan,stage,manifest)
         atomic_json(stage/'manifest.json',manifest)
         plan['excludes'].remove(str(e.capture))
         # Only the current private staging directory can be captured. Credentials remain under e.root.
@@ -1631,16 +1731,28 @@ def rff_verify(source, archive_copy, work, key):
                 meta=json.loads(raw,object_pairs_hook=unique_pairs)
                 require(isinstance(meta,dict) and set(meta)=={'type','snapshot','time','paths'} and meta['type'] in ('server-restic-snapshot-v1','server-direct-backup-v1') and isinstance(meta['snapshot'],str) and RFF_SNAPSHOT.fullmatch(meta['snapshot']) and isinstance(meta['time'],str) and isinstance(meta['paths'],list) and all(isinstance(p,str) for p in meta['paths']), 'RFF_MANIFEST_INVALID')
                 root=tar.next(); require(root is not None and root.name=='payload' and root.isdir(),'RFF_NOT_SERVER_SNAPSHOT')
+                actual=hashlib.sha256()
                 while True:
                     member=tar.next()
                     if member is None: break
                     # No live extraction, and no path outside the payload namespace.
+                    actual.update(os.fsencode(member.name[8:])+b'\0')
                     parts=member.name.split('/')
                     tar.members.clear()
                     require(parts[0]=='payload' and len(parts)>1 and all(x not in ('','.','..') for x in parts),'RFF_PAYLOAD_PATH_INVALID')
                 # tarfile stops at the zero terminator; drain to physical EOF so
                 # the Zstd process and authenticated record stream must finish.
                 while process.stdout.read(65536): pass
+                if meta['type']=='server-direct-backup-v1' and (work/'names').is_file():
+                    expected=hashlib.sha256()
+                    with (work/'names').open('rb') as names:
+                        for _ in range(2):
+                            while True:
+                                c=names.read(1);require(bool(c),'RFF_SCAN_LIST_TRUNCATED')
+                                if c==b'\0':break
+                        for block in iter(lambda:names.read(1024*1024),b''):expected.update(block)
+                    require(actual.digest()==expected.digest(),'RFF_SCAN_CONTENT_MISMATCH')
+                    print('RFF SCAN / ARCHIVE PATHS MATCH',flush=True)
                 result.append(meta)
         except BaseException as exc:
             failure.append(exc)
@@ -1649,6 +1761,7 @@ def rff_verify(source, archive_copy, work, key):
         with process.stdin:
             fmt=decode(RFFCopyReader(source,archive_copy),process.stdin,key)
         worker.join(); require(process.wait()==0,'RFF_ZSTD_INVALID')
+        if failure and isinstance(failure[0],RFFError) and str(failure[0]).startswith('RFF_SCAN_'):raise failure[0]
         if failure: raise RFFError('RFF_TAR_INVALID') from failure[0]
         require(len(result)==1,'RFF_TAR_INVALID')
         return {'format':fmt,'snapshot':result[0]}
@@ -2068,6 +2181,7 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
                     return True
                 ok,extracted_fmt=recovery_stream(path,key,unpack,'recovery-extract')
                 require(ok and extracted_fmt==fmt,'RECOVERY_EXTRACT_FAILED')
+                materialize_sqlite(dest,plan['manifest_path'])
                 plan['stage']=str(dest)
                 if path.parent==work:path.unlink()
                 atomic_json(work/'recovery.json',plan);keep=True
@@ -2125,6 +2239,7 @@ def deploy_stage(e, ident):
     capture=json.loads(deploy_read(root,'/'+manifest))
     need(isinstance(inventory,dict) and isinstance(capture,dict) and isinstance(capture.get('databases',[]),list),'DEPLOY_INVENTORY_INVALID')
     inventory['_deploy_capture']={'base':'/'+manifest.rsplit('/',1)[0],'databases':capture.get('databases',[])}
+    inventory['_capture_warnings']=capture.get('capture_warnings',[])
     return root,meta,inventory
 
 
@@ -2192,7 +2307,7 @@ def deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
 
 def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
     root,meta,inventory=deploy_stage(e,ident)
-    users=deploy_accounts(root);completed=deploy_completed(e,ident);items=[];omitted=[]
+    users=deploy_accounts(root);completed=deploy_completed(e,ident);items=[];omitted=[str(x)[:120] for x in inventory.get('_capture_warnings',[])[:20]]
     for prefix in DEPLOY_ROOTS:
         try:base=deploy_inside(root,prefix)
         except Failure:continue
@@ -2215,6 +2330,8 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
     discovered=application_roots(root,items,commands,owned) if owned else []
     items.extend(env_extra_data(root,target,completed,discovered))
     env_web_merge_items(items,root,target,completed)
+    extras=[]
+    loose_files(root,target,extras,commands,owned,omitted,items)
     env_bind_items(root,target,items,completed)
     data_items=list(items)
     vendors,notes=env_apt_items(root,target,meta);items.extend(vendors);omitted.extend(notes)
@@ -2256,10 +2373,27 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
     represented={'systemd: '+x['name'] for x in definitions};omitted.extend(x for x in unit_notes if x not in represented)
     configs,notes=env_settings_items(root,target,completed);items.extend(configs);omitted.extend(notes)
     schedules,notes=env_cron_items(root,target,completed,items);items.extend(schedules);omitted.extend(notes)
-    launchers=cli_items(root,target,items,omitted,commands,owned)
+    recovery_timers(root,target,items,completed,omitted)
+    extras=[x for x in extras if not any(r['name']==x['name'] for r in items)]
+    extras.sort(key=lambda x:(x['name'].startswith('/root/'),x['name']))
+    launchers=extras+cli_items(root,target,items+extras,omitted,commands,owned)
     room=max(0,DEPLOY_PATH_LIMIT-len(items))
-    if len(launchers)>room:omitted.insert(0,'CLI: '+str(len(launchers)-room)+' pending next pass')
+    if len(launchers)>room:omitted.insert(0,'Files / CLI: '+str(len(launchers)-room)+' pending next pass')
     items.extend(launchers[:room])
+    # Select supporting files with their services, including scripts referenced by wrappers.
+    for service in items:
+        if service['kind'] not in ('unit-activate','unit','unit-definition') or service['state']!='ready':continue
+        stem=service['name'].removesuffix('.service')
+        refs=set()
+        try:
+            unit=deploy_read(root,'/etc/systemd/system/'+service['name'],65536)
+            refs.update(re.findall(r'/(?:opt|etc|usr/local/bin|usr/local/sbin)/[A-Za-z0-9._-]+',unit))
+            for path in sorted(refs):
+                if not path.startswith(('/usr/local/bin/','/usr/local/sbin/')):continue
+                try:refs.update(re.findall(r'/(?:opt|etc)/[A-Za-z0-9._-]+',deploy_read(root,path,262144)))
+                except (Failure,OSError,UnicodeError):pass
+        except (Failure,OSError,UnicodeError):pass
+        service['depends']=sorted(set(service.get('depends',[]))|{f['id'] for f in items if f.get('standalone_file') and (f['name'] in refs or f['name']=='/etc/'+stem+'.conf')})
     need(len(items)<=DEPLOY_PATH_LIMIT,'DEPLOY_TOO_MANY_ITEMS')
     # A data migration never silently claims the old system or native services
     # have been restored. Do not expose package environment or Docker secrets.
@@ -2351,7 +2485,7 @@ def deploy_dependencies(items, call=deploy_command):
         if item['kind'] in ('postgresql','mysql') and item['package'] not in current:packages.append(item['package'])
     if any(x['kind']=='nginx' for x in items) and not shutil.which('nginx'):packages.append('nginx')
     if any(x['kind']=='certificates' for x in items) and not shutil.which('openssl'):packages.append('openssl')
-    if any(x['kind']=='schedule' for x in items) and 'cron' not in current:packages.append('cron')
+    if any(x['kind']=='schedule' and not x.get('timer') for x in items) and 'cron' not in current:packages.append('cron')
     if packages:env_apt_apply(packages,call)
     if docker_needed:call(['docker','info','--format','{{.ServerVersion}}'],capture=True,timeout=30)
     if compose_needed:call(['docker','compose','version'],capture=True,timeout=15)
@@ -2396,7 +2530,7 @@ def deploy_sqlite(root,inventory,prefix,dest):
     capture=inventory.get('_deploy_capture',{})
     count=0
     for db in capture.get('databases',[]):
-        if not isinstance(db,dict) or db.get('type')!='sqlite':continue
+        if not isinstance(db,dict) or db.get('type')!='sqlite' or db.get('automatic') is True:continue
         source=db.get('source');filename=db.get('file')
         if not isinstance(source,str) or not source.startswith(prefix+'/'):continue
         need(isinstance(filename,str) and re.fullmatch(r'sqlite-[0-9]{3,}\.db',filename),'DEPLOY_SQLITE_MANIFEST_INVALID')
@@ -2498,13 +2632,15 @@ def cli_items(root,target,items,notes,commands=(),owned=()):
             if resolved!=name:
                 bases=tuple('/'+p+'/'+a+'/' for a in apps for p in ('opt','usr/local','etc','var/lib','srv'))
                 sibling=resolved.rsplit('/',1)[0] in CLI_DIRS and src.name in {a+ext for a in apps for ext in ('','.sh')}
+                linked=next((x for x in items if x.get('standalone_file') and x['name']==resolved),None)
                 tracked=any(x['kind'] in ('data','merge') and x['name'].startswith(('/opt/','/srv/','/usr/local/')) and resolved.startswith(x['name']+'/') for x in items)
-                need(resolved.startswith(bases) or sibling or tracked,'DEPLOY_CLI_UNRELATED')
+                need(resolved.startswith(bases) or sibling or tracked or linked,'DEPLOY_CLI_UNRELATED')
                 dst=deploy_inside(target,resolved)
                 if deploy_exists(dst):need(cli_digest(dst)==digest,'DEPLOY_CLI_TARGET_DIFFERS')
                 else:
                     owner=next((x for x in items if x['kind'] in ('data','merge') and x['state']=='ready' and resolved.startswith(x['name']+'/')),None)
-                    if owner:deps.append(owner['id'])
+                    if linked:deps.append(linked['id'])
+                    elif owner:deps.append(owner['id'])
                     elif sibling:
                         env_safe_config_dir(dst.parent)
                         deps.append(deploy_item_id('data',resolved))
@@ -2644,6 +2780,117 @@ def deploy_control_state(call=deploy_command):
     return result
 
 
+def loose_files(root,target,items,commands,owned,notes,prior=()):
+    known={x['name'] for x in [*prior,*items]}
+    apps=set(commands)|set(ENV_APP_DIRS)
+    apps.update(Path(x['name']).name for x in [*prior,*items] if x['name'].startswith(('/srv/','/opt/','/usr/local/')))
+    refs=set()
+    units=root/'etc/systemd/system'
+    if units.is_dir() and units.resolve()==units:
+        for unit in units.glob('*.service'):
+            if not ENV_UNIT.fullmatch(unit.name) or ENV_CONTROL_UNIT.match(unit.name):continue
+            try:
+                text=deploy_read(root,'/etc/systemd/system/'+unit.name,65536)
+                apps.add(unit.stem)
+                refs.update(re.findall(r'/etc/[A-Za-z0-9_.-]+',text))
+            except (Failure,OSError,UnicodeError):continue
+    for base in ('/opt','/etc','/root'):
+        folder=root/base[1:]
+        if folder.resolve()!=folder or not folder.is_dir():continue
+        for src in sorted(folder.iterdir()):
+            name=base+'/'+src.name
+            if name in known or name in DEPLOY_PROTECTED or not DEPLOY_NAME.fullmatch(src.name) or 'routerforge' in name.lower():continue
+            if base=='/etc':
+                if name in owned or name=='/etc/ipset.conf':continue
+                if not src.name.endswith(('.conf','.cfg','.toml','.ini','.json','.yaml','.yml','.list','.env')):continue
+                if name not in refs and not any(len(a)>=3 and src.name.startswith((a+'.',a+'-')) for a in apps):continue
+            try:
+                st=src.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_mode&0o7000:continue
+                dst=deploy_inside(target,name)
+                if deploy_exists(dst):continue
+                env_safe_config_dir(dst.parent)
+                items.append(dict(id=deploy_item_id('data',name),kind='data',name=name,state='ready',bind_only=True,standalone_file=True,default_select=False))
+                known.add(name)
+            except (Failure,OSError):notes.append('File: '+name)
+
+
+def recovery_timers(root,target,items,completed,notes):
+    base='/etc/systemd/system/'
+    try:folder=deploy_inside(root,base[:-1])
+    except Failure:notes.append('Timer: invalid systemd directory');return
+    services={x['name']:x for x in items if x['kind'] in ('unit','unit-definition') and x['state'] in ('ready','restored')}
+    for src in sorted(folder.glob('*.timer')):
+        if src.is_symlink() or src.name.startswith(('rfs-','routerforge-')):continue
+        try:
+            text=deploy_read(root,base+src.name,65536)
+            links=re.findall(r'^\s*Unit\s*=\s*(\S+)',text,re.M)
+            service=links[-1] if links else src.stem+'.service'
+            need(service in services and ENV_UNIT.fullmatch(service) and not ENV_CONTROL_UNIT.match(service),'TIMER_SERVICE_UNAVAILABLE')
+            need(ENV_UNIT.fullmatch(src.stem+'.service') and not re.search(r'^\s*(Also|Alias|RequiredBy|OnFailure|OnSuccess|Conflicts)\s*=',text,re.M),'TIMER_CUSTOM_INSTALL')
+            need(not deploy_exists(folder/(src.name+'.d')),'TIMER_DROPIN')
+            enabled=(folder/'timers.target.wants'/src.name).is_symlink()
+            if enabled:need(re.findall(r'^\s*WantedBy\s*=\s*([^\n]+)',text,re.M)==['timers.target'],'TIMER_CUSTOM_INSTALL')
+            dest=deploy_inside(target,base+src.name)
+            ident=deploy_item_id('schedule',base+src.name)
+            exists=deploy_exists(dest)
+            state='ready'
+            if exists:
+                state='restored' if env_config_same(src,dest) and ident in completed else 'TARGET_EXISTS'
+            items.append(dict(kind='schedule',name=base+src.name,id=ident,timer=True,enabled=enabled,service=service,state=state,default_select=False,depends=[services[service]['id']],digest=file_digest(src)[1]))
+        except (Failure,OSError,UnicodeError):notes.append('Timer: '+src.name)
+
+
+def restore_timer(root,item,target,call):
+    src=deploy_inside(root,item['name']);dst=deploy_inside(target,item['name'])
+    service='/etc/systemd/system/'+item['service']
+    need(env_config_same(deploy_inside(root,service),deploy_inside(target,service)),'DEPLOY_TIMER_SERVICE_CHANGED')
+    need(not deploy_exists(dst) and file_digest(src)[1]==item['digest'],'DEPLOY_TIMER_CHANGED')
+    env_safe_config_dir(dst.parent)
+    for base in ('/usr/lib/systemd/system/','/lib/systemd/system/'):
+        need(not deploy_exists(target/base[1:]/dst.name),'DEPLOY_TIMER_CONFLICT')
+    need(not deploy_exists(dst.parent/(dst.name+'.d')) and not deploy_exists(dst.parent/'timers.target.wants'/dst.name),'DEPLOY_TIMER_CONFLICT')
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        f=Path(tmp)/dst.name;shutil.copyfile(src,f);f.chmod(0o644)
+        call(['systemd-analyze','verify',str(f)],timeout=60)
+        deploy_rename_new(f,dst)
+    try:
+        call(['systemctl','daemon-reload'],timeout=30)
+        if item['enabled']:
+            call(['systemctl','enable','--now',dst.name],timeout=60)
+            need(call(['systemctl','is-active',dst.name],capture=True,timeout=20).strip()=='active','DEPLOY_TIMER_INACTIVE')
+            need(call(['systemctl','is-enabled',dst.name],capture=True,timeout=20).strip()=='enabled','DEPLOY_TIMER_DISABLED')
+    except Exception:
+        if item['enabled']:
+            try:call(['systemctl','disable','--now',dst.name],timeout=30)
+            except Failure:pass
+        dst.unlink(missing_ok=True);call(['systemctl','daemon-reload'],timeout=30)
+        raise
+    return dict(schedule_installed=True,timer=True,enabled=item['enabled'],execution_verified=False)
+
+
+def final_health(chosen,report,incomplete,call):
+    rows={x['id']:x for x in report['items']}
+    for item in chosen:
+        row=rows.get(item['id'])
+        if not row or row.get('state')!='success':continue
+        name=item['name']
+        try:
+            if item['kind']=='container' and item.get('start'):
+                state=call(['docker','--host','unix:///var/run/docker.sock','inspect','--format','{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}',name],capture=True,timeout=20).strip()
+                need(state in ('running healthy','running none'),'DEPLOY_CONTAINER_HEALTH_FAILED')
+            elif (item['kind'] in ('unit','unit-activate') and row.get('active')) or (item.get('timer') and row.get('enabled')):
+                unit=Path(name).name
+                state=call(['systemctl','show','--property=ActiveState,Result,Type','--value',unit],capture=True,timeout=20).splitlines()
+                need('active' in state or 'oneshot' in state and 'success' in state and 'inactive' in state,'DEPLOY_SERVICE_HEALTH_FAILED')
+            else:continue
+            row['health_verified']=True
+            print('VERIFY /',name,'OK',flush=True)
+        except Failure as exc:
+            row.update(state='failed',error=str(exc)[:256]);incomplete[item['id']]=name
+            print('INCOMPLETE /',name,row['error'],flush=True)
+
+
 def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=deploy_create_account,account_state=deploy_account_state):
     root,_,inventory=deploy_stage(e,data['snapshot']);plan=deploy_plan(e,data['snapshot'],target,account_state)
     chosen=deploy_selection(plan,data['deploy_digest'],data['deploy_items'])
@@ -2698,6 +2945,9 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 elif kind=='nginx':row.update(env_nginx_restore(root,target,call))
                 elif kind=='unit-definition':row.update(env_unit_definition_restore(root,item,target,call))
                 elif kind=='unit-activate':row.update(env_unit_activate(root,item,target,call))
+                elif kind=='schedule' and item.get('timer'):
+                    try:row.update(restore_timer(root,item,target,call))
+                    except (Failure,OSError) as exc:raise Failure('DEPLOY_TIMER_FAILED / '+str(exc)) from None
                 elif kind=='schedule':row.update(env_cron_restore(root,item,target,call))
                 else:raise Failure('DEPLOY_KIND_UNSUPPORTED')
                 row['state']='success';persist();progress.report(force=True,entries=len(report['items']))
@@ -2708,13 +2958,14 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                         (kind=='container' and str(exc).startswith('DEPLOY_AWG_SETUP_FAILED / ')) or
                         (kind=='merge' and str(exc)=='DEPLOY_MERGE_SYMLINK_REQUIRES_REVIEW') or
                         (kind=='data' and str(exc)=='DEPLOY_TARGET_CHANGED') or
-                        (kind=='schedule' and str(exc).startswith(('DEPLOY_COMMAND_FAILED / crontab / rc=', 'DEPLOY_CRON_TARGET_CHANGED','DEPLOY_CRON_USER_MISSING','DEPLOY_CRON_SYNTAX_INVALID'))) or
+                        (kind=='schedule' and str(exc).startswith(('DEPLOY_TIMER_FAILED / ','DEPLOY_COMMAND_FAILED / crontab / rc=', 'DEPLOY_CRON_TARGET_CHANGED','DEPLOY_CRON_USER_MISSING','DEPLOY_CRON_SYNTAX_INVALID'))) or
                         (kind=='unit-activate' and str(exc).startswith(('DEPLOY_UNIT_START_FAILED / ','DEPLOY_UNIT_NOT_ACTIVE')))):raise
                 need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
                 incomplete[item['id']]=item['name']
                 print('INCOMPLETE /',item['name'],row['error'],flush=True)
     progress.begin('deploy-verify')
     need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
+    final_health(chosen,report,incomplete,call)
     report['control_services_verified']=control;report['selected_items_verified']=len(chosen)-len(incomplete);persist()
     if incomplete:raise Failure('DEPLOY_PARTIAL / '+str(len(chosen)-len(incomplete))+'/'+str(len(chosen))+' / '+', '.join(incomplete.values())[:300])
     progress.report(force=True,entries=len(chosen))
@@ -3611,6 +3862,9 @@ def env_standalone_items(root,inventory,data_items,completed):
         if not isinstance(name,str) or not DEPLOY_NAME.fullmatch(name):continue
         ident=deploy_item_id('container',name);matches=by_name.get('/'+name,[])
         item={'id':ident,'kind':'container','name':name,'state':'ready','depends':[]}
+        if isinstance(row.get('status'),str):
+            item['source_running']=row['status'].startswith('Up ')
+            if not item['source_running']:item['default_select']=False
         try:
             need(len(matches)==1,'DEPLOY_CONTAINER_METADATA_MISSING_OR_AMBIGUOUS')
             source_cfg,source_host=env_container_config(root,matches[0]);source_mode=source_host.get('NetworkMode') or 'default'
@@ -4710,9 +4964,11 @@ def direct_walk(source, excludes, skip_roots):
     # List exact entries, without following symlinks or crossing mount devices.
     # GNU tar then preserves sparse files, hard links, ACLs and xattrs.
     root=Path(source);dev=root.lstat().st_dev;stack=[root]
+    excluded=set(excludes)
+    if any(p in excluded for p in root.parents):return
     while stack:
         path=stack.pop()
-        if any(within(path,x) for x in excludes) or path!=root and path in skip_roots:continue
+        if path in excluded or path!=root and path in skip_roots:continue
         st=path.lstat()
         if stat.S_ISSOCK(st.st_mode):continue
         yield path
@@ -4774,7 +5030,11 @@ def direct_backup(e,t,plan,queued_key=None):
         result=rff_commit(catalog,work,details,writer,storage,remote=remote,progress=progress)
         # Only after archive verification AND storage commit can rotation run.
         progress.begin('rotate',archive_size=writer.size)
-        direct_rotate(e,t,result,progress=progress)
+        if plan.get('capture_warnings'):
+            print('WARNING: PREVIOUS BACKUPS RETAINED / DATABASE CAPTURE INCOMPLETE',flush=True)
+            progress.report(force=True,rotation_warnings=plan['capture_warnings'])
+            direct_rotate(e,{**t,'retention':{'last':0},'max_age_days':0},result)
+        else:direct_rotate(e,t,result,progress=progress)
         return result['id']
 
 

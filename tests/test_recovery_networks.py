@@ -16,6 +16,122 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    @unittest.skipUnless(__import__('shutil').which('zstd') and __import__('shutil').which('tar'),'requires zstd and tar')
+    def test_exact_capture_paths_and_missing_entry(self):
+        import tempfile,io
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();work=root/'work';work.mkdir()
+            source=root/'test';source.mkdir()
+            (source/'example').write_text('first')
+            (source/'sym').symlink_to('example')
+            os.link(source/'example',source/'hard')
+            meta=dict(type='server-direct-backup-v1',snapshot='a'*64,time='now',paths=[str(source)])
+            (work/b.MARKER).write_text(json.dumps(meta))
+            wire=io.BytesIO()
+            b.direct_pack(dict(sources=[str(source)],excludes=[]),work,wire,'balanced',None)
+            self.assertEqual(b.rff_verify(io.BytesIO(wire.getvalue()),io.BytesIO(),work,None)['snapshot'],meta)
+            with (work/'names').open('ab') as names:names.write(b'expected-but-missing\0')
+            with self.assertRaisesRegex(b.RFFError,'RFF_SCAN_CONTENT_MISMATCH'):
+                b.rff_verify(io.BytesIO(wire.getvalue()),io.BytesIO(),work,None)
+
+    def test_timer_failed_enable_cleanup(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();target=root/'target'
+            for folder in (root,target):
+                u=folder/'etc/systemd/system';u.mkdir(parents=True)
+                (u/'demo.service').write_text('[Service]\nExecStart=/bin/true\n')
+            name='/etc/systemd/system/demo.timer'
+            src=root/name[1:];src.write_text('[Timer]\nOnBootSec=1min\n[Install]\nWantedBy=timers.target\n')
+            item=dict(service='demo.service',name=name,enabled=True,digest=b.file_digest(src)[1])
+            def fail(argv,**kw):
+                if argv[1]=='enable':raise b.Failure('ENABLE_FAILED')
+            with self.assertRaisesRegex(b.Failure,'ENABLE_FAILED'):b.restore_timer(root,item,target,fail)
+            self.assertFalse((target/name[1:]).exists())
+
+    def test_auto_sqlite_wal_and_old_archive(self):
+        import tempfile,sqlite3
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();stage=root/'capture';stage.mkdir()
+            source=root/'live.db';dest=root/'opt/app.db';dest.parent.mkdir()
+            db=sqlite3.connect(source)
+            try:
+                db.execute('pragma journal_mode=WAL')
+                db.execute('create table sample(value text)')
+                db.execute("insert into sample values ('snapshot')");db.commit()
+                task=dict(sqlite=[],mysql=[],postgresql=[])
+                manifest=dict(databases=[]);plan=dict(excludes=[])
+                with patch.object(b,'sqlite_candidates',return_value=[str(source)]),patch.object(b,'local_sql',return_value=[]):
+                    b.auto_databases(task,plan,stage,manifest)
+                self.assertIn(str(source)+'-wal',plan['excludes'])
+                db.execute('delete from sample');db.commit()
+                manifest['databases'][0]['source']='/opt/app.db'
+                (stage/'manifest.json').write_text(json.dumps(manifest))
+                b.materialize_sqlite(root,'capture/manifest.json')
+                check=sqlite3.connect(dest)
+                try:self.assertEqual(check.execute('select * from sample').fetchall(),[('snapshot',)])
+                finally:check.close()
+                (stage/'manifest.json').write_text('{"databases":[]}')
+                b.materialize_sqlite(root,'capture/manifest.json')
+            finally:db.close()
+
+    def test_discovery_sql(self):
+        from unittest.mock import patch
+        notes=set()
+        with patch.object(Path,'is_dir',return_value=True),patch.object(b.subprocess,'run') as run:
+            run.return_value=subprocess.CompletedProcess([],0,'postgres\ntemplate0\napp\n')
+            self.assertEqual(b.local_sql('postgresql',notes),['app'])
+            run.return_value=subprocess.CompletedProcess([],0,'mysql\nperformance_schema\napp2\n')
+            self.assertEqual(b.local_sql('mysql',notes),['app2'])
+            run.return_value=subprocess.CompletedProcess([],1,'')
+            self.assertFalse(b.local_sql('mysql',notes));self.assertTrue(notes)
+
+    def test_missing_dump_retains_raw(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest=dict(databases=[]);plan=dict(excludes=[])
+            with patch.object(b,'sqlite_candidates',return_value=['/missing-test.db']),patch.object(b,'local_sql',return_value=[]):
+                b.auto_databases(dict(sqlite=[],mysql=[],postgresql=[]),plan,Path(tmp),manifest)
+            self.assertFalse(plan['excludes']);self.assertTrue(manifest['capture_warnings'])
+
+    def test_files_and_timer(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();target=root/'target';base='etc/systemd/system'
+            for folder in (root,target):
+                for sub in ('opt','root',base):(folder/sub).mkdir(parents=True)
+                (folder/base/'demo.service').write_text('[Service]\nExecStart=/bin/true\n')
+            (root/'opt/demo.sh').write_text('demo')
+            (root/'root/example.txt').write_text('test')
+            (target/'root/example.txt').write_text('keep')
+            (root/'etc/demo.conf').write_text('demo')
+            items=[];b.loose_files(root,target,items,{'demo'},set(),[])
+            self.assertEqual({x['name'] for x in items},{'/opt/demo.sh','/etc/demo.conf'})
+            for x in items:b.deploy_copy_item(root,x,target)
+            self.assertEqual((target/'root/example.txt').read_text(),'keep')
+            timer=root/base/'demo.timer';timer.write_text('[Timer]\nOnBootSec=2min\n[Install]\nWantedBy=timers.target\n')
+            wants=timer.parent/'timers.target.wants';wants.mkdir();(wants/timer.name).symlink_to('../demo.timer')
+            items.append(dict(kind='unit-definition',name='demo.service',state='restored',id='service'))
+            b.recovery_timers(root,target,items,set(),[])
+            item=items[-1];self.assertTrue(item['timer']);self.assertTrue(item['enabled'])
+            calls=[]
+            def call(argv,**kw):
+                calls.append(argv)
+                if argv[1]=='is-active':return 'active'
+                if argv[1]=='is-enabled':return 'enabled'
+            b.restore_timer(root,item,target,call)
+            self.assertIn(['systemctl','enable','--now','demo.timer'],calls)
+            self.assertEqual(timer.read_bytes(),(target/base/timer.name).read_bytes())
+
+    def test_late_container_failure(self):
+        items=[dict(id='app',kind='container',name='app',start=True)]
+        report=dict(items=[dict(id='app',state='success')]);bad={}
+        b.final_health(items,report,bad,lambda *a,**kw:'exited unhealthy')
+        self.assertEqual(bad,{'app':'app'})
+        self.assertEqual(report['items'][0]['state'],'failed')
+
     def test_unknown_application_inventory(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
