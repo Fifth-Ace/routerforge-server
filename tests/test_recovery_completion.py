@@ -92,6 +92,31 @@ class Completion(unittest.TestCase):
         ident=self.container();diff=self.root/'var/lib/docker/overlay2'/ident/'diff';(diff/'changed').write_text('not in image')
         self.assertEqual(self.item('container')['state'],'DEPLOY_CONTAINER_IMAGE_METADATA_MISSING')
         (diff/'changed').unlink();diff.rmdir();self.assertEqual(self.item('container')['state'],'DEPLOY_CONTAINER_WRITABLE_LAYER_UNKNOWN')
+    def test_bind_link_and_missing_file(self):
+        folder=self.root/'opt/mtproxymax'
+        folder.mkdir()
+        (folder/'mtproxy').symlink_to('/opt/mtproxymax/conf')
+        (folder/'conf').mkdir()
+        points={'/app/config':dict(Type='bind',Source='/opt/mtproxymax/mtproxy/config.toml',RW=False)}
+        self.container(points=points,name='mtproxymax')
+        self.assertEqual(self.item('container')['state'],'DEPLOY_BIND_SOURCE_MISSING')
+        (folder/'conf/config.toml').write_text('fixture')
+        row=self.item('container')
+        self.assertEqual(row['state'],'ready',row)
+        self.assertEqual(row['depends'],[b.deploy_item_id('data','/opt/mtproxymax')])
+
+    def test_read_only_target_kernel(self):
+        host={'NetworkMode':'bridge','CapAdd':['NET_ADMIN'],'Sysctls':{'net.ipv4.ip_forward':'1'}}
+        points={'/lib/modules':dict(Type='bind',Source='/lib/modules',RW=True)}
+        ident=self.container(host=host,points=points,name='amnezia-awg2')
+        with patch.object(b,'env_host_modules',return_value='/usr/lib/modules'):
+            row=self.item('container')
+            self.assertEqual(row['state'],'ready',row);self.assertFalse(row['default_select'])
+            body=b.env_container_spec(self.root,ident,'amnezia-awg2',self.inv,[])[0]
+            self.assertEqual(body['HostConfig']['Mounts'],[dict(Type='bind',Source='/usr/lib/modules',Target='/lib/modules',ReadOnly=True)])
+        with patch.object(b,'env_host_modules',side_effect=b.Failure('DEPLOY_TARGET_MODULES_MISSING')):
+            self.assertEqual(self.item('container')['state'],'DEPLOY_TARGET_MODULES_MISSING')
+
     def test_container_bind_dependency_and_unrestored_path(self):
         points={'/app':{'Type':'bind','Source':'/srv/app','Destination':'/app','RW':False,'Propagation':'rprivate'}}
         self.container(points=points);item=self.item('container');dep=next(x['id'] for x in self.plan()['items'] if x['name']=='/srv/app');self.assertEqual(item['depends'],[dep])

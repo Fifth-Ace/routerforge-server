@@ -648,7 +648,7 @@ def run_status(e, ident, log=False):
             if isinstance(event,dict) and event.get('message_type')=='rff_progress':
                 phases=event.get('phases');started=event.get('phase_started')
                 if phases not in (RFFProgress(False).phases,RFFProgress(True).phases,RECOVERY_PHASES,DEPLOY_PHASES,DEPLOY_PHASES_V1) or event.get('phase') not in phases or type(started) not in (int,float) or not 0<started<=time.time()+60:continue
-                fields=('message_type','phase','phases','phase_started','entries','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings')
+                fields=('message_type','phase','phases','phase_started','entries','copy_files','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings')
                 progress={k:event[k] for k in fields if k in event}
                 end=time.time()
                 if r['state'] in TERMINAL and r.get('finished'):
@@ -1271,15 +1271,23 @@ def scheduler_status():
 
 # Fixed dependency presets executed in the existing backup worker. No shell or
 # caller-supplied package list; preserve APT's own package database locking.
-DEPENDENCY_PACKAGES={'restic':('restic',),'rff':('zstd','tar','python3-cryptography'),'smb':('cifs-utils',),'nfs':('nfs-common',),'sftp':('openssh-client',)}
+DEPENDENCY_PACKAGES={'suite':(),'restic':('restic',),'rff':('zstd','tar','python3-cryptography'),'smb':('cifs-utils',),'nfs':('nfs-common',),'sftp':('openssh-client',)}
 
 
 def dependency_status():
-    return {'restic':bool(shutil.which('restic')),'rff':rff_ready(),'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file(),'sftp':all(shutil.which(x) for x in ('sftp','ssh-keyscan','ssh-keygen','ssh'))}
+    status={'restic':bool(shutil.which('restic')),'rff':rff_ready(),'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file(),'sftp':all(shutil.which(x) for x in ('sftp','ssh-keyscan','ssh-keygen','ssh'))}
+
+
+    status['suite']=all(status.values()) and all(shutil.which(x) for x in ('rsync','openssl'))
+    return status
 
 
 def install_dependency(name):
     need(name in DEPENDENCY_PACKAGES,'DEPENDENCY_UNSUPPORTED')
+    if name=='suite':
+        subprocess.run(['/bin/bash',str(Path(APP).with_name('manager.sh')),'backup-install'],stdin=subprocess.DEVNULL,check=True,timeout=2100)
+        need(dependency_status()['suite'],'DEPENDENCY_VERIFY_FAILED')
+        return
     if not dependency_status()[name]:
         env=dict(os.environ,DEBIAN_FRONTEND='noninteractive',NEEDRESTART_MODE='l',LC_ALL='C')
         print('PHASE: APT UPDATE',flush=True)
@@ -2244,9 +2252,50 @@ def deploy_selection(plan,digest,selection):
     return chosen
 
 
-def deploy_command(argv, capture=False, cwd=None, timeout=None):
+def deploy_stream_copy(argv,env,timeout,progress):
+    # rsync progress2 uses carriage returns, including when stdout is a pipe.
+    import selectors
+    deadline=time.monotonic()+(timeout or 7200)
+    base=progress.values.get('bytes_done',0)
+    files=progress.values.get('copy_files',0)
+    last=0
+    def emit(line):
+        nonlocal last
+        match=re.match(rb'\s*([0-9,]+)\s+\d+%',line)
+        if not match:return
+        last=max(last,int(match[1].replace(b',',b'')))
+        values=dict(bytes_done=base+last)
+        count=re.search(rb'xfr#([0-9,]+)',line)
+        if count:values['copy_files']=files+int(count[1].replace(b',',b''))
+        progress.report(**values)
+    with subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,env=env,start_new_session=True) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout,selectors.EVENT_READ)
+                pending=b''
+                while True:
+                    remain=deadline-time.monotonic()
+                    if remain<=0 or not selector.select(remain):raise subprocess.TimeoutExpired(argv,timeout)
+                    chunk=os.read(proc.stdout.fileno(),65536)
+                    if not chunk:break
+                    lines=(pending+chunk).replace(b'\r',b'\n').split(b'\n')
+                    pending=lines.pop()[-2048:]
+                    for line in lines:emit(line)
+                emit(pending)
+            rc=proc.wait(timeout=max(0,deadline-time.monotonic()))
+            need(rc==0,'DEPLOY_COMMAND_FAILED / rsync / rc='+str(rc))
+            progress.report(force=True)
+        except BaseException:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):os.killpg(proc.pid,signal.SIGKILL)
+            raise
+
+
+def deploy_command(argv, capture=False, cwd=None, timeout=None, progress=None):
     env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/root','LC_ALL':'C.UTF-8','DEBIAN_FRONTEND':'noninteractive','NEEDRESTART_MODE':'l'}
     try:
+        if progress is not None and argv[0]=='rsync':
+            return deploy_stream_copy(argv,env,timeout,progress)
         p=subprocess.run(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE if capture else None,stderr=subprocess.PIPE if capture else None,cwd=cwd,env=env,timeout=timeout,check=False,text=capture)
     except (OSError,subprocess.TimeoutExpired):raise Failure('DEPLOY_COMMAND_UNAVAILABLE_OR_TIMEOUT / '+str(argv[0])) from None
     if p.returncode:raise Failure('DEPLOY_COMMAND_FAILED / '+str(argv[0])+' / rc='+str(p.returncode))
@@ -2255,7 +2304,7 @@ def deploy_command(argv, capture=False, cwd=None, timeout=None):
 
 def deploy_dependencies(items, call=deploy_command):
     packages=[]
-    if not shutil.which('rsync'):packages.append('rsync')
+    if any(x['kind'] in ('data','merge','certificates','container','compose','nginx') for x in items) and not shutil.which('rsync'):packages.append('rsync')
     docker_needed=any(x['kind'] in ('compose','container') for x in items)
     compose_needed=any(x['kind']=='compose' for x in items)
     if docker_needed and not shutil.which('docker'):packages.append('docker.io')
@@ -2296,7 +2345,7 @@ def deploy_rsync(source,dest,call=deploy_command,home=False):
     # directory. Fail explicitly instead of dropping them silently.
     special=call(['find',str(source),'-xdev','(', '-type','b','-o','-type','c',')','-print','-quit'],capture=True,timeout=180)
     need(not special.strip(),'DEPLOY_DEVICE_NODE_REQUIRES_OFFLINE_RECOVERY')
-    args=['rsync','-aHAXS','--numeric-ids','--one-file-system','--info=progress2','--no-inc-recursive','--no-devices']
+    args=['rsync','-aHAXS','--numeric-ids','--one-file-system','--info=progress2','--outbuf=L','--no-inc-recursive','--no-devices']
     if home:args.extend(['--exclude=/.ssh/','--exclude=/.ssh','--exclude=/.gnupg/'])
     call([*args,'--',str(source)+'/',str(dest)+'/'],timeout=7200)
 
@@ -2334,6 +2383,12 @@ def deploy_sqlite(root,inventory,prefix,dest):
 def deploy_copy_item(root,item,target=Path('/'),call=deploy_command,account_create=deploy_create_account,inventory=None):
     source=deploy_inside(root,item['name']);dest=deploy_inside(target,item['name'])
     if item.get('bind_only'):
+        if not dest.parent.exists():
+            need(item['name'].startswith(('/srv/','/opt/')),'DEPLOY_TARGET_PARENT_MISSING')
+            parent=dest.parent;missing=[]
+            while not parent.exists():missing.append(parent);parent=parent.parent
+            env_safe_config_dir(parent)
+            for path in reversed(missing):path.mkdir(mode=0o755);env_safe_config_dir(path)
         env_safe_config_dir(dest.parent)
         if source.is_file():
             need(not deploy_exists(dest) and not source.stat().st_mode&0o7000,'DEPLOY_TARGET_CHANGED')
@@ -2438,6 +2493,8 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     report={'stage':data['snapshot'],'mode':'server-environment','whole_system':False,'items':[],'not_migrated':plan['not_migrated'],'not_migrated_count':plan['not_migrated_count']}
     data['deployment']=report
     progress=RFFProgress(False);progress.phases=DEPLOY_PHASES
+    if call is deploy_command:
+        def call(argv,**options):return deploy_command(argv,progress=progress,**options)
     progress.begin('deploy-preflight');control=deploy_control_state(call)
     roots=[deploy_inside(target,x['name']) for x in plan['items'] if x['kind']=='data' and x['state']=='restored']
     merged=[deploy_inside(target,x['name']) for x in plan['items'] if x['kind']=='merge' and x['state']=='restored']
@@ -2457,7 +2514,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
         persist();raise
     persist()
     for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('certificates','deploy-data'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services')):
-        progress.begin(phase,entries=0)
+        if progress.phase!=phase:progress.begin(phase,entries=len(report['items']))
         for item in (x for x in chosen if x['kind']==kind):
             row={'id':item['id'],'kind':kind,'name':item['name'],'state':'running'};report['items'].append(row);persist()
             print('DEPLOY / '+kind+' / '+item['name'],flush=True)
@@ -2846,6 +2903,53 @@ def env_restore_unit(root,item,target,call=deploy_command):
 
 # W4.16A: additive web data recovery and portable standalone containers.
 # No live OS, control-plane configuration, or existing application files are replaced.
+def env_archive_path(root,path):
+    # Resolve links inside the archive namespace, including absolute links.
+    need(isinstance(path,str) and path.startswith('/') and len(path)<=1024 and not any(x in path for x in ('\x00','\n','\r')),'DEPLOY_PATH_INVALID')
+    todo=path.split('/')[1:];parts=[];links=0
+    while todo:
+        leaf=todo.pop(0)
+        if leaf in ('','.'):continue
+        if leaf=='..':
+            need(parts,'DEPLOY_PATH_LINK_OR_ESCAPE');parts.pop();continue
+        current=root.joinpath(*parts,leaf)
+        if current.is_symlink():
+            links+=1;need(links<=24,'DEPLOY_PATH_LINK_OR_ESCAPE')
+            value=os.readlink(current)
+            if value.startswith('/'):parts=[]
+            todo=value.split('/')+todo
+        else:parts.append(leaf)
+    return '/'+ '/'.join(parts)
+
+
+def env_app_bind(root,source):
+    need('/../' not in source and '/./' not in source and not source.endswith(('/..','/.')),'DEPLOY_PATH_INVALID')
+    resolved=env_archive_path(root,source)
+    if resolved!=source:
+        prefix=next((x for x in ('/opt/','/srv/','/etc/','/var/lib/') if source.startswith(x)),None)
+        need(prefix,'DEPLOY_CONTAINER_BIND_LINK')
+        app=source[len(prefix):].split('/')[0]
+        need(DEPLOY_NAME.fullmatch(app) and 'routerforge' not in app.lower() and
+             any(resolved.startswith(p+app+'/') for p in ('/opt/','/srv/','/etc/','/var/lib/')),'DEPLOY_CONTAINER_BIND_LINK')
+    return resolved
+
+
+def env_service_asset(root,path):
+    resolved=env_archive_path(root,path)
+    if path!=resolved:
+        app=Path(path).name
+        need(path.startswith(('/usr/local/bin/','/usr/local/sbin/')) and app in ENV_APP_DIRS and
+             resolved.startswith(('/opt/'+app+'/','/srv/'+app+'/','/usr/local/'+app+'/')),'DEPLOY_UNIT_ASSET_UNSAFE')
+    return deploy_inside(root,resolved)
+
+
+def env_host_modules():
+    # Mount only the running target kernel's module tree, never source modules.
+    modules=Path('/lib/modules').resolve()
+    need(modules in (Path('/lib/modules'),Path('/usr/lib/modules')) and (modules/os.uname().release).is_dir(),'DEPLOY_TARGET_MODULES_MISSING')
+    return str(modules)
+
+
 def env_bind_items(root,target,items,completed):
     # Only missing application paths, never the Docker socket or a host tree.
     try: base=deploy_inside(root,'/var/lib/docker/containers')
@@ -2858,7 +2962,9 @@ def env_bind_items(root,target,items,completed):
             for m in (cfg.get('MountPoints') or {}).values():
                 if isinstance(m,dict) and m.get('Type')=='bind' and isinstance(m.get('Source'),str):paths.add(m['Source'])
         except (Failure,OSError,ValueError,TypeError,AttributeError):continue
-    for name in sorted(paths,key=lambda p:(p.count('/'),p)):
+    for original in sorted(paths,key=lambda p:(p.count('/'),p)):
+        try:name=env_app_bind(root,original)
+        except (Failure,OSError):continue
         if not re.fullmatch(r'/(?:opt|srv|var/www|root|etc|var/lib)/[A-Za-z0-9._/-]+',name):continue
         if name.startswith('/root/') and name.count('/')==2:continue
         if name.startswith(('/etc/','/var/lib/')) and not any(name.startswith(p+'/') for p in ENV_EXTRA_ROOTS):continue
@@ -2866,11 +2972,16 @@ def env_bind_items(root,target,items,completed):
         if any(x['state'] in ('ready','restored') and (name==x['name'] or name.startswith(x['name']+'/')) for x in items):continue
         try:
             src=deploy_inside(root,name);dst=deploy_inside(target,name)
-            if not (src.is_dir() or src.is_file()) or not dst.parent.is_dir():continue
+            if not (src.is_dir() or src.is_file()):continue
+            parent=dst.parent
+            while not parent.exists() and parent!=target:parent=parent.parent
+            if parent==target:continue
+            if not dst.parent.exists() and not name.startswith(('/srv/','/opt/')):continue
             if src.is_file() and src.stat().st_mode&0o7000:continue
-            env_safe_config_dir(dst.parent)
+            env_safe_config_dir(parent)
             ident=deploy_item_id('bind',name)
-            if deploy_exists(dst) and ident not in completed:continue
+            if deploy_exists(dst) and ident not in completed:
+                if not (src.is_file() and dst.is_file() and src.stat().st_size<=16777216 and env_config_same(src,dst)):continue
             items.append(dict(kind='data',id=ident,name=name,account=None,bind_only=True,default_select=False,state='restored' if deploy_exists(dst) else 'ready'))
         except (Failure,OSError):continue
 
@@ -2974,6 +3085,8 @@ def env_network_recipe(config,host,inventory):
     import ipaddress
     mode=host.get('NetworkMode') or 'default'
     nets=(config.get('NetworkSettings') or {}).get('Networks') or {}
+    if isinstance(nets,dict):
+        nets={k:({**v,**v['EndpointSettings']} if isinstance(v,dict) and isinstance(v.get('EndpointSettings'),dict) else v) for k,v in nets.items()}
     need(isinstance(mode,str) and isinstance(nets,dict),'DEPLOY_CONTAINER_NETWORK_METADATA_INVALID')
     if mode in ('host','none'):
         need(set(nets)<={mode},'DEPLOY_CONTAINER_NETWORK_MODE_CONFLICT')
@@ -3020,7 +3133,13 @@ def env_network_recipe(config,host,inventory):
             # Never infer a driver silently; the UI labels this approximation
             # and excludes it from recommended selection.
             legacy=True
-            address=ipaddress.IPv4Address(ep.get('IPAddress',''));prefix=ep.get('IPPrefixLen')
+            if not ep.get('IPAddress') and not ep.get('Gateway') and not ipam.get('IPv4Address') and not ep.get('IPPrefixLen'):
+                endpoints[name]={'Aliases':aliases} if aliases else {}
+                profiles.append(dict(name=name,legacy=True,dynamic=True))
+                continue
+            try:address=ipaddress.IPv4Address(ep.get('IPAddress') or ipam.get('IPv4Address',''))
+            except ValueError:raise Failure('DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED') from None
+            prefix=ep.get('IPPrefixLen')
             need(type(prefix) is int and 8<=prefix<=30,'DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED')
             subnet=ipaddress.IPv4Network((address,prefix),strict=False);gateway=ipaddress.IPv4Address(ep.get('Gateway',''))
         need(8<=subnet.prefixlen<=30 and subnet.is_private and gateway in subnet and gateway not in (subnet.network_address,subnet.broadcast_address),'DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED')
@@ -3043,6 +3162,14 @@ def env_network_ensure(profiles,docker,call=deploy_command):
     created=[]
     try:
         for p in profiles:
+            if p.get('dynamic'):
+                name=p['name'];label=hashlib.sha256(('dynamic:'+name).encode()).hexdigest()
+                if name not in docker('network','ls','--format','{{.Name}}',capture=True,timeout=30).splitlines():
+                    nid=docker('network','create','--driver','bridge','--label','com.routerforge.recovery.network='+label,name,capture=True,timeout=60).strip()
+                    need(ENV_CONTAINER_ID.fullmatch(nid),'DEPLOY_NETWORK_CREATE_RESPONSE_INVALID');created.append(nid)
+                rows=json.loads(docker('network','inspect',name,capture=True,timeout=30))
+                need(len(rows)==1 and rows[0].get('Name')==name and rows[0].get('Driver')=='bridge' and rows[0].get('Scope')=='local' and not rows[0].get('Internal') and (rows[0].get('Labels') or {}).get('com.routerforge.recovery.network')==label,'DEPLOY_TARGET_NETWORK_CONFLICT')
+                continue
             name=p['name'];subnet=ipaddress.IPv4Network(p['subnet']);gateway=p['gateway']
             label=hashlib.sha256((name+'\0'+str(subnet)+'\0'+gateway).encode()).hexdigest()
             names=docker('network','ls','--format','{{.Name}}',capture=True,timeout=30).splitlines()
@@ -3101,11 +3228,15 @@ def env_container_spec(root,ident,name,inventory,items):
     need(isinstance(image,str) and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./:@-]{0,255}',image)) and isinstance(image_id,str) and ENV_IMAGE_ID.fullmatch(image_id),'DEPLOY_CONTAINER_IMAGE_UNSUPPORTED')
     if env_overlay_has_changes(diff):env_overlay_recipe(root,ident,image_id)
     need(all(k in ENV_DOCKER_CONFIG or not v for k,v in cfg.items()),'DEPLOY_CONTAINER_CONFIG_UNSUPPORTED')
-    mode,endpoints,profiles=env_network_recipe(config,host,inventory)
+    try:mode,endpoints,profiles=env_network_recipe(config,host,inventory)
+    except (ValueError,TypeError,KeyError,AttributeError):raise Failure('DEPLOY_CONTAINER_NETWORK_METADATA_INVALID') from None
     caps=host.get('CapAdd') or [];devices=host.get('Devices') or []
     need(isinstance(caps,list) and all(isinstance(x,str) and x.upper().removeprefix('CAP_') in ('NET_ADMIN','NET_RAW') for x in caps),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / CapAdd')
     need(isinstance(devices,list) and all(isinstance(x,dict) and set(x)<={'PathOnHost','PathInContainer','CgroupPermissions'} and x.get('PathOnHost')==x.get('PathInContainer')=='/dev/net/tun' and isinstance(x.get('CgroupPermissions'),str) and bool(x['CgroupPermissions']) and set(x['CgroupPermissions'])<=set('rwm') for x in devices),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Devices')
+    sysctls=host.get('Sysctls') or {}
+    need(isinstance(sysctls,dict) and (not sysctls or mode not in ('host','none') and all(k in ('net.ipv4.conf.all.src_valid_mark','net.ipv4.ip_forward','net.ipv6.conf.all.disable_ipv6','net.ipv6.conf.all.forwarding') and v in ('0','1') for k,v in sysctls.items())),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED')
     for k,v in host.items():
+        if k=='Sysctls':continue
         if k in ENV_DOCKER_HOST or k in ('Binds','Mounts','CapAdd','Devices','NetworkMode'):continue
         if k in ENV_DOCKER_DEFAULT and v in ENV_DOCKER_DEFAULT[k]:continue
         need(not v,'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / '+k)
@@ -3131,8 +3262,14 @@ def env_container_spec(root,ident,name,inventory,items):
             mount={'Type':'volume','Source':source,'Target':dest,'ReadOnly':not m['RW'],'VolumeOptions':{'NoCopy':True}}
         elif typ=='bind':
             source=m.get('Source');need(isinstance(source,str) and not spec.get('VolumeOptions'),'DEPLOY_CONTAINER_BIND_INVALID')
+            if source.rstrip('/')=='/lib/modules':
+                need(dest=='/lib/modules' and mode!='host','DEPLOY_CONTAINER_BIND_INVALID')
+                mounts.append({'Type':'bind','Source':env_host_modules(),'Target':dest,'ReadOnly':True})
+                destinations.add(dest);continue
+            source=env_app_bind(root,source)
+            need(deploy_inside(root,source).exists(),'DEPLOY_BIND_SOURCE_MISSING')
             owner=next((x for x in items if x['kind'] in ('data','merge') and x['state'] in ('ready','restored') and (source==x['name'] or source.startswith(x['name']+'/'))),None)
-            need(owner and deploy_inside(root,source).exists(),'DEPLOY_CONTAINER_BIND_NOT_PORTABLE');depends.add(owner['id'])
+            need(owner,'DEPLOY_CONTAINER_BIND_NOT_PORTABLE');depends.add(owner['id'])
             mount={'Type':'bind','Source':source,'Target':dest,'ReadOnly':not m['RW']}
         else:raise Failure('DEPLOY_CONTAINER_MOUNT_TYPE_UNSUPPORTED')
         destinations.add(dest);mounts.append(mount)
@@ -3150,6 +3287,7 @@ def env_container_spec(root,ident,name,inventory,items):
     need(mode!='host' or not caps and not devices,'DEPLOY_CONTAINER_HOST_NETWORK_PRIVILEGES_UNSUPPORTED')
     body['HostConfig'].update(NetworkMode=mode,Mounts=mounts)
     if endpoints:body['NetworkingConfig']={'EndpointsConfig':endpoints}
+    if sysctls:body['HostConfig']['Sysctls']=sysctls
     if caps:body['HostConfig']['CapAdd']=caps
     if devices:body['HostConfig']['Devices']=devices
     for key in ('IpcMode','CgroupnsMode','Runtime'):
@@ -3189,7 +3327,7 @@ def env_standalone_items(root,inventory,data_items,completed):
             cfg,host=env_container_config(root,matches[0]);mode,endpoints,profiles=env_network_recipe(cfg,host,inventory)
             item.update(network_mode=mode,network_reconstructed=any(p['legacy'] for p in profiles),network_profiles=profiles,network_endpoints=endpoints)
             if item.get('bind_paths'):item['default_select']=False
-            if mode=='host' or profiles or body['HostConfig'].get('CapAdd') or body['HostConfig'].get('Devices'):item.update(default_select=False,host_access_review=True)
+            if mode=='host' or profiles or body['HostConfig'].get('Sysctls') or body['HostConfig'].get('CapAdd') or body['HostConfig'].get('Devices'):item.update(default_select=False,host_access_review=True)
             if ident in completed:item['state']='restored'
         except (Failure,OSError,ValueError,TypeError,KeyError) as exc:item['state']=str(exc).split(' / ')[0] if isinstance(exc,Failure) else 'DEPLOY_CONTAINER_METADATA_INVALID'
         result.append(item)
@@ -3228,7 +3366,10 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
     body,image,image_id,volumes,_=env_container_spec(root,ident,name,inventory,data_items)
     cfg,host=env_container_config(root,ident);mode,endpoints,profiles=env_network_recipe(cfg,host,inventory)
     for m in body['HostConfig']['Mounts']:
-        if m['Type']=='bind':deploy_path_in_roots(m['Source'],roots,target)
+        if m['Type']=='bind':
+            if m['Target']=='/lib/modules' and m['ReadOnly'] and m['Source'] in ('/lib/modules','/usr/lib/modules'):
+                need(m['Source']==env_host_modules(),'DEPLOY_TARGET_MODULES_MISSING')
+            else:deploy_path_in_roots(m['Source'],roots,target)
     existing=docker('ps','-a','--format','{{.Names}}',capture=True,timeout=30).splitlines();need(name not in existing,'DEPLOY_CONTAINER_EXISTS')
     present=set(docker('volume','ls','--format','{{.Name}}',capture=True,timeout=30).splitlines());need(not present.intersection(volumes),'DEPLOY_TARGET_VOLUME_EXISTS')
     for dev in body['HostConfig'].get('Devices',[]):
@@ -3668,8 +3809,10 @@ def env_unit_definitions(root,target,items,completed,omitted):
             for path in sorted(set(re.findall(r'/(?:usr/local/(?:bin|sbin)|etc/default|etc/sysconfig)/[A-Za-z0-9_.-]+', '\n'.join(texts)))):
                 if 'routerforge' in path.lower() or path in DEPLOY_PROTECTED:conflict=True;paths.append(path);continue
                 try:
-                    asset=deploy_inside(root,path);dest=deploy_inside(target,path)
-                    if not asset.is_file():continue
+                    asset=env_service_asset(root,path);dest=deploy_inside(target,path)
+                    if not asset.is_file():
+                        if not dest.is_file():conflict=True;paths.append(path)
+                        continue
                     st=asset.stat();need(st.st_uid==os.geteuid() and not st.st_mode&0o7022 and st.st_size<=64*1024*1024,'DEPLOY_UNIT_ASSET_UNSAFE')
                     if deploy_exists(dest) and not env_config_same(asset,dest):
                         need(dest.is_file() and dest.stat().st_size<=64*1024*1024,'DEPLOY_UNIT_ASSET_UNSAFE')
@@ -3705,7 +3848,7 @@ def env_unit_definition_matches(root,target,name,files,assets):
             if {p.name for p in drop.iterdir()}!=expected:return False
         elif expected:return False
         for path in [prefix+rel for rel in files]+list(assets):
-            src=deploy_inside(root,path);dst=deploy_inside(target,path)
+            src=env_service_asset(root,path);dst=deploy_inside(target,path)
             if not src.is_file() or not dst.is_file():return False
             st=dst.stat()
             if st.st_uid!=os.geteuid() or st.st_mode&0o7022 or not env_config_same(src,dst):return False
@@ -3734,7 +3877,7 @@ def env_unit_definition_restore(root,item,target,call=deploy_command):
         for path,h in item.get('replace_assets',{}).items():
             need(path in item['assets'] and 'routerforge' not in path.lower() and path not in DEPLOY_PROTECTED,'DEPLOY_UNIT_ASSET_UNSAFE')
             dst=deploy_inside(target,path)
-            if env_config_same(deploy_inside(root,path),dst):continue
+            if env_config_same(env_service_asset(root,path),dst):continue
             previous.append(str(stack.enter_context(env_replace_file({'replace_hash':h},dst))))
         result=env_publish_definition(root,item,target,call)
         if previous:result['previous_assets']=previous
@@ -3773,7 +3916,7 @@ def env_install_definition(root,item,target,call=deploy_command):
         try:
             for path in item.get('assets',[]):
                 need(bool(re.fullmatch(r'/(?:usr/local/(?:bin|sbin)|etc/default|etc/sysconfig)/[A-Za-z0-9_.-]+',path)) and 'routerforge' not in path.lower() and path not in DEPLOY_PROTECTED,'DEPLOY_UNIT_ASSET_UNSAFE')
-                src=deploy_inside(root,path);dst=deploy_inside(target,path);env_safe_config_dir(dst.parent)
+                src=env_service_asset(root,path);dst=deploy_inside(target,path);env_safe_config_dir(dst.parent)
                 st=src.stat();need(src.is_file() and st.st_uid==os.geteuid() and not st.st_mode&0o7022 and st.st_size<=64*1024*1024,'DEPLOY_UNIT_ASSET_UNSAFE')
                 if deploy_exists(dst):need(env_config_same(src,dst),'DEPLOY_UNIT_ASSET_CONFLICT');continue
                 with tempfile.TemporaryDirectory(prefix='.rfs-unit-asset-',dir=dst.parent) as temp:
@@ -3870,11 +4013,15 @@ def env_unit_activation_items(root,target,inventory,definitions,completed):
             # Refuse directives that could directly stop unrelated target units,
             # create aliases, load arbitrary additional unit files or change the
             # execution root. Normal Requires/Wants/After dependencies remain.
-            if any(re.search(r'^\s*(?:Alias|Also|Conflicts|OnFailure|OnSuccess|PropagatesStopTo|PartOf|RootDirectory|RootImage|RequiredBy)\s*=',x,re.M) for x in texts):state='UNIT_ACTIVATION_REVIEW_REQUIRED'
+            review=sorted({key for text in texts for key in re.findall(r'^\s*(Alias|Also|Conflicts|OnFailure|OnSuccess|PropagatesStopTo|PartOf|RootDirectory|RootImage|RequiredBy)\s*=',text,re.M)})
+            if 'Conflicts' in review:
+                conflicts=[line.split('=',1)[1].strip() for text in texts for line in text.splitlines() if re.match(r'^\s*Conflicts\s*=',line)]
+                if conflicts and all(value in ('','shutdown.target') for value in conflicts):review.remove('Conflicts')
+            if review:state='UNIT_ACTIVATION_REVIEW_REQUIRED'
             network=False
             if re.search(r'(?:firewall|ipset|iptables|nftables|netplan|netfilter|antiscan|zapret)',name,re.I) or any(re.search(r'\b(?:iptables|ipset|nft|ufw|firewall-cmd|netplan|wg-quick)\b',x) for x in texts):network=True
             if ident in completed and row['state']=='restored':state='restored'
-            result.append({'id':ident,'kind':'unit-activate','network_review':network,'name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
+            result.append({'id':ident,'kind':'unit-activate','network_review':network,'review_directives':review,'name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
         except (Failure,OSError,ValueError):continue
     return result
 

@@ -16,6 +16,67 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_setup_one_action(self):
+        from unittest.mock import patch
+        with patch.object(b.subprocess,'run') as run,patch.object(b,'dependency_status',return_value={'suite':True}):
+            b.install_dependency('suite')
+            self.assertEqual(run.call_args.args[0],['/bin/bash','/opt/routerforge-server/manager.sh','backup-install'])
+            self.assertEqual(run.call_args.kwargs['stdin'],subprocess.DEVNULL)
+
+    def test_progress_stream_and_failure(self):
+        import contextlib,io
+        p=b.RFFProgress();output=io.StringIO()
+        with contextlib.redirect_stdout(output):
+            p.begin('deploy-data')
+            for _ in range(2):
+                b.deploy_stream_copy(['/bin/printf',r'\r1,024  50%%\r2,048 100%% 1MB/s (xfr#2, to-chk=0/3)\r'],{},5,p)
+            with self.assertRaises(b.Failure):b.deploy_stream_copy(['/bin/false'],{},5,p)
+        last=json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual((last['bytes_done'],last['copy_files']),(4096,4))
+
+    def test_dynamic_bridge_and_metadata(self):
+        c={'NetworkSettings':{'Networks':{'appnet':{'EndpointSettings':{'Aliases':['app']}}}}}
+        mode,eps,profiles=b.env_network_recipe(c,{'NetworkMode':'bridge'}, {})
+        self.assertEqual(mode,'appnet');self.assertTrue(profiles[0]['dynamic'])
+        self.assertEqual(eps['appnet']['Aliases'],['app'])
+        cmds=[]
+        def docker(*a,**kw):
+            cmds.append(a)
+            if a[1]=='ls':return ''
+            if a[1]=='create':return '1'*64
+            return json.dumps([dict(Name='appnet',Driver='bridge',Scope='local',Labels={'com.routerforge.recovery.network':cmds[1][-2].split('=')[1]})])
+        self.assertEqual(b.env_network_ensure(profiles,docker),['1'*64])
+        self.assertNotIn('--subnet',cmds[1])
+
+    def test_archived_links(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            for app in ('mtproxyl','mtproxymax'):
+                folder=root/'opt'/app;folder.mkdir(parents=True)
+                (folder/'config.toml').write_text('app')
+                (folder/'mtproxy').symlink_to('/opt/'+app)
+                self.assertEqual(b.env_app_bind(root,'/opt/'+app+'/mtproxy/config.toml'),'/opt/'+app+'/config.toml')
+            binary=root/'usr/local/bin/mtproxyl';binary.parent.mkdir(parents=True)
+            binary.symlink_to('/opt/mtproxyl/run')
+            self.assertEqual(b.env_service_asset(root,'/usr/local/bin/mtproxyl'),root/'opt/mtproxyl/run')
+            binary.unlink();binary.symlink_to('/etc/shadow')
+            with self.assertRaises(b.Failure):b.env_service_asset(root,'/usr/local/bin/mtproxyl')
+            (root/'opt/mtproxymax/test').symlink_to('/etc/shadow')
+            with self.assertRaises(b.Failure):b.env_app_bind(root,'/opt/mtproxymax/test')
+
+    def test_systemd_shutdown_only(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();name='antiscan-ipset-restore.service'
+            f=root/'etc/systemd/system'/name;f.parent.mkdir(parents=True)
+            for conflict,state in [('shutdown.target','ready'),('ssh.service','UNIT_ACTIVATION_REVIEW_REQUIRED')]:
+                f.write_text('[Unit]\nConflicts='+conflict+'\n[Service]\nExecStart=/bin/true')
+                inv={'commands':{'units':{'output':name+' enabled'}}}
+                row=b.env_unit_activation_items(root,root,inv,[dict(id='x',name=name,state='ready',files=[name])],set())[0]
+                self.assertEqual(row['state'],state);self.assertFalse(row['default_select']);self.assertTrue(row['network_review'])
+
+
     def test_asset_replace_then_verify_rollback(self):
         import tempfile
         with tempfile.TemporaryDirectory() as temp:
