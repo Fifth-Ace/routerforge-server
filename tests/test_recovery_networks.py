@@ -16,6 +16,31 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_lan_recovery_choices(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();name='antiscan-ipset-restore.service'
+            f=root/'etc/systemd/system'/name;f.parent.mkdir(parents=True)
+            f.write_text('[Service]\nExecStart=/bin/true\n[Install]\nRequiredBy=multi-user.target')
+            inv={'commands':{'units':{'output':name+' enabled'}}}
+            row=b.env_unit_activation_items(root,root,inv,[dict(id='x',name=name,state='ready',files=[name])],set())[0]
+            self.assertTrue(row['start_only']);self.assertEqual(row['state'],'ready')
+            self.assertFalse(row['default_select'])
+            src='/opt/example/old/config.toml';new=root/'opt/example/conf/config.toml'
+            new.parent.mkdir(parents=True);new.write_text('a')
+            self.assertEqual(b.recovery_bind(root,src),'/opt/example/conf/config.toml')
+            (root/'opt/example/config.toml').write_text('b')
+            self.assertEqual(b.recovery_bind(root,src),src)
+            self.assertTrue(b.optional_env(['EnvironmentFile=-/etc/default/x-ui'],'/etc/default/x-ui'))
+            self.assertFalse(b.optional_env(['EnvironmentFile=/etc/default/x-ui'],'/etc/default/x-ui'))
+            points={'/lib/modules':{'Source':'/lib/modules'}}
+            with patch.object(Path,'is_dir',return_value=True):
+                self.assertEqual(b.portable_caps(['NET_ADMIN','SYS_MODULE'],'bridge',points,awg=True),['NET_ADMIN'])
+            with patch.object(Path,'is_dir',return_value=False):
+                with self.assertRaisesRegex(b.Failure,'AWG_MODULE_REQUIRED'):b.portable_caps(['SYS_MODULE'],'bridge',points,awg=True)
+            with self.assertRaises(b.Failure):b.portable_caps(['SYS_MODULE'],'host',points)
+
     def test_setup_one_action(self):
         from unittest.mock import patch
         with patch.object(b.subprocess,'run') as run,patch.object(b,'dependency_status',return_value={'suite':True}):

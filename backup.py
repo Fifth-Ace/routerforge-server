@@ -2963,7 +2963,7 @@ def env_bind_items(root,target,items,completed):
                 if isinstance(m,dict) and m.get('Type')=='bind' and isinstance(m.get('Source'),str):paths.add(m['Source'])
         except (Failure,OSError,ValueError,TypeError,AttributeError):continue
     for original in sorted(paths,key=lambda p:(p.count('/'),p)):
-        try:name=env_app_bind(root,original)
+        try:name=recovery_bind(root,env_app_bind(root,original))
         except (Failure,OSError):continue
         if not re.fullmatch(r'/(?:opt|srv|var/www|root|etc|var/lib)/[A-Za-z0-9._/-]+',name):continue
         if name.startswith('/root/') and name.count('/')==2:continue
@@ -3220,6 +3220,44 @@ def env_container_config(root,ident):
     return config,host
 
 
+def recovery_bind(root,source):
+    path=deploy_inside(root,source)
+    if path.exists():return source
+    # Match a moved configuration within the same application only.
+    parts=source.split('/')
+    if len(parts)!=5 or parts[1] not in ('opt','srv') or parts[-1]!='config.toml':return source
+    folder=deploy_inside(root,'/'.join(parts[:3]))
+    if not folder.is_dir():return source
+    matches=[]
+    for parent,dirs,files in os.walk(folder,followlinks=False):
+        if Path(parent).relative_to(folder).parts:dirs.clear()
+        else:dirs[:]=[d for d in dirs if d in ('config','conf',parts[2],parts[3])]
+        if 'config.toml' in files:
+            candidate=Path(parent)/'config.toml'
+            if not candidate.is_symlink() and candidate.is_file():matches.append(candidate)
+    if len(matches)!=1:return source
+    return '/'+matches[0].relative_to(root).as_posix()
+
+
+def optional_env(texts,path):
+    refs=[line.strip() for text in texts for line in text.splitlines() if path in line and not line.lstrip().startswith(('#',';'))]
+    return bool(refs) and all(re.fullmatch(r'EnvironmentFile\s*=\s*-'+re.escape(path),line) for line in refs)
+
+
+def portable_caps(caps,mode,points,awg=False):
+    if not isinstance(caps,list):raise Failure('DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / CapAdd')
+    need(isinstance(points,dict),'DEPLOY_CONTAINER_MOUNTS_INVALID')
+    result=[]
+    for cap in caps:
+        name=cap.upper().removeprefix('CAP_') if isinstance(cap,str) else ''
+        if name=='SYS_MODULE' and mode=='bridge' and awg and any(isinstance(m,dict) and m.get('Source')=='/lib/modules' for m in points.values()):
+            need(any(Path('/sys/module',n).is_dir() for n in ('amneziawg','awg')),'DEPLOY_AWG_MODULE_REQUIRED')
+            continue
+        need(name in ('NET_ADMIN','NET_RAW','NET_BIND_SERVICE','IPC_LOCK'),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / CapAdd.'+(name if re.fullmatch('[A-Z_]{1,40}',name) else 'unknown'))
+        result.append(cap)
+    return result
+
+
 def env_container_spec(root,ident,name,inventory,items):
     config,host=env_container_config(root,ident)
     diff=env_overlay_diff(root,ident)
@@ -3231,10 +3269,10 @@ def env_container_spec(root,ident,name,inventory,items):
     try:mode,endpoints,profiles=env_network_recipe(config,host,inventory)
     except (ValueError,TypeError,KeyError,AttributeError):raise Failure('DEPLOY_CONTAINER_NETWORK_METADATA_INVALID') from None
     caps=host.get('CapAdd') or [];devices=host.get('Devices') or []
-    need(isinstance(caps,list) and all(isinstance(x,str) and x.upper().removeprefix('CAP_') in ('NET_ADMIN','NET_RAW') for x in caps),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / CapAdd')
+    caps=portable_caps(caps,mode,config.get('MountPoints') or {},name.startswith('amnezia-awg'))
     need(isinstance(devices,list) and all(isinstance(x,dict) and set(x)<={'PathOnHost','PathInContainer','CgroupPermissions'} and x.get('PathOnHost')==x.get('PathInContainer')=='/dev/net/tun' and isinstance(x.get('CgroupPermissions'),str) and bool(x['CgroupPermissions']) and set(x['CgroupPermissions'])<=set('rwm') for x in devices),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Devices')
     sysctls=host.get('Sysctls') or {}
-    need(isinstance(sysctls,dict) and (not sysctls or mode not in ('host','none') and all(k in ('net.ipv4.conf.all.src_valid_mark','net.ipv4.ip_forward','net.ipv6.conf.all.disable_ipv6','net.ipv6.conf.all.forwarding') and v in ('0','1') for k,v in sysctls.items())),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED')
+    need(isinstance(sysctls,dict) and (not sysctls or mode not in ('host','none') and all(k in ('net.ipv4.conf.all.src_valid_mark','net.ipv4.ip_forward','net.ipv6.conf.all.disable_ipv6','net.ipv6.conf.all.forwarding','net.ipv6.conf.default.disable_ipv6','net.ipv6.conf.default.forwarding','net.ipv4.conf.all.route_localnet') and v in ('0','1') for k,v in sysctls.items())),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Sysctls')
     for k,v in host.items():
         if k=='Sysctls':continue
         if k in ENV_DOCKER_HOST or k in ('Binds','Mounts','CapAdd','Devices','NetworkMode'):continue
@@ -3267,6 +3305,7 @@ def env_container_spec(root,ident,name,inventory,items):
                 mounts.append({'Type':'bind','Source':env_host_modules(),'Target':dest,'ReadOnly':True})
                 destinations.add(dest);continue
             source=env_app_bind(root,source)
+            source=recovery_bind(root,source)
             need(deploy_inside(root,source).exists(),'DEPLOY_BIND_SOURCE_MISSING')
             owner=next((x for x in items if x['kind'] in ('data','merge') and x['state'] in ('ready','restored') and (source==x['name'] or source.startswith(x['name']+'/'))),None)
             need(owner,'DEPLOY_CONTAINER_BIND_NOT_PORTABLE');depends.add(owner['id'])
@@ -3322,6 +3361,8 @@ def env_standalone_items(root,inventory,data_items,completed):
             if isinstance(points,dict):
                 item['bind_paths']=[m['Source'] for m in points.values() if isinstance(m,dict) and m.get('Type')=='bind' and isinstance(m.get('Source'),str)]
             body,_,_,volumes,depends=env_container_spec(root,matches[0],name,inventory,data_items)
+            if any(isinstance(c,str) and c.upper().removeprefix('CAP_')=='SYS_MODULE' for c in source_host.get('CapAdd') or []):item['target_module']=True
+            item['resolved_binds']=[m['Source'] for m in body['HostConfig']['Mounts'] if m['Type']=='bind' and m['Target']!='/lib/modules' and m['Source'] not in item.get('bind_paths',[])]
             status=row.get('status','');need(isinstance(status,str) and (status.startswith(('Up ','Exited ','Created')) or status=='Created') and '(Paused)' not in status and '(Restarting)' not in status,'DEPLOY_CONTAINER_STATE_UNSUPPORTED')
             item.update(source_id=matches[0],depends=depends,volumes=volumes,start=status.startswith('Up '),image_mode='overlay-rebuild' if env_overlay_has_changes(env_overlay_diff(root,matches[0])) else 'exact-image')
             cfg,host=env_container_config(root,matches[0]);mode,endpoints,profiles=env_network_recipe(cfg,host,inventory)
@@ -3329,7 +3370,10 @@ def env_standalone_items(root,inventory,data_items,completed):
             if item.get('bind_paths'):item['default_select']=False
             if mode=='host' or profiles or body['HostConfig'].get('Sysctls') or body['HostConfig'].get('CapAdd') or body['HostConfig'].get('Devices'):item.update(default_select=False,host_access_review=True)
             if ident in completed:item['state']='restored'
-        except (Failure,OSError,ValueError,TypeError,KeyError) as exc:item['state']=str(exc).split(' / ')[0] if isinstance(exc,Failure) else 'DEPLOY_CONTAINER_METADATA_INVALID'
+        except (Failure,OSError,ValueError,TypeError,KeyError) as exc:
+            item['state']=str(exc).split(' / ')[0] if isinstance(exc,Failure) else 'DEPLOY_CONTAINER_METADATA_INVALID'
+            option=str(exc).partition(' / ')[2]
+            if item['state']=='DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED' and re.fullmatch(r'[A-Za-z0-9._-]{1,80}',option):item['host_option']=option
         result.append(item)
     counts={}
     for item in result:
@@ -3810,6 +3854,7 @@ def env_unit_definitions(root,target,items,completed,omitted):
                 if 'routerforge' in path.lower() or path in DEPLOY_PROTECTED:conflict=True;paths.append(path);continue
                 try:
                     asset=env_service_asset(root,path);dest=deploy_inside(target,path)
+                    if not deploy_exists(asset) and not deploy_exists(dest) and optional_env(texts,path):continue
                     if not asset.is_file():
                         if not dest.is_file():conflict=True;paths.append(path)
                         continue
@@ -4017,11 +4062,13 @@ def env_unit_activation_items(root,target,inventory,definitions,completed):
             if 'Conflicts' in review:
                 conflicts=[line.split('=',1)[1].strip() for text in texts for line in text.splitlines() if re.match(r'^\s*Conflicts\s*=',line)]
                 if conflicts and all(value in ('','shutdown.target') for value in conflicts):review.remove('Conflicts')
+            start_only=review==['RequiredBy']
+            if start_only:review=[]
             if review:state='UNIT_ACTIVATION_REVIEW_REQUIRED'
             network=False
             if re.search(r'(?:firewall|ipset|iptables|nftables|netplan|netfilter|antiscan|zapret)',name,re.I) or any(re.search(r'\b(?:iptables|ipset|nft|ufw|firewall-cmd|netplan|wg-quick)\b',x) for x in texts):network=True
             if ident in completed and row['state']=='restored':state='restored'
-            result.append({'id':ident,'kind':'unit-activate','network_review':network,'review_directives':review,'name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
+            result.append({'id':ident,'kind':'unit-activate','network_review':network,'start_only':start_only,'review_directives':review,'name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
         except (Failure,OSError,ValueError):continue
     return result
 
@@ -4045,17 +4092,17 @@ def env_unit_activate(root,item,target,call=deploy_command):
         # systemctl show property order is not guaranteed. A successful
         # oneshot can be inactive by design, other services must be active.
         need('success' in status and ('active' in status or 'oneshot' in status and 'inactive' in status),'DEPLOY_UNIT_NOT_ACTIVE')
-        call(['systemctl','enable',name],timeout=60)
-        need(call(['systemctl','is-enabled',name],capture=True,timeout=20).strip()=='enabled','DEPLOY_UNIT_ENABLE_VERIFY_FAILED')
+        if not item.get('start_only'):call(['systemctl','enable',name],timeout=60)
+        if not item.get('start_only'):need(call(['systemctl','is-enabled',name],capture=True,timeout=20).strip()=='enabled','DEPLOY_UNIT_ENABLE_VERIFY_FAILED')
         need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST');env_nginx_health(target)
     except Exception:
         try:call(['systemctl','stop',name],timeout=60)
         except Failure:pass
         try:
-            if not item.get('network_review') or enabled!='enabled':call(['systemctl','disable',name],timeout=60)
+            if not item.get('start_only') and (not item.get('network_review') or enabled!='enabled'):call(['systemctl','disable',name],timeout=60)
         except Failure:pass
         raise
-    return {'active':'active' in status,'enabled':True,'activation_pending':False}
+    return {'active':'active' in status,'enabled':not item.get('start_only'),'activation_pending':False}
 
 
 def env_remaining_notes(root):
