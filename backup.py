@@ -1690,22 +1690,44 @@ def rff_pack(stage, output, profile, key, encrypted):
     return rff_pack_command(cmd,output,profile,key,encrypted)
 
 
-def rff_pack_command(cmd,output,profile,key,encrypted):
+def pack_status(tar_rc,zstd_rc,tar_log,zstd_log,live):
+    def tail(f):
+        f.seek(max(0,f.seek(0,2)-2048))
+        return ' '.join(f.read().decode('utf-8','replace').split())[-360:]
+    if zstd_rc:
+        raise RFFError(f'RFF_CAPTURE_FAILED / zstd rc={zstd_rc} / tar rc={tar_rc} / '+tail(zstd_log))
+    if not tar_rc:return
+    if live is not None and tar_rc==1:
+        tar_log.seek(0);changes=[]
+        for line in tar_log:
+            match=re.fullmatch(rb'tar: (.+): file changed as we read it\n',line)
+            if not match:break
+            changes.append(os.fsdecode(match[1]))
+        else:
+            if changes:
+                live.extend(changes)
+                print('WARNING / TAR LIVE CHANGE /',len(changes),repr(changes[0])[:220],flush=True)
+                return
+    raise RFFError(f'RFF_CAPTURE_FAILED / tar rc={tar_rc} / zstd rc={zstd_rc} / '+tail(tar_log))
+
+
+def rff_pack_command(cmd,output,profile,key,encrypted,live=None):
     rff_dependencies()
     require(profile in PROFILES,'RFF_PROFILE_INVALID')
-    # Check key before starting potentially expensive subprocesses.
     protection(key, ENVELOPE_MAGIC + b'\0'*32, b'', encrypted)
-    tar = zstd = None
-    try:
-        tar = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-        zstd = subprocess.Popen(['zstd','-q','-'+str(PROFILES[profile]),'--zstd=wlog=20','-T1','-c'], stdin=tar.stdout, stdout=subprocess.PIPE)
-        tar.stdout.close()
-        with zstd.stdout:
-            total = encode(zstd.stdout, output, profile, key, encrypted=encrypted)
-        require(zstd.wait() == 0 and tar.wait() == 0, 'RFF_CAPTURE_FAILED')
-        return total
-    finally:
-        rff_stop(zstd); rff_stop(tar)
+    tar=zstd=None
+    env=dict(os.environ,LC_ALL='C',QUOTING_STYLE='escape')
+    env.pop('TAR_OPTIONS',None)
+    with tempfile.TemporaryFile() as tar_log,tempfile.TemporaryFile() as zstd_log:
+        try:
+            tar=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=tar_log,env=env)
+            zstd=subprocess.Popen(['zstd','-q','-'+str(PROFILES[profile]),'--zstd=wlog=20','-T1','-c'],stdin=tar.stdout,stdout=subprocess.PIPE,stderr=zstd_log,env=env)
+            tar.stdout.close()
+            with zstd.stdout:total=encode(zstd.stdout,output,profile,key,encrypted=encrypted)
+            pack_status(tar.wait(),zstd.wait(),tar_log,zstd_log,live)
+            return total
+        finally:
+            rff_stop(zstd);rff_stop(tar)
 
 
 class RFFCopyReader:
@@ -1724,6 +1746,15 @@ def rff_sha(stream):
     return h.hexdigest()
 
 
+def bounded_hash(stream,size):
+    digest=hashlib.sha256()
+    while size:
+        block=stream.read(min(1024*1024,size))
+        require(block,'RFF_SCAN_FILE_SHORTENED')
+        digest.update(block);size-=len(block)
+    return digest
+
+
 def capture_hash(path,index):
     # The private index is local to this job and is never read from a backup.
     st=path.lstat()
@@ -1733,8 +1764,8 @@ def capture_hash(path,index):
         return
     with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
         require(os.path.samestat(st,os.fstat(f.fileno())),'RFF_SCAN_SOURCE_REPLACED')
-        checksum=rff_sha(f)
-    index.write(json.dumps([str(path),st.st_ctime_ns,checksum])+'\n')
+        checksum=bounded_hash(f,st.st_size).hexdigest()
+    index.write(json.dumps([str(path),st.st_ctime_ns,checksum,st.st_size,st.st_dev,st.st_ino])+'\n')
 
 
 def check_capture_member(tar,member,index,counts):
@@ -1745,11 +1776,28 @@ def check_capture_member(tar,member,index,counts):
         if raw:index.seek(index.tell()-len(raw))
         return
     require(bool(raw),'RFF_SCAN_CHECKSUM_MISSING')
-    path,stamp,expected=json.loads(raw)
+    path,stamp,expected,*identity=json.loads(raw)
     require(path==member.name[7:],'RFF_SCAN_CHECKSUM_PATH')
     if member.islnk():return
     if expected is None:counts[2]+=1;return
-    with tar.extractfile(member) as f:actual=rff_sha(f)
+    # A growing log may have gained bytes both before tar opened it and
+    # during the read. Check the original prefix and every additional byte.
+    initial,dev,ino=identity
+    with tar.extractfile(member) as f:
+        digest=bounded_hash(f,min(initial,member.size))
+        prefix=digest.hexdigest()
+        for block in iter(lambda:f.read(1024*1024),b''):digest.update(block)
+        actual=digest.hexdigest()
+    if member.size>initial and prefix==expected:
+        try:
+            with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as current:
+                st=os.fstat(current.fileno())
+                if (st.st_dev,st.st_ino)==(dev,ino) and st.st_size>=member.size and stat.S_ISREG(st.st_mode):
+                    if bounded_hash(current,member.size).hexdigest()==actual:
+                        counts[0]+=1
+                        if len(counts)>3:counts[3]+=1
+                        return
+        except (OSError,RFFError):pass
     if actual==expected:counts[0]+=1;return
     try:changed=os.lstat(path).st_ctime_ns!=stamp
     except FileNotFoundError:changed=True
@@ -1777,8 +1825,10 @@ def rff_verify(source, archive_copy, work, key):
     import tarfile
     import threading
     rff_dependencies()
-    result=[]; failure=[];counts=[0,0,0]
+    result=[]; failure=[];counts=[0,0,0,0]
     index_path=work/'source-hashes'
+    live_path=work/'live-tar'
+    changed=set(json.loads(live_path.read_text())) if live_path.exists() else set()
     process=subprocess.Popen(['zstd','-q','-d','--memory=16MB','-c'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
     def inspect_tar():
         try:
@@ -1799,10 +1849,17 @@ def rff_verify(source, archive_copy, work, key):
                     parts=member.name.split('/')
                     tar.members.clear()
                     require(parts[0]=='payload' and len(parts)>1 and all(x not in ('','.','..') for x in parts),'RFF_PAYLOAD_PATH_INVALID')
-                    if index:check_capture_member(tar,member,index,counts)
+                    if index:
+                        live_name=member.name[8:]
+                        before=counts[0]
+                        check_capture_member(tar,member,index,counts)
+                        if live_name in changed:
+                            require(member.isdir() or counts[0]>before,'RFF_SCAN_UNSTABLE_FILE / '+repr(live_name))
+                            changed.remove(live_name)
                 if index:
+                    require(not changed,'RFF_SCAN_UNVERIFIED_TAR_CHANGE')
                     require(not index.read(1),'RFF_SCAN_CHECKSUM_INCOMPLETE')
-                    print('RFF SHA256 / MATCH %d / CHANGED %d / LARGE SPARSE %d'%tuple(counts),flush=True)
+                    print('RFF SHA256 / MATCH %d / CHANGED %d / LARGE SPARSE %d / APPEND VERIFIED %d'%tuple(counts),flush=True)
                 # tarfile stops at the zero terminator; drain to physical EOF so
                 # the Zstd process and authenticated record stream must finish.
                 while process.stdout.read(65536): pass
@@ -1821,8 +1878,13 @@ def rff_verify(source, archive_copy, work, key):
             failure.append(exc)
     worker=threading.Thread(target=inspect_tar,daemon=True); worker.start()
     try:
-        with process.stdin:
-            fmt=decode(RFFCopyReader(source,archive_copy),process.stdin,key)
+        try:
+            with process.stdin:
+                fmt=decode(RFFCopyReader(source,archive_copy),process.stdin,key)
+        except BrokenPipeError:
+            worker.join()
+            if failure and isinstance(failure[0],RFFError):raise failure[0] from None
+            raise
         worker.join(); rc=process.wait()
         if failure and isinstance(failure[0],RFFError) and str(failure[0]).startswith('RFF_SCAN_'):raise failure[0]
         require(rc==0,'RFF_ZSTD_INVALID')
@@ -5278,7 +5340,10 @@ def direct_pack(plan,work,output,compression,key,progress=None):
         progress.report(force=True,entries=entries)
         progress.begin('pack',entries=entries,archive_bytes=0)
     cmd=['tar','--format=pax','--numeric-owner','--acls','--xattrs','--xattrs-include=*','--sparse','--no-recursion','--null','--verbatim-files-from','--transform='+transform,'-C','/','-cf','-','-T',str(names)]
-    return rff_pack_command(cmd,output,compression,key,key is not None)
+    live=[]
+    total=rff_pack_command(cmd,output,compression,key,key is not None,live)
+    if live:(work/'live-tar').write_text(json.dumps(live),encoding='ascii')
+    return total
 
 
 def direct_backup(e,t,plan,queued_key=None):
@@ -5307,9 +5372,9 @@ def direct_backup(e,t,plan,queued_key=None):
         result=rff_commit(catalog,work,details,writer,storage,remote=remote,progress=progress)
         # Only after archive verification AND storage commit can rotation run.
         progress.begin('rotate',archive_size=writer.size,integrity_warnings=changes)
-        if plan.get('capture_warnings'):
-            print('WARNING: PREVIOUS BACKUPS RETAINED / DATABASE CAPTURE INCOMPLETE',flush=True)
-            progress.report(force=True,rotation_warnings=plan['capture_warnings'])
+        if plan.get('capture_warnings') or verified.get('live_changes') and (work/'live-tar').exists():
+            print('WARNING: PREVIOUS BACKUPS RETAINED / CAPTURE WARNINGS',flush=True)
+            progress.report(force=True,rotation_warnings=plan.get('capture_warnings',0)+int((work/'live-tar').exists()))
             direct_rotate(e,{**t,'retention':{'last':0},'max_age_days':0},result)
         else:direct_rotate(e,t,result,progress=progress)
         return result['id']

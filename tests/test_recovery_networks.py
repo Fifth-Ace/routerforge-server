@@ -16,6 +16,38 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_capture_diagnostics(self):
+        import io
+        for a,bcode,msg,expected in [(2,0,b'tar: gone: Cannot stat: No such file or directory\n','Cannot stat'),(1,0,b'tar: file shrank\n','shrank'),(1,0,b'','tar rc=1'),(-13,1,b'','zstd rc=1'),(1,0,b'tar: a: file changed as we read it\ntar: unknown\n','unknown')]:
+            with self.assertRaisesRegex(b.RFFError,expected):
+                b.pack_status(a,bcode,io.BytesIO(msg),io.BytesIO(b'compress failed'),[])
+
+    @unittest.skipUnless(__import__('shutil').which('zstd') and __import__('shutil').which('tar'),'needs GNU tar and zstd')
+    def test_live_archive_growth_and_corruption(self):
+        import tempfile,io
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();work=root/'job';work.mkdir()
+            src=root/'app';src.mkdir();log=src/'access.log';log.write_bytes(b'log\n'*300000)
+            meta=dict(type='server-direct-backup-v1',snapshot='a'*64,time='now',paths=[str(src)])
+            (work/b.MARKER).write_text(json.dumps(meta))
+            wire=io.BytesIO()
+            original=b.rff_pack_command
+            def changing(cmd,*args):
+                with log.open('ab') as extra:extra.write(b'between scan and pack\n')
+                # GNU tar's checkpoint runs after the first records have been read.
+                cmd=cmd[:1]+['--checkpoint=10','--checkpoint-action=exec=if [ "$TAR_CHECKPOINT" = 10 ]; then echo more >> "$RFF_TEST_LOG"; fi']+cmd[1:]
+                return original(cmd,*args)
+            with patch.dict(os.environ,RFF_TEST_LOG=str(log)),patch.object(b,'rff_pack_command',changing):
+                b.direct_pack(dict(sources=[str(src)],excludes=[]),work,wire,'fast',None)
+            self.assertTrue((work/'live-tar').exists())
+            self.assertEqual(b.rff_verify(io.BytesIO(wire.getvalue()),io.BytesIO(),work,None)['snapshot'],meta)
+            record=json.loads((work/'source-hashes').read_text())
+            record[2]='0'*64
+            (work/'source-hashes').write_text(json.dumps(record)+'\n')
+            with self.assertRaisesRegex(b.RFFError,'RFF_SCAN_UNSTABLE_FILE'):
+                b.rff_verify(io.BytesIO(wire.getvalue()),io.BytesIO(),work,None)
+
     @unittest.skipUnless(__import__('shutil').which('zstd') and __import__('shutil').which('tar'),'requires zstd and tar')
     def test_application_rff_fresh_target_then_resume(self):
         import tempfile,io
