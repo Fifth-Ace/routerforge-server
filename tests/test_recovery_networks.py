@@ -16,6 +16,26 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_cron_header_and_dangling_cli(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/'src';target=root.parent/'dst'
+            for base in (root,target):
+                (base/'usr/local/bin').mkdir(parents=True)
+                (base/'var/spool/cron/crontabs').mkdir(parents=True)
+            rel='var/spool/cron/crontabs/root'
+            job=b'MAILTO=root\n* * * * * /bin/true\n'
+            (root/rel).write_bytes(job)
+            dst=target/rel;dst.write_bytes(b'# generated\n\n'+job)
+            self.assertEqual(b.env_cron_items(root,target,set(),[])[0][0]['state'],'restored')
+            for other in (job+job,job.rstrip(),job.replace(b'root',b'user'),b'\n'.join(reversed(job.splitlines()))+b'\n'):
+                dst.write_bytes(other)
+                self.assertFalse(b.cron_jobs_match(root/rel,dst))
+            (root/'usr/local/bin/tool').symlink_to('/opt/gone/main.sh')
+            notes=[]
+            self.assertFalse(b.cli_items(root,target,[],notes,{'tool'}))
+            self.assertIn('DEPLOY_CLI_SOURCE_MISSING',notes[0])
+
     def test_native_cli_and_home_link(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

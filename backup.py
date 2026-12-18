@@ -2636,6 +2636,8 @@ def cli_items(root,target,items,notes,commands=(),owned=()):
             env_safe_config_dir(deploy_inside(target,name).parent)
             resolved=env_archive_path(root,name)
             src=deploy_inside(root,resolved)
+            if resolved!=name and not deploy_exists(src):
+                notes.append('CLI: '+name+' / DEPLOY_CLI_SOURCE_MISSING');continue
             digest=cli_digest(src)
             deps=[]
             if resolved!=name:
@@ -2915,6 +2917,9 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     root,_,inventory=deploy_stage(e,data['snapshot']);plan=deploy_plan(e,data['snapshot'],target,account_state)
     chosen=deploy_selection(plan,data['deploy_digest'],data['deploy_items'])
     report={'stage':data['snapshot'],'mode':'server-environment','whole_system':False,'items':[],'not_migrated':plan['not_migrated'],'not_migrated_count':plan['not_migrated_count']}
+    unavailable=[{'name':x['name'][:180],'reason':x['state']} for x in plan['items'] if x['state'] not in ('ready','restored')]
+    report['unavailable']=unavailable[:48]
+    report['unavailable_count']=len(unavailable)
     data['deployment']=report
     progress=RFFProgress(False);progress.phases=DEPLOY_PHASES
     if call is deploy_command:
@@ -4560,6 +4565,17 @@ def env_cron_source(root,path):
     return p
 
 
+def cron_jobs_match(a,b):
+    # Keep order, duplicate jobs, environment and command whitespace intact.
+    def jobs(path):
+        raw=path.read_bytes()
+        if not raw.endswith(b'\n'):return None
+        return [line for line in raw.split(b'\n') if line.strip() and not line.lstrip().startswith(b'#')]
+    if not b.is_file() or b.is_symlink() or b.stat().st_size>1024*1024:return False
+    source=jobs(a)
+    return source is not None and source==jobs(b)
+
+
 def env_cron_items(root,target,completed,items):
     rows=[];notes=[]
     for base in ('/etc/cron.d','/var/spool/cron/crontabs'):
@@ -4573,7 +4589,7 @@ def env_cron_items(root,target,completed,items):
                 need(bool(re.fullmatch(r'[A-Za-z0-9_-]{1,96}',f.name)),'DEPLOY_CRON_NAME_INVALID')
                 env_cron_source(root,name);dst=deploy_inside(target,name);ident=deploy_item_id('schedule',name);depends=[]
                 state='ready'
-                if deploy_exists(dst):state='restored' if env_config_same(f,dst) else 'TARGET_EXISTS'
+                if deploy_exists(dst):state='restored' if env_config_same(f,dst) or (base.endswith('crontabs') and cron_jobs_match(f,dst)) else 'TARGET_EXISTS'
                 if base.endswith('crontabs') and f.name!='root':
                     if target==Path('/'):
                         import pwd
