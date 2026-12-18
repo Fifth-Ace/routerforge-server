@@ -2959,6 +2959,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                         (kind=='merge' and str(exc)=='DEPLOY_MERGE_SYMLINK_REQUIRES_REVIEW') or
                         (kind=='data' and str(exc)=='DEPLOY_TARGET_CHANGED') or
                         (kind=='schedule' and str(exc).startswith(('DEPLOY_TIMER_FAILED / ','DEPLOY_COMMAND_FAILED / crontab / rc=', 'DEPLOY_CRON_TARGET_CHANGED','DEPLOY_CRON_USER_MISSING','DEPLOY_CRON_SYNTAX_INVALID'))) or
+                        (kind=='unit-definition' and str(exc).startswith('DEPLOY_UNIT_ASSET_CONFLICT / ')) or
                         (kind=='unit-activate' and str(exc).startswith(('DEPLOY_UNIT_START_FAILED / ','DEPLOY_UNIT_NOT_ACTIVE')))):raise
                 need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
                 incomplete[item['id']]=item['name']
@@ -4342,6 +4343,20 @@ def env_settings_items(root,target,completed):
     return items,notes
 
 
+def env_installed_cli_link(root,target,path):
+    # cli_copy publishes an absolute canonical link. Never write through it.
+    if str(Path(path).parent) not in ('/usr/local/bin','/usr/local/sbin'):return False
+    link=deploy_inside(target,str(Path(path).parent))/Path(path).name
+    if not link.is_symlink():return False
+    try:
+        src=env_service_asset(root,path)
+        expected='/'+src.relative_to(root).as_posix()
+        if expected!=path and os.readlink(link)==expected:
+            if cli_digest(src)==cli_digest(deploy_inside(target,expected)):return True
+    except (Failure,OSError,RuntimeError,ValueError):pass
+    raise Failure('DEPLOY_UNIT_ASSET_CONFLICT / '+path)
+
+
 def env_unit_definitions(root,target,items,completed,omitted):
     # Complex definitions may be restored as disabled files, not represented as
     # working services. All activation is separate from this install-only item.
@@ -4370,6 +4385,7 @@ def env_unit_definitions(root,target,items,completed,omitted):
             for path in sorted(set(re.findall(r'/(?:usr/local/(?:bin|sbin)|etc/default|etc/sysconfig)/[A-Za-z0-9_.-]+', '\n'.join(texts)))):
                 if 'routerforge' in path.lower() or path in DEPLOY_PROTECTED:conflict=True;paths.append(path);continue
                 try:
+                    if env_installed_cli_link(root,target,path):assets.append(path);continue
                     asset=env_service_asset(root,path);dest=deploy_inside(target,path)
                     if not deploy_exists(asset) and not deploy_exists(dest) and optional_env(texts,path):continue
                     if not asset.is_file():
@@ -4410,6 +4426,7 @@ def env_unit_definition_matches(root,target,name,files,assets):
             if {p.name for p in drop.iterdir()}!=expected:return False
         elif expected:return False
         for path in [prefix+rel for rel in files]+list(assets):
+            if env_installed_cli_link(root,target,path):continue
             src=env_service_asset(root,path);dst=deploy_inside(target,path)
             if not src.is_file() or not dst.is_file():return False
             st=dst.stat()
@@ -4438,6 +4455,7 @@ def env_unit_definition_restore(root,item,target,call=deploy_command):
         previous=[]
         for path,h in item.get('replace_assets',{}).items():
             need(path in item['assets'] and 'routerforge' not in path.lower() and path not in DEPLOY_PROTECTED,'DEPLOY_UNIT_ASSET_UNSAFE')
+            if env_installed_cli_link(root,target,path):continue
             dst=deploy_inside(target,path)
             if env_config_same(env_service_asset(root,path),dst):continue
             previous.append(str(stack.enter_context(env_replace_file({'replace_hash':h},dst))))
@@ -4478,6 +4496,7 @@ def env_install_definition(root,item,target,call=deploy_command):
         try:
             for path in item.get('assets',[]):
                 need(bool(re.fullmatch(r'/(?:usr/local/(?:bin|sbin)|etc/default|etc/sysconfig)/[A-Za-z0-9_.-]+',path)) and 'routerforge' not in path.lower() and path not in DEPLOY_PROTECTED,'DEPLOY_UNIT_ASSET_UNSAFE')
+                if env_installed_cli_link(root,target,path):continue
                 src=env_service_asset(root,path);dst=deploy_inside(target,path);env_safe_config_dir(dst.parent)
                 st=src.stat();need(src.is_file() and st.st_uid==os.geteuid() and not st.st_mode&0o7022 and st.st_size<=64*1024*1024,'DEPLOY_UNIT_ASSET_UNSAFE')
                 if deploy_exists(dst):need(env_config_same(src,dst),'DEPLOY_UNIT_ASSET_CONFLICT');continue

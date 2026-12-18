@@ -16,6 +16,38 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_service_after_cli_and_resume(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()/'root';target=root.parent/'target'
+            name='mtproxyl.service';path='/usr/local/bin/mtproxyl'
+            script='/opt/mtproxyl/menu.sh'
+            for p in (root,target):
+                for folder in ('etc/systemd/system','usr/local/bin','opt/mtproxyl'):
+                    (p/folder).mkdir(parents=True)
+                f=p/script[1:];f.write_text('#!/bin/sh\nexit 0\n');f.chmod(0o755)
+            (root/path[1:]).symlink_to('../../../opt/mtproxyl/menu.sh')
+            (root/'etc/systemd/system'/name).write_text('[Service]\nExecStart='+path+'\n')
+            def plan():return b.env_unit_definitions(root,target,[],set(),['systemd: '+name])[0]
+            item=plan()
+            self.assertEqual(item['assets'],[path])
+            b.cli_copy(root,dict(name=path,cli_source=script,cli_sha=b.cli_digest(root/script[1:])),target)
+            link=target/path[1:]
+            self.assertEqual(plan()['state'],'ready')
+            b.env_unit_definition_restore(root,item,target,lambda *a,**kw:'not-found')
+            self.assertEqual(os.readlink(link),script)
+            self.assertEqual(plan()['state'],'restored')
+            (target/'etc/systemd/system'/name).unlink()
+            for bad in ('/etc/shadow',path,script):
+                link.unlink();link.symlink_to(bad)
+                if bad==script:f.write_text('#!/bin/sh\nexit 1\n')
+                self.assertEqual(plan()['state'],'UNIT_ASSET_CONFLICT')
+                with self.assertRaises(b.Failure):
+                    b.env_unit_definition_restore(root,item,target,lambda *a,**kw:'not-found')
+                self.assertEqual(os.readlink(link),bad)
+                self.assertFalse((target/'etc/systemd/system'/name).exists())
+            self.assertIn('exit 1',f.read_text())
+
     @unittest.skipUnless(__import__('shutil').which('zstd') and __import__('shutil').which('tar'),'requires zstd and tar')
     def test_exact_capture_paths_and_missing_entry(self):
         import tempfile,io
