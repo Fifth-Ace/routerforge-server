@@ -16,6 +16,93 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    @unittest.skipUnless(__import__('shutil').which('zstd') and __import__('shutil').which('tar'),'requires zstd and tar')
+    def test_application_rff_fresh_target_then_resume(self):
+        import tempfile,io
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve();engine=b.Engine(base/'engine')
+            work=base/'work';tree=work/'payload';target=base/'new'
+            (work/'entry').mkdir(parents=True)
+            for x in (tree,target):
+                for sub in ('etc/systemd/system','usr/local/bin','opt','root','var/lib'):(x/sub).mkdir(parents=True,exist_ok=True)
+            (tree/'etc/passwd').write_text('root:x:0:0:root:/root:/bin/bash\n')
+            (tree/'etc/group').write_text('root:x:0:\n')
+            cmd='usr/local/bin/fixture'
+            (tree/cmd).write_bytes(b'#!/bin/sh\nexit 0\n');(tree/cmd).chmod(0o755)
+            app=tree/'opt/example';app.mkdir();(app/'state').write_bytes(b'\x00\xffpersistent')
+            cap=tree/'var/lib/routerforge-server/backup-engine-capture'/('a'*32);cap.mkdir(parents=True)
+            (cap/'manifest.json').write_text(json.dumps({'scope':{'mode':'full','sources':['/']},'databases':[]}))
+            release=Path('/etc/os-release').read_text()
+            (cap/'system-inventory.json').write_text(json.dumps({'os_release':release,'host':'source'}))
+            meta=dict(type='server-direct-backup-v1',snapshot='b'*64,time='now',paths=['/'])
+            (work/b.MARKER).write_text(json.dumps(meta))
+            with (work/'entry/archive.rff').open('wb') as f:
+                out=b.RFFArchiveWriter(f);b.rff_pack(work,out,'fast',None,False)
+            with (work/'entry/archive.rff').open('rb') as f:details=b.rff_verify(f,io.BytesIO(),work,None)
+            info=b.rff_commit(b.rff_catalog(engine),work,details,out)
+            rec=b.recovery_prepare(engine,info['id'],'server',None,True)
+            self.assertGreaterEqual(rec['verified_files'],6)
+            stage='e'*32
+            b.atomic_json(b.run_path(engine,stage),dict(id=stage,operation='recovery-stage',state='success',profile='server',snapshot=info['id'],created_epoch=1,recovery=rec))
+            plan=b.deploy_plan(engine,stage,target)
+            names=['/'+cmd]
+            if __import__('shutil').which('rsync'):names.append('/opt/example')
+            chosen=[x['id'] for x in plan['items'] if x['name'] in names and x['state']=='ready']
+            self.assertEqual(len(chosen),len(names))
+            job=dict(id='f'*32,operation='recovery-deploy',state='running',snapshot=stage,created_epoch=2,deploy_digest=plan['digest'],deploy_items=chosen)
+            def call(a,**kw):
+                if a[0]=='systemctl':return 'active'
+                self.assertIn(a[0],('find','du','rsync'))
+                return b.deploy_command(a,**kw)
+            with patch.object(b,'deploy_dependencies',return_value=None):b.deploy_execute(engine,job,target,call)
+            job['state']='success';b.atomic_json(b.run_path(engine,job['id']),job)
+            self.assertEqual((target/cmd).read_bytes(),(tree/cmd).read_bytes())
+            if len(names)>1:self.assertEqual((target/'opt/example/state').read_bytes(),(app/'state').read_bytes())
+            repeat=b.deploy_plan(engine,stage,target)
+            self.assertFalse(any(x['name'] in names and x['state']=='ready' for x in repeat['items']))
+
+    def test_select_dkms_for_source_kernel_and_build_for_target(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/'src';target=root.parent/'target'
+            for v in ('abc','def'):
+                src=root/('usr/src/amneziawg-'+v);src.mkdir(parents=True)
+                (src/'Makefile').write_text('fixture')
+                (src/'dkms.conf').write_text('fixture')
+            inv=dict(os_release=Path('/etc/os-release').read_text())
+            with self.assertRaisesRegex(b.Failure,'AMBIGUOUS'):b.archived_awg(root,inv)
+            inv.update(kernel='6.8-old',commands={'dkms':{'output':'amneziawg/abc, 6.8-old, x86_64: built\namneziawg/def, 6.8-old, x86_64: installed\n'}})
+            recipe=b.archived_awg(root,inv);self.assertEqual(recipe['version'],'def')
+            (target/'usr/src').mkdir(parents=True)
+            head=target/'lib/modules'/os.uname().release/'build'
+            head.mkdir(parents=True);(head/'Makefile').touch()
+            calls=[]
+            def run(args,**kw):calls.append(args)
+            with patch.object(b,'awg_loaded',return_value=True),patch.object(b.shutil,'which',return_value='installed'):
+                b.build_archived_awg(root,inv,recipe,run,target)
+                self.assertIn(['dkms','install','-m','amneziawg','-v','def','-k',os.uname().release],calls)
+                self.assertEqual(calls[-1],['modprobe','amneziawg'])
+                (src/'Makefile').write_text('changed')
+                with self.assertRaisesRegex(b.Failure,'SOURCE_CHANGED'):b.build_archived_awg(root,inv,recipe,run,target)
+
+    def test_staged_bytes_and_capture_corruption(self):
+        import io,tempfile,tarfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();p=root/'config';p.write_bytes(b'old')
+            index=io.StringIO();b.capture_hash(p,index)
+            data=io.BytesIO()
+            with tarfile.open(fileobj=data,mode='w') as t:
+                m=tarfile.TarInfo('payload'+str(p));m.size=3;t.addfile(m,io.BytesIO(b'bad'))
+            data.seek(0)
+            with tarfile.open(fileobj=data,mode='r|') as t:
+                with self.assertRaisesRegex(b.RFFError,'CHECKSUM_MISMATCH'):
+                    b.check_capture_member(t,t.next(),io.BytesIO(index.getvalue().encode()),[0,0,0])
+            rows=io.StringIO(json.dumps(['config',3,hashlib.sha256(b'old').hexdigest()])+'\n')
+            self.assertEqual(b.verify_stage_hashes(root,rows),1)
+            p.write_bytes(b'bad')
+            with self.assertRaisesRegex(b.RFFError,'EXTRACT_HASH'):b.verify_stage_hashes(root,rows)
     def test_cron_header_and_dangling_cli(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:

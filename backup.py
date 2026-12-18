@@ -435,6 +435,7 @@ def system_inventory():
         'packages': ['dpkg-query','-W','-f=${binary:Package}\\t${Version}\\n'],
         'units': ['systemctl','list-unit-files','--no-pager','--no-legend','--type=service'],
         'manual_packages': ['apt-mark','showmanual'],
+        'dkms':['dkms','status'],
     }
     result = {'host': socket.gethostname(), 'captured_at': utc(), 'commands': {}, 'os_release': Path('/etc/os-release').read_text() if Path('/etc/os-release').is_file() else ''}
     for key, argv in commands.items():
@@ -442,6 +443,8 @@ def system_inventory():
             r = subprocess.run(argv, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
             result['commands'][key] = {'ok':r.returncode == 0 and len(r.stdout) <= 4*1024*1024, 'output':r.stdout[:4*1024*1024] if r.returncode == 0 else '', 'exit':r.returncode}
         except (OSError, subprocess.SubprocessError): result['commands'][key] = {'ok':False,'output':''}
+    result['kernel']=os.uname().release
+    result['machine']=os.uname().machine
     result['docker']=docker_inventory()
     return result
 
@@ -748,7 +751,7 @@ def run_status(e, ident, log=False):
             if isinstance(event,dict) and event.get('message_type')=='rff_progress':
                 phases=event.get('phases');started=event.get('phase_started')
                 if phases not in (RFFProgress(False).phases,RFFProgress(True).phases,RECOVERY_PHASES,DEPLOY_PHASES,DEPLOY_PHASES_V1) or event.get('phase') not in phases or type(started) not in (int,float) or not 0<started<=time.time()+60:continue
-                fields=('message_type','phase','phases','phase_started','entries','copy_files','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings')
+                fields=('message_type','phase','phases','phase_started','entries','copy_files','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings','integrity_warnings')
                 progress={k:event[k] for k in fields if k in event}
                 end=time.time()
                 if r['state'] in TERMINAL and r.get('finished'):
@@ -1715,16 +1718,72 @@ class RFFCopyReader:
         return data
 
 
+def rff_sha(stream):
+    h=hashlib.sha256()
+    for chunk in iter(lambda:stream.read(1024*1024),b''):h.update(chunk)
+    return h.hexdigest()
+
+
+def capture_hash(path,index):
+    # The private index is local to this job and is never read from a backup.
+    st=path.lstat()
+    if not stat.S_ISREG(st.st_mode):return
+    if st.st_size>1024**3 and st.st_blocks*512<st.st_size//2:
+        index.write(json.dumps([str(path),st.st_ctime_ns,None])+'\n')
+        return
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
+        require(os.path.samestat(st,os.fstat(f.fileno())),'RFF_SCAN_SOURCE_REPLACED')
+        checksum=rff_sha(f)
+    index.write(json.dumps([str(path),st.st_ctime_ns,checksum])+'\n')
+
+
+def check_capture_member(tar,member,index,counts):
+    if not (member.isreg() or member.islnk()):return
+    raw=index.readline()
+    # Hardlinks to non-regular files have no associated file digest.
+    if member.islnk() and (not raw or json.loads(raw)[0]!=member.name[7:]):
+        if raw:index.seek(index.tell()-len(raw))
+        return
+    require(bool(raw),'RFF_SCAN_CHECKSUM_MISSING')
+    path,stamp,expected=json.loads(raw)
+    require(path==member.name[7:],'RFF_SCAN_CHECKSUM_PATH')
+    if member.islnk():return
+    if expected is None:counts[2]+=1;return
+    with tar.extractfile(member) as f:actual=rff_sha(f)
+    if actual==expected:counts[0]+=1;return
+    try:changed=os.lstat(path).st_ctime_ns!=stamp
+    except FileNotFoundError:changed=True
+    require(changed,'RFF_SCAN_CHECKSUM_MISMATCH / '+repr(path))
+    counts[1]+=1
+    if counts[1]<=10:print('WARNING / LIVE FILE CHANGED /',repr(path),flush=True)
+
+
+def verify_stage_hashes(dest,index):
+    index.seek(0);count=0
+    for line in index:
+        name,size,checksum=json.loads(line)
+        path=dest/name
+        st=path.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_size==size,'RECOVERY_EXTRACT_SIZE / '+repr(name))
+        with path.open('rb') as f:
+            require(rff_sha(f)==checksum,'RECOVERY_EXTRACT_HASH / '+repr(name))
+        count+=1
+    print('RECOVERY / SHA256 VERIFIED /',count,flush=True)
+    return count
+
+
 def rff_verify(source, archive_copy, work, key):
     # Decode and inspect the tar stream without a second full on-disk copy.
     import tarfile
     import threading
     rff_dependencies()
-    result=[]; failure=[]
+    result=[]; failure=[];counts=[0,0,0]
+    index_path=work/'source-hashes'
     process=subprocess.Popen(['zstd','-q','-d','--memory=16MB','-c'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
     def inspect_tar():
         try:
-            with process.stdout, tarfile.open(fileobj=process.stdout,mode='r|') as tar:
+            with process.stdout, tarfile.open(fileobj=process.stdout,mode='r|') as tar, contextlib.ExitStack() as stack:
+                index=stack.enter_context(index_path.open('rb')) if index_path.is_file() else None
                 marker=tar.next()
                 require(marker is not None and marker.name==MARKER and marker.isfile() and marker.size<=65536,'RFF_NOT_SERVER_SNAPSHOT')
                 raw=tar.extractfile(marker).read(65537)
@@ -1740,6 +1799,10 @@ def rff_verify(source, archive_copy, work, key):
                     parts=member.name.split('/')
                     tar.members.clear()
                     require(parts[0]=='payload' and len(parts)>1 and all(x not in ('','.','..') for x in parts),'RFF_PAYLOAD_PATH_INVALID')
+                    if index:check_capture_member(tar,member,index,counts)
+                if index:
+                    require(not index.read(1),'RFF_SCAN_CHECKSUM_INCOMPLETE')
+                    print('RFF SHA256 / MATCH %d / CHANGED %d / LARGE SPARSE %d'%tuple(counts),flush=True)
                 # tarfile stops at the zero terminator; drain to physical EOF so
                 # the Zstd process and authenticated record stream must finish.
                 while process.stdout.read(65536): pass
@@ -1760,11 +1823,12 @@ def rff_verify(source, archive_copy, work, key):
     try:
         with process.stdin:
             fmt=decode(RFFCopyReader(source,archive_copy),process.stdin,key)
-        worker.join(); require(process.wait()==0,'RFF_ZSTD_INVALID')
+        worker.join(); rc=process.wait()
         if failure and isinstance(failure[0],RFFError) and str(failure[0]).startswith('RFF_SCAN_'):raise failure[0]
+        require(rc==0,'RFF_ZSTD_INVALID')
         if failure: raise RFFError('RFF_TAR_INVALID') from failure[0]
         require(len(result)==1,'RFF_TAR_INVALID')
-        return {'format':fmt,'snapshot':result[0]}
+        return {'format':fmt,'snapshot':result[0],'live_changes':counts[1],'sparse_excluded':counts[2]}
     finally:
         rff_stop(process); worker.join()
 
@@ -2059,7 +2123,7 @@ def recovery_stream(path, key, consume, phase):
             worker.join()
 
 
-def recovery_scan(stream):
+def recovery_scan(stream,index=None):
     import tarfile
     # The backup uses GNU tar PAX. Inspect every member before starting extraction.
     # Absolute symlinks are legitimate OS content; nothing may be stored beneath
@@ -2115,9 +2179,18 @@ def recovery_scan(stream):
                 match=capture.fullmatch(m.name)
                 if match:
                     require(m.isreg() and m.size<=32*1024*1024,'RECOVERY_INVENTORY_INVALID')
-                    data=json.loads(tar.extractfile(m).read(m.size),object_pairs_hook=unique_pairs)
+                    raw_inventory=tar.extractfile(m).read(m.size)
+                    data=json.loads(raw_inventory,object_pairs_hook=unique_pairs)
                     require(isinstance(data,dict),'RECOVERY_INVENTORY_INVALID')
                     (manifests if match[1]=='manifest' else inventories)[m.name.rsplit('/',1)[0]]=data
+                if index is not None and m.isreg():
+                    if m.sparse and m.size>1024**3 and stored<m.size//2:
+                        print('WARNING / LARGE SPARSE FILE / HASH OMITTED /',repr(m.name),flush=True)
+                    else:
+                        if match:checksum=hashlib.sha256(raw_inventory).hexdigest()
+                        else:
+                            with tar.extractfile(m) as f:checksum=rff_sha(f)
+                        index.write(json.dumps([m.name[8:],m.size,checksum])+'\n')
             except (RFFError,ValueError,TypeError,tarfile.TarError) as exc:
                 raise RFFError(str(exc)+' / member='+repr(m.name[:1024])) from exc
         # Accept exactly one full capture manifest and its associated inventory.
@@ -2161,11 +2234,17 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
                 progress.begin('recovery-hash',total_bytes=meta['bytes'],bytes_done=0)
                 require(file_digest(path,progress=progress)==(meta['bytes'],meta['sha256']),'RECOVERY_ARCHIVE_HASH_MISMATCH')
             print('PHASE: RECOVERY INSPECT',flush=True)
-            plan,fmt=recovery_stream(path,key,recovery_scan,'recovery-inspect')
+            integrity=work/'extraction-hashes'
+            with integrity.open('x',encoding='ascii') as index:
+                plan,fmt=recovery_stream(path,key,lambda stream:recovery_scan(stream,index if extract else None),'recovery-inspect')
             require(plan['snapshot']==meta['snapshot'],'RECOVERY_CATALOG_MISMATCH')
             print('RECOVERY DEVICE NODES / '+json.dumps(plan['device_nodes'],sort_keys=True),flush=True)
             target=recovery_os(Path('/etc/os-release').read_text())
             same_os=all(plan['source_os'].get(k)==target.get(k) for k in ('ID','VERSION_ID'))
+            plan['integrity_notes']=[]
+            for field in ('live_changes','sparse_excluded'):
+                count=meta.get(field,0)
+                if type(count)==int and count>0:plan['integrity_notes'].append('RFF / '+field+' / '+str(count))
             plan.update(archive=ident,storage=storage,archive_sha256=meta['sha256'],format=fmt,target_os=target,os_compatible=same_os,live_apply=False,stage=None)
             # Logical file bytes and a per-entry allocation allowance. Actual
             # available space is also reported; no decompressed tar spool is used.
@@ -2181,6 +2260,9 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
                     return True
                 ok,extracted_fmt=recovery_stream(path,key,unpack,'recovery-extract')
                 require(ok and extracted_fmt==fmt,'RECOVERY_EXTRACT_FAILED')
+                with integrity.open(encoding='ascii') as index:
+                    plan['verified_files']=verify_stage_hashes(dest,index)
+                integrity.unlink()
                 materialize_sqlite(dest,plan['manifest_path'])
                 plan['stage']=str(dest)
                 if path.parent==work:path.unlink()
@@ -2239,7 +2321,7 @@ def deploy_stage(e, ident):
     capture=json.loads(deploy_read(root,'/'+manifest))
     need(isinstance(inventory,dict) and isinstance(capture,dict) and isinstance(capture.get('databases',[]),list),'DEPLOY_INVENTORY_INVALID')
     inventory['_deploy_capture']={'base':'/'+manifest.rsplit('/',1)[0],'databases':capture.get('databases',[])}
-    inventory['_capture_warnings']=capture.get('capture_warnings',[])
+    inventory['_capture_warnings']=meta.get('integrity_notes',[])+capture.get('capture_warnings',[])
     return root,meta,inventory
 
 
@@ -3764,6 +3846,84 @@ def awg_loaded():
     return any(Path('/sys/module',n).is_dir() for n in ('amneziawg','awg'))
 
 
+def dkms_tree_hash(folder):
+    # No symlink traversal, devices, or foreign-owned build inputs.
+    h=hashlib.sha256();size=0
+    need(folder.is_dir() and not folder.is_symlink(),'DEPLOY_DKMS_SOURCE_MISSING')
+    for f in sorted(folder.rglob('*')):
+        st=f.lstat()
+        need(st.st_uid==os.geteuid() and not st.st_mode&0o6022 and
+             (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)),'DEPLOY_DKMS_SOURCE_INVALID')
+        h.update(os.fsencode(str(f.relative_to(folder)))+b'\0'+str(st.st_mode).encode()+b'\0')
+        if stat.S_ISREG(st.st_mode):
+            size+=st.st_size
+            need(size<=256*1024*1024,'DEPLOY_DKMS_SOURCE_INVALID')
+            h.update(file_digest(f)[1].encode())
+    need((folder/'dkms.conf').is_file() and ((folder/'Makefile').is_file() or (folder/'src/Makefile').is_file()),'DEPLOY_DKMS_SOURCE_INCOMPLETE')
+    return h.hexdigest()
+
+
+def archived_awg(root,inventory):
+    # Use the source kernel's installed version, never sort Git hashes by date.
+    src=deploy_inside(root,'/usr/src')
+    versions={f.name[len("amneziawg-"):]:f for f in src.glob('amneziawg-*') if re.fullmatch(r'amneziawg-[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,80}',f.name)}
+    if not versions:return None
+    target=recovery_os(Path('/etc/os-release').read_text())
+    source=recovery_os(inventory.get('os_release',''))
+    need(source['ID']==target['ID'] and inventory.get('machine',os.uname().machine)==os.uname().machine,'DEPLOY_DKMS_PLATFORM_MISMATCH')
+    kernel=inventory.get('kernel')
+    dkms=inventory.get('commands',{}).get('dkms',{})
+    known=set()
+    for line in (dkms.get('output') or '').splitlines():
+        m=re.match(r'^amneziawg(?:/|,\s*)([^,]+),\s*([^,]+),\s*[^:]+:\s*installed(?:\s|$)',line)
+        if m and m[2]==kernel:known.add(m[1])
+    if not known and len(versions)==1:known=set(versions)
+    need(len(known)==1,'DEPLOY_DKMS_VERSION_AMBIGUOUS')
+    version=next(iter(known))
+    need(version in versions,'DEPLOY_DKMS_SOURCE_MISSING')
+    return dict(version=version,sha256=dkms_tree_hash(versions[version]),kernel=os.uname().release)
+
+
+def build_archived_awg(root,inventory,recipe,call,target=Path('/')):
+    need(recipe and recipe==archived_awg(root,inventory),'DEPLOY_DKMS_SOURCE_CHANGED')
+    version=recipe['version'];kernel=recipe['kernel']
+    source=deploy_inside(root,'/usr/src/amneziawg-'+version)
+    parent=deploy_inside(target,'/usr/src')
+    env_safe_config_dir(parent)
+    dst=parent/source.name
+    if not (target/'lib/modules'/kernel/'build/Makefile').is_file():
+        need(re.fullmatch(r'[0-9][a-z0-9.+-]+',kernel),'DEPLOY_DKMS_KERNEL_INVALID')
+        headers='linux-headers-'+kernel
+        call(['apt-get','update'],timeout=600)
+        preview=call([*APT_RECOVERY_FLAGS,'-s','install',headers],capture=True,timeout=180)
+        for line in preview.splitlines():
+            if line.startswith('Inst '):
+                pkg=line.split()[1].partition(':')[0]
+                need(' [' not in line and (not protected_package(pkg) or pkg.startswith('linux-headers-')),'DEPLOY_DKMS_HEADERS_CONFLICT')
+            need(not line.startswith('Remv '),'DEPLOY_DKMS_HEADERS_CONFLICT')
+        call([*APT_RECOVERY_FLAGS,'-y','install',headers],timeout=1800)
+        need((target/'lib/modules'/kernel/'build/Makefile').is_file(),'DEPLOY_DKMS_HEADERS_MISSING')
+    if not shutil.which('dkms') or not shutil.which('make') or not shutil.which('gcc'):
+        env_apt_apply(['dkms','build-essential'],call)
+    if not deploy_exists(dst):
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            stage=Path(tmp)/'source'
+            shutil.copytree(source,stage,symlinks=True)
+            need(dkms_tree_hash(stage)==recipe['sha256'],'DEPLOY_DKMS_SOURCE_CHANGED')
+            deploy_rename_new(stage,dst)
+    need(dkms_tree_hash(dst)==recipe['sha256'],'DEPLOY_DKMS_SOURCE_CONFLICT')
+    print('DKMS / amneziawg /',version,'/ target kernel',kernel,flush=True)
+    spec=['-m','amneziawg','-v',version]
+    link=target/'var/lib/dkms/amneziawg'/version/'source'
+    if deploy_exists(link):
+        need(link.is_symlink() and link.resolve()==dst,'DEPLOY_DKMS_SOURCE_CONFLICT')
+    else:call(['dkms','add',*spec],timeout=120)
+    call(['dkms','install',*spec,'-k',kernel],timeout=1800)
+    call(['depmod','-a',kernel],timeout=120)
+    call(['modprobe','amneziawg'],timeout=45)
+    need(awg_loaded(),'DEPLOY_AWG_MODULE_REQUIRED')
+
+
 def awg_action(call=deploy_command):
     if awg_loaded():return 'loaded'
     for name in ('amneziawg','awg'):
@@ -3911,6 +4071,11 @@ def env_standalone_items(root,inventory,data_items,completed):
                 item['bind_paths']=[m['Source'] for m in points.values() if isinstance(m,dict) and m.get('Type')=='bind' and isinstance(m.get('Source'),str)]
             if name.startswith('amnezia-awg') and source_mode in ('default','bridge') and any(isinstance(c,str) and c.upper().removeprefix('CAP_')=='SYS_MODULE' for c in source_host.get('CapAdd') or []):
                 action=awg_action()
+                if not action:
+                    recipe=archived_awg(root,inventory)
+                    if recipe:
+                        action='archive-dkms'
+                        item['dkms_recipe']=recipe
                 need(action,'DEPLOY_AWG_MODULE_REQUIRED')
                 item.update(awg_action=action,default_select=False,network_review=True)
             body,_,_,volumes,depends=env_container_spec(root,matches[0],name,inventory,data_items,planned=bool(item.get('awg_action')))
@@ -3958,7 +4123,11 @@ def env_docker_create(name,body):
 
 def env_container_restore(root,item,inventory,roots,target,call=deploy_command,create=env_docker_create):
     name=item['name'];ident=item['source_id']
-    if item.get('awg_action'):prepare_awg(item['awg_action'],call)
+    if item.get('awg_action')=='archive-dkms':
+        if not awg_loaded():
+            try:build_archived_awg(root,inventory,item.get('dkms_recipe'),call,target)
+            except (OSError,Failure,ValueError) as exc:raise Failure('DEPLOY_AWG_SETUP_FAILED / '+str(exc)) from None
+    elif item.get('awg_action'):prepare_awg(item['awg_action'],call)
     def docker(*args,**kwargs):return call(['docker','--host','unix:///var/run/docker.sock',*args],**kwargs)
     data_items=[{'kind':'data','name':'/'+str(x.relative_to(target)),'id':'restored','state':'restored'} for x in roots]
     body,image,image_id,volumes,_=env_container_spec(root,ident,name,inventory,data_items)
@@ -5094,7 +5263,7 @@ def direct_pack(plan,work,output,compression,key,progress=None):
     names=work/'names'
     entries=0
     if progress:progress.begin('scan',entries=0)
-    with names.open('wb') as out:
+    with names.open('wb') as out,(work/'source-hashes').open('x',encoding='ascii') as hashes:
         def add(p):out.write(os.fsencode(rel(p))+b'\0')
         add(marker)
         if Path('/') not in roots:add(empty)
@@ -5103,7 +5272,7 @@ def direct_pack(plan,work,output,compression,key,progress=None):
             # lift only that generic mount-tree exclusion for that source.
             effective=[x for x in excludes if not (root in local_mounts and x in (Path('/mnt'),Path('/media')) and within(root,x))]
             for path in direct_walk(root,effective,(roots|boundaries)-{root}):
-                add(path);entries+=1
+                add(path);capture_hash(path,hashes);entries+=1
                 if progress:progress.report(entries=entries)
     if progress:
         progress.report(force=True,entries=entries)
@@ -5131,10 +5300,13 @@ def direct_backup(e,t,plan,queued_key=None):
             reader=RFFProgressReader(src,progress);verified=rff_verify(reader,sink,work,key)
             progress.report(force=True,bytes_done=reader.size)
         require(verified['snapshot']==meta,'RFF_CAPTURE_VERIFY_FAILED')
+        changes=verified.get('live_changes',0)+verified.get('sparse_excluded',0)
+        if changes:print('WARNING / CAPTURE / FILES WITHOUT STABLE HASH /',changes,flush=True)
         details={'snapshot':meta,'format':{'version':2,'profile':compression,'encrypted':key is not None,'compressed_bytes':total},'task_identity':t['identity'],'task_id':t['id'],'created_epoch':time.time()}
+        details.update(live_changes=verified.get('live_changes',0),sparse_excluded=verified.get('sparse_excluded',0))
         result=rff_commit(catalog,work,details,writer,storage,remote=remote,progress=progress)
         # Only after archive verification AND storage commit can rotation run.
-        progress.begin('rotate',archive_size=writer.size)
+        progress.begin('rotate',archive_size=writer.size,integrity_warnings=changes)
         if plan.get('capture_warnings'):
             print('WARNING: PREVIOUS BACKUPS RETAINED / DATABASE CAPTURE INCOMPLETE',flush=True)
             progress.report(force=True,rotation_warnings=plan['capture_warnings'])
