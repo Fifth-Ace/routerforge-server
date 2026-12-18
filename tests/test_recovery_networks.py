@@ -16,6 +16,56 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_native_cli_and_home_link(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/'src';target=root.parent/'dst'
+            for base in (root,target):
+                (base/'usr/local/bin').mkdir(parents=True)
+                (base/'root/App').mkdir(parents=True)
+                menu=base/'root/App/menu.sh';menu.write_text('#!/bin/sh\n');menu.chmod(0o755)
+            (root/'usr/local/bin/menu').symlink_to('/root/App/menu.sh')
+            exe=root/'usr/local/bin/tool'
+            with open('/proc/self/exe','rb') as f:header=f.read(64)
+            with exe.open('wb') as f:f.write(header);f.truncate(10799474)
+            exe.chmod(0o755)
+            rows=b.cli_items(root,target,[],[],{'tool','menu'})
+            self.assertEqual(len(rows),2)
+            for x in rows:b.cli_copy(root,x,target)
+            self.assertEqual(b.cli_digest(target/'usr/local/bin/tool'),b.cli_digest(exe))
+            self.assertEqual(os.readlink(target/'usr/local/bin/menu'),'/root/App/menu.sh')
+            exe.write_bytes(header[:18]+bytes(2)+header[20:])
+            with self.assertRaisesRegex(b.Failure,'ARCH_MISMATCH'):b.cli_digest(exe)
+
+    def test_boot_links_resume_active(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/'src';target=root.parent/'dst'
+            name='antiscan-ipset-restore.service';base='etc/systemd/system'
+            for p in (root,target):
+                folder=p/base;folder.mkdir(parents=True)
+                (folder/name).write_text('[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\nRequiredBy=netfilter-persistent.service\n')
+            for d in ('multi-user.target.wants','netfilter-persistent.service.requires'):
+                folder=root/base/d;folder.mkdir();(folder/name).symlink_to('/'+base+'/'+name)
+            done={b.deploy_item_id('unit-activate',name)}
+            def plan():return b.env_unit_activation_items(root,target,{},[dict(id='x',name=name,files=[name],state='restored')],done)[0]
+            item=plan();self.assertEqual(item['state'],'ready');self.assertEqual(len(item['boot_links']),2)
+            def call(a,**kw):
+                self.assertNotIn(a[1],('start','stop','disable'))
+                if a[1]=='is-enabled':return 'enabled'
+                if 'UnitFileState' in str(a):return 'disabled'
+                if 'SubState' in str(a):return 'success\nactive\noneshot'
+                return 'active'
+            b.env_unit_activate(root,item,target,call)
+            self.assertEqual(plan()['state'],'restored')
+
+    def test_timer_failed_worker(self):
+        t=dict(name='/etc/systemd/system/demo.timer',kind='schedule',timer=True,service='demo.service',id='x')
+        r=dict(items=[dict(id='x',enabled=True,state='success')]);bad={}
+        b.final_health([t],r,bad,lambda a,**kw:'active' if a[-1]=='demo.timer' else 'loaded\nfailed\nexit-code')
+        self.assertIn('demo.service',r['items'][0]['error'])
+        self.assertIn('x',bad)
+
     def test_service_after_cli_and_resume(self):
         import tempfile
         with tempfile.TemporaryDirectory() as temp:

@@ -2279,7 +2279,7 @@ def deploy_completed(e,stage):
     for row in runs(e):
         if row.get('operation')=='recovery-deploy' and row.get('snapshot')==stage and row.get('state') in TERMINAL:
             for item in row.get('deployment',{}).get('items',[]):
-                if item.get('state')=='success':result.add(item.get('id'))
+                if item.get('state')=='success' or (item.get('timer') and item.get('schedule_installed') and str(item.get('error','')).startswith('DEPLOY_TIMER_SERVICE_FAILED / ')):result.add(item.get('id'))
     return result
 
 
@@ -2376,7 +2376,10 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
     recovery_timers(root,target,items,completed,omitted)
     extras=[x for x in extras if not any(r['name']==x['name'] for r in items)]
     extras.sort(key=lambda x:(x['name'].startswith('/root/'),x['name']))
-    launchers=extras+cli_items(root,target,items+extras,omitted,commands,owned)
+    commands_to_restore=cli_items(root,target,items+extras,omitted,commands,owned)
+    # Copy standalone dependencies before their links, then unrelated loose files.
+    required={dep for x in commands_to_restore for dep in x.get('depends',[])}
+    launchers=[x for x in extras if x['id'] in required]+commands_to_restore+[x for x in extras if x['id'] not in required]
     room=max(0,DEPLOY_PATH_LIMIT-len(items))
     if len(launchers)>room:omitted.insert(0,'Files / CLI: '+str(len(launchers)-room)+' pending next pass')
     items.extend(launchers[:room])
@@ -2390,10 +2393,10 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
             refs.update(re.findall(r'/(?:opt|etc|usr/local/bin|usr/local/sbin)/[A-Za-z0-9._-]+',unit))
             for path in sorted(refs):
                 if not path.startswith(('/usr/local/bin/','/usr/local/sbin/')):continue
-                try:refs.update(re.findall(r'/(?:opt|etc)/[A-Za-z0-9._-]+',deploy_read(root,path,262144)))
+                try:refs.update(re.findall(r'/(?:opt|etc|usr/local/bin|usr/local/sbin)/[A-Za-z0-9._-]+',deploy_read(root,path,262144)))
                 except (Failure,OSError,UnicodeError):pass
         except (Failure,OSError,UnicodeError):pass
-        service['depends']=sorted(set(service.get('depends',[]))|{f['id'] for f in items if f.get('standalone_file') and (f['name'] in refs or f['name']=='/etc/'+stem+'.conf')})
+        service['depends']=sorted(set(service.get('depends',[]))|{f['id'] for f in items if (f.get('standalone_file') or f.get('cli_source')) and (f['name'] in refs or f['name']=='/etc/'+stem+'.conf')})
     need(len(items)<=DEPLOY_PATH_LIMIT,'DEPLOY_TOO_MANY_ITEMS')
     # A data migration never silently claims the old system or native services
     # have been restored. Do not expose package environment or Docker secrets.
@@ -2606,11 +2609,17 @@ def application_roots(root,items,commands,owned):
 
 def cli_digest(path):
     st=path.lstat()
-    need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode&0o100 and not st.st_mode&0o7022 and 0<st.st_size<=8*1024*1024,'DEPLOY_CLI_UNSAFE')
+    need(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode&0o100 and not st.st_mode&0o7022 and 0<st.st_size<=512*1024*1024,'DEPLOY_CLI_UNSAFE')
     with path.open('rb') as f:
-        need(f.read(2)==b'#!','DEPLOY_CLI_NOT_SCRIPT')
-        f.seek(0)
-        return hashlib.sha256(f.read()).hexdigest()
+        header=f.read(64)
+        if not header.startswith(b'#!'):
+            need(header.startswith(b'\x7fELF') and len(header)==64,'DEPLOY_CLI_NOT_SCRIPT')
+            with open('/proc/self/exe','rb') as native:host=native.read(20)
+            need(header[4:7]==host[4:7] and header[18:20]==host[18:20] and
+                 int.from_bytes(header[16:18],sys.byteorder) in (2,3),'DEPLOY_CLI_ARCH_MISMATCH')
+        digest=hashlib.sha256(header)
+        for chunk in iter(lambda:f.read(1024*1024),b''):digest.update(chunk)
+        return digest.hexdigest()
 
 
 def cli_items(root,target,items,notes,commands=(),owned=()):
@@ -2633,8 +2642,10 @@ def cli_items(root,target,items,notes,commands=(),owned=()):
                 bases=tuple('/'+p+'/'+a+'/' for a in apps for p in ('opt','usr/local','etc','var/lib','srv'))
                 sibling=resolved.rsplit('/',1)[0] in CLI_DIRS and src.name in {a+ext for a in apps for ext in ('','.sh')}
                 linked=next((x for x in items if x.get('standalone_file') and x['name']==resolved),None)
-                tracked=any(x['kind'] in ('data','merge') and x['name'].startswith(('/opt/','/srv/','/usr/local/')) and resolved.startswith(x['name']+'/') for x in items)
-                need(resolved.startswith(bases) or sibling or tracked or linked,'DEPLOY_CLI_UNRELATED')
+                tracked=any(x['kind'] in ('data','merge') and x['name'].startswith(('/opt/','/srv/','/usr/local/','/root/')) and resolved.startswith(x['name']+'/') for x in items)
+                home=Path(resolved).parts
+                local_tree=len(home)>=4 and home[1]=='root' and DEPLOY_NAME.fullmatch(home[2]) and name.startswith('/usr/local/')
+                need(resolved.startswith(bases) or sibling or tracked or linked or local_tree,'DEPLOY_CLI_UNRELATED')
                 dst=deploy_inside(target,resolved)
                 if deploy_exists(dst):need(cli_digest(dst)==digest,'DEPLOY_CLI_TARGET_DIFFERS')
                 else:
@@ -2869,6 +2880,11 @@ def restore_timer(root,item,target,call):
     return dict(schedule_installed=True,timer=True,enabled=item['enabled'],execution_verified=False)
 
 
+def check_timer_worker(service,call):
+    status=call(['systemctl','show','--property=LoadState,ActiveState,Result','--value',service],capture=True,timeout=20).splitlines()
+    need('loaded' in status and 'failed' not in status and 'success' in status,'DEPLOY_TIMER_SERVICE_FAILED / '+service)
+
+
 def final_health(chosen,report,incomplete,call):
     rows={x['id']:x for x in report['items']}
     for item in chosen:
@@ -2884,6 +2900,10 @@ def final_health(chosen,report,incomplete,call):
                 state=call(['systemctl','show','--property=ActiveState,Result,Type','--value',unit],capture=True,timeout=20).splitlines()
                 need('active' in state or 'oneshot' in state and 'success' in state and 'inactive' in state,'DEPLOY_SERVICE_HEALTH_FAILED')
             else:continue
+            if item.get('timer') and item.get('service'):
+                service=item['service']
+                check_timer_worker(service,call)
+                print('TIMER /',service,'no current failure detected',flush=True)
             row['health_verified']=True
             print('VERIFY /',name,'OK',flush=True)
         except Failure as exc:
@@ -2967,9 +2987,20 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     progress.begin('deploy-verify')
     need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
     final_health(chosen,report,incomplete,call)
+    for timer in plan['items']:
+        if timer.get('timer') and timer.get('enabled') and timer['state']=='restored':
+            try:check_timer_worker(timer['service'],call)
+            except Failure as exc:
+                report.setdefault('prior_timer_warnings',[]).append(timer['service'])
+                print('WARNING /',timer['service'],str(exc)[:160],flush=True)
     report['control_services_verified']=control;report['selected_items_verified']=len(chosen)-len(incomplete);persist()
     if incomplete:raise Failure('DEPLOY_PARTIAL / '+str(len(chosen)-len(incomplete))+'/'+str(len(chosen))+' / '+', '.join(incomplete.values())[:300])
     progress.report(force=True,entries=len(chosen))
+    for x in plan['items']:
+        if x['state']!='restored' and x['id'] not in data['deploy_items']:
+            print('SKIPPED /',x['kind'],x['name'],x['state'],flush=True)
+    for reason in plan['not_migrated']:
+        if reason.startswith(('CLI: ','Timer: ','systemd: ','Files / CLI: ')):print('SKIPPED /',reason,flush=True)
     print('PHASE: ENVIRONMENT SELECTION COMPLETE / TARGET OS PRESERVED',flush=True)
 
 # W4.15: application inventory and logical restore. Target OS stays installed.
@@ -4604,6 +4635,21 @@ def env_ipset_input(root,target,texts,apply=False):
     except (Failure,OSError):return 'IPSET_INPUT_INVALID'
 
 
+def boot_links(base,name,texts):
+    # Only reproduce install relationships that existed on the source.
+    folder=deploy_inside(base,'/etc/systemd/system')
+    links=set()
+    for key,value in re.findall(r'^[ \t]*(WantedBy|RequiredBy)[ \t]*=[ \t]*([^\n]*)','\n'.join(texts),re.M):
+        for unit in value.split():
+            if not re.fullmatch(r'[A-Za-z0-9_.@-]+[.](service|target)',unit) or ENV_CONTROL_UNIT.match(unit):continue
+            directory=unit+('.wants' if key=='WantedBy' else '.requires')
+            parent=deploy_inside(base,'/etc/systemd/system/'+directory)
+            link=parent/name
+            if link.is_symlink() and os.readlink(link) in ('../'+name,'/etc/systemd/system/'+name):
+                links.add(directory)
+    return sorted(links)
+
+
 def env_unit_activation_items(root,target,inventory,definitions,completed):
     # Activation is deliberately an explicit selection. It is not safe to run
     # arbitrary old root scripts automatically as part of default environment
@@ -4613,10 +4659,12 @@ def env_unit_activation_items(root,target,inventory,definitions,completed):
     result=[]
     for row in definitions:
         name=row['name']
-        if row['state'] not in ('ready','restored') or name not in enabled:continue
+        if row['state'] not in ('ready','restored'):continue
         ident=deploy_item_id('unit-activate',name);state='ready'
         try:
             texts=[deploy_read(root,'/etc/systemd/system/'+rel,64*1024) for rel in row['files']]
+            links=boot_links(root,name,texts)
+            if name not in enabled and not links:continue
             # Refuse directives that could directly stop unrelated target units,
             # create aliases, load arbitrary additional unit files or change the
             # execution root. Normal Requires/Wants/After dependencies remain.
@@ -4629,10 +4677,10 @@ def env_unit_activation_items(root,target,inventory,definitions,completed):
             if review:state='UNIT_ACTIVATION_REVIEW_REQUIRED'
             network=False
             if re.search(r'(?:firewall|ipset|iptables|nftables|netplan|netfilter|antiscan|zapret)',name,re.I) or any(re.search(r'\b(?:iptables|ipset|nft|ufw|firewall-cmd|netplan|wg-quick)\b',x) for x in texts):network=True
-            if ident in completed and row['state']=='restored':state='restored'
+            if ident in completed and row['state']=='restored' and set(links)<=set(boot_links(target,name,texts)):state='restored'
             config=env_ipset_input(root,target,texts) if state=='ready' else ''
             if config.startswith('IPSET_'):state=config
-            result.append({'id':ident,'kind':'unit-activate',**({'ipset_input':config} if config else {}),'network_review':network,'start_only':start_only,'review_directives':review,'name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
+            result.append({'id':ident,'kind':'unit-activate',**({'ipset_input':config} if config else {}),'network_review':network,'start_only':start_only and not links,'boot_links':links,'review_directives':review,'name':name,'state':state,'depends':sorted(set([row['id'],*row.get('depends',[])])),'default_select':False,'files':row['files']})
         except (Failure,OSError,ValueError):continue
     return result
 
@@ -4645,17 +4693,23 @@ def env_unit_activate(root,item,target,call=deploy_command):
         need(src.is_file() and dst.is_file() and env_config_same(src,dst),'DEPLOY_UNIT_DEFINITION_CHANGED')
     call(['systemd-analyze','verify',str(parent/name)],timeout=90)
     env_nginx_health(target);control=deploy_control_state(call)
-    if item.get('network_review'):
+    links=item.get('boot_links',[])
+    active=False
+    if links or item.get('network_review'):
         prior=call(['systemctl','show','--property=ActiveState','--value',name],capture=True,timeout=20).strip()
-        need(prior in ('inactive','failed'),'DEPLOY_UNIT_ALREADY_ACTIVE')
+        active=bool(links and prior=='active')
+        need(active or prior in ('inactive','failed'),'DEPLOY_UNIT_ALREADY_ACTIVE')
         enabled=call(['systemctl','show','--property=UnitFileState','--value',name],capture=True,timeout=20).strip()
         need(enabled in ('disabled','enabled'),'DEPLOY_UNIT_ENABLE_STATE')
     texts=[deploy_read(root,'/etc/systemd/system/'+rel,64*1024) for rel in item['files']]
+    if links:need(links==boot_links(root,name,texts),'DEPLOY_UNIT_DEFINITION_CHANGED')
     config=env_ipset_input(root,target,texts,apply=True)
     need(not config.startswith('IPSET_'),'DEPLOY_UNIT_START_FAILED / '+name+' / '+config)
     if config:print('IPSET / /etc/ipset.conf /',config,flush=True)
+    created=[]
     try:
-        try:call(['systemctl','start',name],timeout=120)
+        try:
+            if not active:call(['systemctl','start',name],timeout=120)
         except Failure as exc:
             if not str(exc).startswith('DEPLOY_COMMAND_FAILED / systemctl / rc='):raise
             detail=[]
@@ -4668,14 +4722,30 @@ def env_unit_activate(root,item,target,call=deploy_command):
         # systemctl show property order is not guaranteed. A successful
         # oneshot can be inactive by design, other services must be active.
         need('success' in status and ('active' in status or 'oneshot' in status and 'inactive' in status),'DEPLOY_UNIT_NOT_ACTIVE')
-        if not item.get('start_only'):call(['systemctl','enable',name],timeout=60)
+        if links:
+            for directory in links:
+                if directory in boot_links(target,name,texts):continue
+                parent_dir=deploy_inside(target,'/etc/systemd/system/'+directory)
+                parent_dir.mkdir(mode=0o755,exist_ok=True)
+                env_safe_config_dir(parent_dir)
+                link=parent_dir/name
+                need(not deploy_exists(link),'DEPLOY_UNIT_ENABLE_VERIFY_FAILED')
+                link.symlink_to('/etc/systemd/system/'+name);created.append(link)
+            if created:call(['systemctl','daemon-reload'],timeout=30)
+            need(set(links)<=set(boot_links(target,name,texts)),'DEPLOY_UNIT_ENABLE_VERIFY_FAILED')
+        elif not item.get('start_only'):call(['systemctl','enable',name],timeout=60)
         if not item.get('start_only'):need(call(['systemctl','is-enabled',name],capture=True,timeout=20).strip()=='enabled','DEPLOY_UNIT_ENABLE_VERIFY_FAILED')
         need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST');env_nginx_health(target)
     except Exception:
-        try:call(['systemctl','stop',name],timeout=60)
+        for link in created:link.unlink(missing_ok=True)
+        if created:
+            try:call(['systemctl','daemon-reload'],timeout=30)
+            except Failure:pass
+        try:
+            if not active:call(['systemctl','stop',name],timeout=60)
         except Failure:pass
         try:
-            if not item.get('start_only') and (not item.get('network_review') or enabled!='enabled'):call(['systemctl','disable',name],timeout=60)
+            if not links and not item.get('start_only') and (not item.get('network_review') or enabled!='enabled'):call(['systemctl','disable',name],timeout=60)
         except Failure:pass
         raise
     return {'active':'active' in status,'enabled':not item.get('start_only'),'activation_pending':False}
