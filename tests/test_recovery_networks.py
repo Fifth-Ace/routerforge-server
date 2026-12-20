@@ -16,6 +16,72 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_timer_retry_latest_failure(self):
+        from unittest.mock import patch
+        def row(state):
+            item=dict(id='timer',timer=True,schedule_installed=True,state=state,error='DEPLOY_TIMER_SERVICE_FAILED / demo.service')
+            return dict(operation='recovery-deploy',snapshot='stage',state='success',deployment=dict(items=[item]))
+        with patch.object(b,'runs',return_value=[row('failed'),row('success')]):
+            self.assertNotIn('timer',b.deploy_completed(None,'stage'))
+        with patch.object(b,'runs',return_value=[row('success'),row('failed')]):
+            self.assertIn('timer',b.deploy_completed(None,'stage'))
+
+    def test_schedule_created_after_plan(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();target=root/'target'
+            name='/etc/cron.d/atop'
+            for folder in (root,target):(folder/'etc/cron.d').mkdir(parents=True)
+            src=root/name[1:];dst=target/name[1:]
+            src.write_bytes(b'0 * * * * root /bin/true\n')
+            item=b.env_cron_items(root,target,set(),[])[0][0]
+            dst.write_bytes(b'# packaged\n'+src.read_bytes())
+            self.assertTrue(b.env_cron_restore(root,item,target)['reused'])
+            self.assertEqual(b.env_cron_items(root,target,set(),[])[0][0]['state'],'restored')
+            dst.write_bytes(src.read_bytes()*2)
+            with self.assertRaisesRegex(b.Failure,'TARGET_CHANGED'):b.env_cron_restore(root,item,target)
+
+    def test_timer_created_after_plan(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();target=root/'target'
+            for folder in (root,target):
+                u=folder/'etc/systemd/system';(u/'timers.target.wants').mkdir(parents=True)
+                (u/'demo.service').write_text('[Service]\nExecStart=/bin/true\n')
+                (u/'timers.target.wants/demo.timer').symlink_to('../demo.timer')
+                (u/'demo.timer').write_text('[Timer]\nOnBootSec=1min\n[Install]\nWantedBy=timers.target\n')
+            items=[dict(kind='unit',name='demo.service',state='restored',id='s')]
+            b.recovery_timers(root,target,items,set(),[])
+            item=items[-1];self.assertEqual(item['state'],'ready')
+            calls=[]
+            def run(args,**kw):
+                calls.append(args[1])
+                return {'is-active':'active','is-enabled':'enabled'}.get(args[1])
+            self.assertTrue(b.restore_timer(root,item,target,run)['enabled'])
+            def fail(args,**kw):
+                if args[1]=='enable':raise b.Failure('ENABLE_FAILED')
+                calls.append(args[1])
+            with self.assertRaisesRegex(b.Failure,'ENABLE_FAILED'):b.restore_timer(root,item,target,fail)
+            self.assertNotIn('disable',calls)
+            dst=u/'demo.timer';self.assertTrue(dst.exists())
+            dst.write_text('other')
+            with self.assertRaisesRegex(b.Failure,'TIMER_CHANGED'):b.restore_timer(root,item,target,run)
+
+    def test_dkms_kernel_link(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            for v in ('abc','def'):
+                src=root/('usr/src/amneziawg-'+v);src.mkdir(parents=True)
+                for name in ('Makefile','dkms.conf'):(src/name).write_text('fixture')
+            d=root/'var/lib/dkms/amneziawg';d.mkdir(parents=True)
+            arch=os.uname().machine
+            (d/('kernel-6.8-old-'+arch)).symlink_to('abc/6.8-old/'+arch)
+            inv=dict(os_release=Path('/etc/os-release').read_text(),kernel='6.8-old')
+            self.assertEqual(b.archived_awg(root,inv)['version'],'abc')
+            inv['kernel']='other'
+            with self.assertRaisesRegex(b.Failure,'AMBIGUOUS'):b.archived_awg(root,inv)
+
     def test_capture_diagnostics(self):
         import io
         for a,bcode,msg,expected in [(2,0,b'tar: gone: Cannot stat: No such file or directory\n','Cannot stat'),(1,0,b'tar: file shrank\n','shrank'),(1,0,b'','tar rc=1'),(-13,1,b'','zstd rc=1'),(1,0,b'tar: a: file changed as we read it\ntar: unknown\n','unknown')]:

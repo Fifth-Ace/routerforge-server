@@ -2419,11 +2419,14 @@ def deploy_item_id(kind,name):return hashlib.sha256((kind+'\0'+name).encode()).h
 
 
 def deploy_completed(e,stage):
-    result=set()
+    result=set();seen_timers=set()
     for row in runs(e):
         if row.get('operation')=='recovery-deploy' and row.get('snapshot')==stage and row.get('state') in TERMINAL:
             for item in row.get('deployment',{}).get('items',[]):
-                if item.get('state')=='success' or (item.get('timer') and item.get('schedule_installed') and str(item.get('error','')).startswith('DEPLOY_TIMER_SERVICE_FAILED / ')):result.add(item.get('id'))
+                if item.get("timer"):
+                    if item.get("id") in seen_timers:continue
+                    seen_timers.add(item.get("id"))
+                if item.get('state')=='success':result.add(item.get('id'))
     return result
 
 
@@ -2993,24 +2996,38 @@ def recovery_timers(root,target,items,completed,notes):
             exists=deploy_exists(dest)
             state='ready'
             if exists:
-                state='restored' if env_config_same(src,dest) and ident in completed else 'TARGET_EXISTS'
+                state=('restored' if ident in completed else 'ready') if timer_matches(src,dest) else 'TARGET_EXISTS'
             items.append(dict(kind='schedule',name=base+src.name,id=ident,timer=True,enabled=enabled,service=service,state=state,default_select=False,depends=[services[service]['id']],digest=file_digest(src)[1]))
         except (Failure,OSError,UnicodeError):notes.append('Timer: '+src.name)
+
+
+def timer_matches(src,dst):
+    return (dst.is_file() and not dst.is_symlink() and dst.stat().st_size<=65536
+            and not dst.stat().st_mode & 0o022 and env_config_same(src,dst))
 
 
 def restore_timer(root,item,target,call):
     src=deploy_inside(root,item['name']);dst=deploy_inside(target,item['name'])
     service='/etc/systemd/system/'+item['service']
     need(env_config_same(deploy_inside(root,service),deploy_inside(target,service)),'DEPLOY_TIMER_SERVICE_CHANGED')
-    need(not deploy_exists(dst) and file_digest(src)[1]==item['digest'],'DEPLOY_TIMER_CHANGED')
+    reuse=deploy_exists(dst)
+    need(file_digest(src)[1]==item['digest'] and (not reuse or timer_matches(src,dst)),'DEPLOY_TIMER_CHANGED')
     env_safe_config_dir(dst.parent)
     for base in ('/usr/lib/systemd/system/','/lib/systemd/system/'):
         need(not deploy_exists(target/base[1:]/dst.name),'DEPLOY_TIMER_CONFLICT')
-    need(not deploy_exists(dst.parent/(dst.name+'.d')) and not deploy_exists(dst.parent/'timers.target.wants'/dst.name),'DEPLOY_TIMER_CONFLICT')
-    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
-        f=Path(tmp)/dst.name;shutil.copyfile(src,f);f.chmod(0o644)
-        call(['systemd-analyze','verify',str(f)],timeout=60)
-        deploy_rename_new(f,dst)
+    wants=deploy_inside(target,'/etc/systemd/system/timers.target.wants')
+    link=wants/dst.name
+    need(not deploy_exists(dst.parent/(dst.name+'.d')),'DEPLOY_TIMER_CONFLICT')
+    if deploy_exists(link):
+        need(reuse and item['enabled'] and link.is_symlink() and os.readlink(link) in
+             (item['name'],'../'+dst.name,str(dst)),'DEPLOY_TIMER_CONFLICT')
+    if reuse:
+        call(['systemd-analyze','verify',str(dst)],timeout=60)
+    else:
+        with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+            f=Path(tmp)/dst.name;shutil.copyfile(src,f);f.chmod(0o644)
+            call(['systemd-analyze','verify',str(f)],timeout=60)
+            deploy_rename_new(f,dst)
     try:
         call(['systemctl','daemon-reload'],timeout=30)
         if item['enabled']:
@@ -3018,6 +3035,7 @@ def restore_timer(root,item,target,call):
             need(call(['systemctl','is-active',dst.name],capture=True,timeout=20).strip()=='active','DEPLOY_TIMER_INACTIVE')
             need(call(['systemctl','is-enabled',dst.name],capture=True,timeout=20).strip()=='enabled','DEPLOY_TIMER_DISABLED')
     except Exception:
+        if reuse:raise
         if item['enabled']:
             try:call(['systemctl','disable','--now',dst.name],timeout=30)
             except Failure:pass
@@ -3939,6 +3957,16 @@ def archived_awg(root,inventory):
     for line in (dkms.get('output') or '').splitlines():
         m=re.match(r'^amneziawg(?:/|,\s*)([^,]+),\s*([^,]+),\s*[^:]+:\s*installed(?:\s|$)',line)
         if m and m[2]==kernel:known.add(m[1])
+    arch=inventory.get('machine',os.uname().machine)
+    if kernel and re.fullmatch(r'[A-Za-z0-9._+~-]+',kernel):
+        folder=deploy_inside(root,'/var/lib/dkms/amneziawg')
+        link=folder/('kernel-'+kernel+'-'+arch)
+        if link.is_symlink():
+            raw=os.readlink(link)
+            for version in versions:
+                suffix=version+'/'+kernel+'/'+arch
+                if raw.rstrip('/') in (suffix,'./'+suffix,'/var/lib/dkms/amneziawg/'+suffix):
+                    known.add(version)
     if not known and len(versions)==1:known=set(versions)
     need(len(known)==1,'DEPLOY_DKMS_VERSION_AMBIGUOUS')
     version=next(iter(known))
@@ -4820,7 +4848,7 @@ def env_cron_items(root,target,completed,items):
                 need(bool(re.fullmatch(r'[A-Za-z0-9_-]{1,96}',f.name)),'DEPLOY_CRON_NAME_INVALID')
                 env_cron_source(root,name);dst=deploy_inside(target,name);ident=deploy_item_id('schedule',name);depends=[]
                 state='ready'
-                if deploy_exists(dst):state='restored' if env_config_same(f,dst) or (base.endswith('crontabs') and cron_jobs_match(f,dst)) else 'TARGET_EXISTS'
+                if deploy_exists(dst):state='restored' if cron_jobs_match(f,dst) and not dst.stat().st_mode & 0o022 else 'TARGET_EXISTS'
                 if base.endswith('crontabs') and f.name!='root':
                     if target==Path('/'):
                         import pwd
@@ -4847,8 +4875,10 @@ def install_user_crontab(src,user,call):
 def env_cron_restore(root,item,target,call=deploy_command):
     name=item['name'];need(name.startswith(('/etc/cron.d/','/var/spool/cron/crontabs/')),'DEPLOY_CRON_PATH_INVALID')
     src=env_cron_source(root,name);dst=deploy_inside(target,name)
-    if not item.get('replace_hash'):need(not deploy_exists(dst),'DEPLOY_CRON_TARGET_CHANGED')
     env_safe_config_dir(dst.parent) if name.startswith('/etc/cron.d/') else None
+    if cron_jobs_match(src,dst) and not dst.stat().st_mode & 0o022:
+        return {'schedule_installed':True,'execution_verified':False,'reused':True}
+    if not item.get('replace_hash'):need(not deploy_exists(dst),'DEPLOY_CRON_TARGET_CHANGED')
     if name.startswith('/etc/cron.d/'):
         with tempfile.TemporaryDirectory(prefix='.rfs-cron-',dir=dst.parent) as tmp, env_replace_file(item,dst) as old:
             p=Path(tmp)/'job';shutil.copyfile(src,p);p.chmod(0o644);deploy_rename_new(p,dst)
