@@ -250,6 +250,48 @@ def exists(p):
     return os.path.lexists(p)
 
 
+def mapped_acl(raw, maps):
+    # Linux POSIX ACL xattrs use a LE version header and tag, permissions, ID tuples.
+    import struct
+    require(raw[:4]==b'\x02\0\0\0','Unsupported ACL format')
+    entries = [(tag,perm,maps.get(tag,{}).get(ident,ident))
+               for tag,perm,ident in struct.iter_unpack('<HHI',raw[4:])]
+    entries.sort(key=lambda row:(row[0],row[2]))
+    return raw[:4]+b''.join(struct.pack('<HHI',*row) for row in entries)
+
+
+def restore_acl(src,dst,mapping):
+    if not mapping:
+        return
+    import errno
+    maps = {}
+    for arg in mapping:
+        kind,items = arg.split('=',1)
+        maps[{'--usermap':2,'--groupmap':8}[kind]] = dict(
+            tuple(map(int,pair.split(':'))) for pair in items.split(','))
+
+    def apply(path):
+        if path.is_symlink():
+            return
+        target = dst/path.relative_to(src)
+        for key in ('system.posix_acl_access','system.posix_acl_default'):
+            try:
+                raw = os.getxattr(path,key,follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno in (errno.ENODATA,errno.ENOTSUP):
+                    continue
+                raise
+            updated = mapped_acl(raw,maps)
+            if updated!=raw:
+                os.setxattr(target,key,updated,follow_symlinks=False)
+    apply(src)
+    if src.is_dir() and not src.is_symlink():
+        for base,dirs,files in os.walk(src):
+            dirs[:] = [d for d in dirs if d not in ('.ssh','.gnupg')]
+            for name in dirs+files:
+                apply(Path(base)/name)
+
+
 def copy_tree(src,dst,mapping=(),exact=False):
     require(not dst.is_symlink() and dst.parent.resolve()==dst.parent,str(dst))
     dst.parent.mkdir(parents=True,exist_ok=True)
@@ -263,6 +305,7 @@ def copy_tree(src,dst,mapping=(),exact=False):
         if dst==Path('/usr/local/bin'):
             args.extend(['--exclude=rfs','--exclude=vps-manager'])
     call(*args,'--',str(src)+('/' if directory else ''),str(dst)+('/' if directory else ''))
+    restore_acl(src,dst,mapping)
 
 
 def checkpoint(job,path):
@@ -452,6 +495,7 @@ def worker(ident,operation):
                     argv = [argv[0],*mapping,*argv[1:]]
                 return backup.deploy_command(argv,**kwargs)
             backup.deploy_rsync(staged,path,call=mapped,home=name.startswith('/home/'))
+            restore_acl(staged,path,mapping)
             continue
         copy_tree(staged,path,[] if store else mapping,exact=store or name in (
             '/var/lib/mysql','/var/lib/postgresql','/var/lib/redis','/var/lib/mongodb'))

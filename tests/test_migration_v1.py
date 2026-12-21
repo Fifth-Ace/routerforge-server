@@ -14,6 +14,12 @@ import migration as m
 
 
 class Planner(unittest.TestCase):
+    def test_acl_order_after_id_swap(self):
+        import struct
+        def encode(a,b):
+            return struct.pack('<IHHIHHI',2,2,a,991,2,b,992)
+        self.assertEqual(m.mapped_acl(encode(4,6),{2:{991:992,992:991}}),encode(6,4))
+
     def test_conflict(self):
         src = {'packages':'mtr\t1\nlinux-image-test\t2\npostgresql\t16\n'}
         dst = {'packages':'mtr-tiny\t1\n'}
@@ -131,10 +137,12 @@ class Linux(unittest.TestCase):
             f.write_bytes(b'old')
             os.chown(f,991,992)
             subprocess.run(['setfacl','-m','u:995:r',str(f)],check=True)
+            subprocess.run(['setfacl','-m','d:g:992:rx',str(source)],check=True)
             m.copy_tree(source,stage,['--usermap=991:998,995:996','--groupmap=992:990'],True)
             self.assertEqual((stage/'db').stat().st_uid,998)
             self.assertEqual((stage/'db').stat().st_gid,990)
             self.assertIn('user:996:r--',m.call('getfacl','-n',str(stage/'db')))
+            self.assertIn('default:group:990:r-x',m.call('getfacl','-n',str(stage)))
             (stage/'stale').touch()
             f.write_bytes(b'final-write')
             m.copy_tree(source,stage,exact=True)
