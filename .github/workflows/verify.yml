@@ -15,8 +15,13 @@ jobs:
       - name: Backup engine prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends restic zstd python3-cryptography openssh-server openssh-sftp-server nginx openssl rsync
+          sudo apt-get install -y --no-install-recommends restic zstd python3-cryptography openssh-server openssh-sftp-server nginx openssl rsync acl
           command -v restic
+      - name: VPS migration, ACL, Worker and rollback
+        run: |
+          bash -n tests/migration_pair.sh
+          python3 -B tests/test_migration.py -v
+          sudo /usr/bin/python3 -B tests/test_migration_v1.py -v
       - name: Native management API round trip
         run: sudo env RFS_REQUIRE_SYSTEMD=1 /usr/bin/python3 -B tests/test_management.py -v
       - name: Shared storage / dependency contract
@@ -75,6 +80,15 @@ jobs:
           sudo python3 -B tests/test_software_inventory.py -v
       - name: Release clean install and Stable upgrade
         if: contains(github.event.head_commit.message, '[rfs-release]')
+        run: bash tests/test_release_install.sh
+  migration-install:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify installed migration files on clean install and upgrade
         run: bash tests/test_release_install.sh
   sql-recovery:
     runs-on: ubuntu-24.04

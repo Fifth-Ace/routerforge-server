@@ -45,7 +45,7 @@ fixture_bootstrap(){
 verify_new(){
   [[ $(sudo /usr/local/bin/rfs --version) == 1.1.0 ]]
   [[ $(sudo cat "$app/channel") == main && $(sudo cat "$app/revision") == "$new" ]]
-  for f in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service monitor-control.sh; do
+  for f in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py routerforge-monitor.service monitor-control.sh; do
     sudo cmp -s "$f" "$app/$f"
   done
   sudo /usr/local/bin/rfs status --json > "$D/status.json"

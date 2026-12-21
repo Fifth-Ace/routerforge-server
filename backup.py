@@ -849,18 +849,20 @@ def runs(e):
 
 
 def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
-    need(operation in ('backup','check','restore','portable-export','recovery-stage','dependency-install','recovery-deploy','recovery-cleanup'), 'INVALID_OPERATION')
+    need(operation in ('backup','check','restore','portable-export','recovery-stage','dependency-install','recovery-deploy','recovery-cleanup','migration'), 'INVALID_OPERATION')
     with e.lock():
         for r in runs(e):
             if r['state'] not in TERMINAL:
                 need(run_status(e,r['id'])['state'] in TERMINAL, 'BACKUP_ENGINE_BUSY')
         t = task_get(e,name) if operation=='backup' else None
         profile = t['profile'] if t else name
-        spec = e.profile(profile) if operation not in ('recovery-stage','dependency-install','recovery-deploy','recovery-cleanup') else None
+        spec = e.profile(profile) if operation not in ('recovery-stage','dependency-install','recovery-deploy','recovery-cleanup','migration') else None
         if t:
             need(t.get('enabled',True),'TASK_PAUSED')
             need(spec.get('enabled',True),'STORAGE_PAUSED')
-        if operation=='dependency-install':
+        if operation=='migration':
+            need(re.fullmatch('[a-f0-9]{32}',name) and snapshot in ('prepare','publish','undo'),'INVALID_MIGRATION')
+        elif operation=='dependency-install':
             need(name in DEPENDENCY_PACKAGES,'DEPENDENCY_UNSUPPORTED')
         elif operation=='recovery-cleanup':
             deploy_stage(e,snapshot)
@@ -875,7 +877,7 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
             if storage.startswith('nas:'): e.profile(storage[4:])
             rff_dependencies()
         else: e.destination(spec)
-        if operation in ('dependency-install','recovery-deploy','recovery-cleanup'):pass
+        if operation in ('dependency-install','recovery-deploy','recovery-cleanup','migration'):pass
         elif operation=='recovery-stage' or t and t.get('format')=='rff':rff_dependencies()
         else:
             need(not direct_profile(spec),'RESTIC_REPOSITORY_REQUIRED')
@@ -929,6 +931,9 @@ def execute(e, ident):
                         if data['task'].get('format')=='rff':data.update(result_archive=result,storage='nas:'+data['profile'])
                         else:data['result_snapshot']=result
                     elif data['operation']=='dependency-install': install_dependency(data['profile'])
+                    elif data['operation']=='migration':
+                        import migration
+                        migration.worker(data['profile'],data['snapshot'])
                     elif data['operation']=='recovery-cleanup':data['freed_bytes']=cleanup_stage(e,data['snapshot'])
                     elif data['operation']=='recovery-deploy': deploy_execute(e,data)
                     elif data['operation']=='check': e.check(e.profile(data['profile']))
@@ -966,7 +971,7 @@ def cancel(e, ident):
     data=run_get(e,ident)
     need(data['state'] not in TERMINAL,'RUN_ALREADY_FINISHED')
     need(data['operation']!='dependency-install','DEPENDENCY_INSTALL_NOT_CANCELLABLE')
-    need(data['operation'] not in ('recovery-deploy','recovery-cleanup'),'DEPLOY_NOT_CANCELLABLE')
+    need(data['operation'] not in ('recovery-deploy','recovery-cleanup','migration'),'DEPLOY_NOT_CANCELLABLE')
     need(unit_active(ident),'RUN_NOT_ACTIVE')
     subprocess.run(['/usr/bin/systemctl','stop',unit_name(ident)],check=True,timeout=45,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     data=run_get(e,ident)

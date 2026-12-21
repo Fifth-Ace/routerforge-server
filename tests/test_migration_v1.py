@@ -1,0 +1,172 @@
+"""Portable planner checks and Linux-only real rsync, ACL and Worker tests."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import migration as m
+
+
+class Planner(unittest.TestCase):
+    def test_conflict(self):
+        src = {'packages':'mtr\t1\nlinux-image-test\t2\npostgresql\t16\n'}
+        dst = {'packages':'mtr-tiny\t1\n'}
+        self.assertEqual(m.package_plan(src,dst,lambda n:n.startswith('linux-')),['postgresql'])
+
+    def test_identity_collision(self):
+        def run(*args):
+            return {'passwd':'root:x:0:0::/:/bin/bash\napp:x:998:990::/:/bin/false',
+                    'group':'root:x:0:\napp:x:990:'}[args[1]]
+        self.assertEqual(m.identities({'users':'app:x:991:992::/:/bin/false','groups':'app:x:992:'},run),
+                         ['--usermap=991:998','--groupmap=992:990'])
+
+    def test_context(self):
+        with tempfile.TemporaryDirectory() as d:
+            old,new = 'dev eth0 src 192.0.2.1','dev ens3 src 198.51.100.2'
+            for name,data,expected in [
+                ('bind.conf',b'listen 192.0.2.1:42\n# dev eth0',b'listen 198.51.100.2:42\n# dev eth0'),
+                ('a.sh',b'ip link set dev eth0 up',b'ip link set dev ens3 up'),
+                ('history.log',b'listen 192.0.2.1',None),('x.conf',b'\0bind 192.0.2.1',None),
+                ('remote.ini',b'peer=192.0.2.1',None)]:
+                p = Path(d)/name
+                p.write_bytes(data)
+                m.adapt(p,old,new)
+                self.assertEqual(p.read_bytes(),expected or data)
+
+    def test_discovery(self):
+        src = dict(packages='',dkms='',mounts=['/srv/bind'],definitions='EnvironmentFiles=/etc/odd/app.cfg')
+        paths = m.discover(src,dict(packages=''),lambda *a:'/root/.acme.sh\n/root/cert\n'
+            '/etc/ssh/sshd_config\n/etc/netplan/a.yaml\n/etc/machine-id\n/var/lib/containerd\n'
+            '/var/lib/docker\n/etc/systemd/system/AntiScan.service.d\n',protected=lambda _:False)
+        self.assertEqual(set(paths),{'/root/.acme.sh','/root/cert','/srv/bind','/etc/odd/app.cfg',
+            '/var/lib/containerd','/var/lib/docker','/etc/systemd/system/AntiScan.service.d'})
+
+    def test_dynamic_units(self):
+        self.assertEqual(m.app_units('ssh.service x\nAntiScan.service x\ncustom.timer x\n'
+                                     'routerforge-monitor.service x\nsystemd-networkd.service x'),
+                         ['AntiScan.service','custom.timer'])
+
+    def test_late_failure(self):
+        with patch.object(m.time,'sleep'):
+            with self.assertRaises(ValueError):
+                states = iter(['active','active','failed'])
+                m.control(lambda *a:next(states) if 'show' in a else '',['app.service'],False,'a'*32)
+
+
+
+    def test_disconnect_resume_and_undo(self):
+        import contextlib
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            root = Path(work)
+            stack.enter_context(patch.object(m,'UNIT_DIR',root))
+            def atomic(p,data):
+                p.write_text(json.dumps(data))
+            def private(p):
+                if str(p).endswith('migration'):
+                    return root
+                p.mkdir(exist_ok=True)
+                return p
+            fake = SimpleNamespace(Engine=lambda:None,runs=lambda e:[],private_dir=private,
+                                   atomic_json=atomic,utc=lambda:'test')
+            stack.enter_context(patch.dict(sys.modules,backup=fake,software_inventory=SimpleNamespace()))
+            stack.enter_context(patch.object(m,'migration_lock',lambda r:contextlib.nullcontext()))
+            job = root/('a'*32)
+            job.mkdir()
+            state = root/'current.json'
+            atomic(state,dict(phase='initial',id=job.name,host='source',key='',port=22,
+                              machine='src',units=['demo.service'],paths=['/opt/demo']))
+            for name,machine in [('source','src'),('target','dst')]:
+                atomic(job/(name+'.json'),dict(enabled='',apps=[],docker=[],ufw='',machine=machine))
+            active = {'src':True,'dst':False}
+            def cmd(*args):
+                if args[0]=='ssh':
+                    return 'inactive' if 'systemctl' in args[-1] else 'src'
+                if args[0]=='systemctl':
+                    return 'loaded'
+                return 'dst'
+            def control(run,units,stop,ident):
+                side = 'dst' if run is cmd else 'src'
+                if units:
+                    active[side] = not stop
+                self.assertFalse(all(active.values()))
+            phases = []
+            stack.enter_context(patch.object(m,'call',cmd))
+            stack.enter_context(patch.object(m,'control',control))
+            stack.enter_context(patch.object(m,'network'))
+            stack.enter_context(patch.object(m,'discover',return_value=['/opt/demo']))
+            stack.enter_context(patch.object(m,'dispatch',lambda s:phases.append(s['phase'])))
+            stack.enter_context(patch.object(m,'sync',side_effect=[None,KeyboardInterrupt,None]))
+            stack.enter_context(patch('builtins.input',side_effect=['2','STOP','2','3','ROLLBACK']))
+            stack.enter_context(patch('builtins.print'))
+            old = os.umask(0o077)
+            stack.callback(os.umask,old)
+            with self.assertRaises(KeyboardInterrupt):
+                m.main('en')
+            self.assertEqual(json.loads(state.read_text())['phase'],'final')
+            self.assertFalse(any(active.values()))
+            m.main('en')
+            self.assertEqual(active,dict(src=False,dst=True))
+            m.main('en')
+            self.assertEqual(active,dict(src=True,dst=False))
+            self.assertEqual(phases,['prepare','publish','undo'])
+            self.assertEqual(json.loads(state.read_text())['phase'],'cancelled')
+
+
+@unittest.skipUnless(sys.platform=='linux' and os.geteuid()==0,'Linux root fixture')
+class Linux(unittest.TestCase):
+    def test_cold_sync(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source,stage = root/'source',root/'stage'
+            source.mkdir()
+            stage.mkdir()
+            f = source/'db'
+            f.write_bytes(b'old')
+            os.chown(f,991,992)
+            subprocess.run(['setfacl','-m','u:995:r',str(f)],check=True)
+            m.copy_tree(source,stage,['--usermap=991:998,995:996','--groupmap=992:990'],True)
+            self.assertEqual((stage/'db').stat().st_uid,998)
+            self.assertEqual((stage/'db').stat().st_gid,990)
+            self.assertIn('user:996:r--',m.call('getfacl','-n',str(stage/'db')))
+            (stage/'stale').touch()
+            f.write_bytes(b'final-write')
+            m.copy_tree(source,stage,exact=True)
+            self.assertFalse((stage/'stale').exists())
+            self.assertEqual((stage/'db').read_bytes(),b'final-write')
+
+    def test_worker_undo(self):
+        import backup
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            job = root/('a'*32)
+            job.mkdir()
+            file = root/'database'
+            file.write_text('before')
+            m.checkpoint(job,file)
+            file.write_text('after')
+            m.checkpoint(job,file)
+            backup.atomic_json(root/'current.json',dict(id=job.name,phase='undo'))
+            for name in ('source','target'):
+                backup.atomic_json(job/(name+'.json'),{})
+            engine = backup.Engine(root/'engine')
+            with patch.object(m,'ROOT',root),patch.object(backup.subprocess,'run') as launch:
+                data = backup.start(engine,'migration',job.name,snapshot='undo')
+                launch.assert_called_once()
+            with patch.object(m,'ROOT',root),patch.object(m,'call',side_effect=lambda *a:
+                    '' if a[0]=='systemctl' else subprocess.check_output(a,text=True)):
+                backup.execute(engine,data['id'])
+            self.assertEqual(backup.run_get(engine,data['id'])['state'],'success')
+            self.assertEqual(file.read_text(),'before')
+            m.restore_files(job)
+            self.assertEqual(file.read_text(),'before')
+
+
+if __name__=='__main__':
+    unittest.main()
