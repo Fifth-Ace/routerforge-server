@@ -236,15 +236,178 @@ def inspect_host(cmd):
     data['apps'] = app_units(data['active'])
     data['apps'].extend(u for u in app_units(data['units']) if u not in data['apps'] and
                         u.startswith(('awg-quick@','wg-quick@','openvpn@','openvpn-client@','AntiScan','antiscan')))
-    if data['apps']:
-        data['definitions'] = cmd('systemctl','show','-p',
-            'FragmentPath,DropInPaths,ExecStart,EnvironmentFiles,WorkingDirectory,StateDirectory,ConfigurationDirectory,ReadWritePaths',
-            *data['apps'])
-    data['mounts'] = cmd('sh','-c',r'''if systemctl is-active --quiet docker; then
- docker info --format '{{.DockerRootDir}}'
- docker ps -aq | xargs -r docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}'
-fi''').splitlines()
+    data['mounts'],refs,_,_ = dependency_inputs(cmd,data['apps'])
+    data['definitions'] = '\n'.join(refs)
     return data
+
+
+
+# Re-read live dependency evidence on resume. Legacy snapshots flattened Docker
+# mounts from every container and cannot distinguish active from retired binds.
+def dependency_inputs(remote,units):
+    required,optional = {},{}
+    mounts = []
+    definitions = ''
+    if units:
+        definitions = remote('systemctl','show','-p',
+            'Id,FragmentPath,DropInPaths,ExecStart,EnvironmentFiles,WorkingDirectory,StateDirectory,ConfigurationDirectory,ReadWritePaths',
+            *units)
+        for block in definitions.split('\n\n'):
+            props = {}
+            for line in block.splitlines():
+                key,sep,value = line.partition('=')
+                if sep:
+                    props[key] = (props.get(key,'')+' '+value).strip()
+            owner = props.get('Id','systemd')
+            for path,ignore in re.findall(r'(-?/[^\s]+)(?:\s+\(ignore_errors=(yes|no)\))?',
+                                          props.get('EnvironmentFiles','')):
+                table = optional if ignore=='yes' or path.startswith('-') else required
+                table[path.lstrip('-')] = owner+' EnvironmentFile'
+            for key in ('FragmentPath','DropInPaths','WorkingDirectory'):
+                for path in props.get(key,'').split():
+                    if path.startswith('/') and path!='/':
+                        required[path] = owner+' '+key
+            for path in re.findall(r'(?:^|\s)(?:--config(?:-file)?|-c)(?:=|\s+)(/[\w./@+-]+)',props.get('ExecStart','')):
+                required[path] = owner+' ExecStart'
+            for path in re.findall(r'\bpath=(/[\w./@+-]+)',props.get('ExecStart','')):
+                required[path] = owner+' executable'
+    if remote('sh','-c','if systemctl is-active --quiet docker; then echo running; fi').strip()=='running':
+        root = remote('docker','info','--format','{{.DockerRootDir}}').strip()
+        require(root.startswith('/') and root!='/','Invalid Docker root')
+        mounts.append(root)
+        required[root] = 'Docker root'
+        listing = remote('sh','-ec',
+            """ids=$(docker ps -aq --no-trunc); printf '%s\\n' "$ids" | xargs -r docker inspect --format '{{.Name}} {{.State.Running}} {{json .Mounts}}'""")
+        for line in listing.splitlines():
+            name,running,items = line.split(' ',2)
+            for item in json.loads(items):
+                path = item.get('Source','')
+                if item.get('Type') not in ('bind','volume') or not path.startswith('/'):
+                    continue
+                mounts.append(path)
+                (required if running=='true' else optional)[path] = 'Docker '+name
+    refs = re.findall(r'(?<![\w.])/(?:etc|opt|srv|usr/local|root|var/lib|var/www|usr/lib/systemd/system)/[\w+./@-]+',definitions)
+    for name in required:
+        optional.pop(name,None)
+    return list(dict.fromkeys(mounts)),refs,required,optional
+
+
+# One remote interpreter per batch. Only metadata crosses SSH, never file contents.
+PATH_PROBE = r"""
+import json,os,stat,sys
+out = {}
+for path in sys.argv[1:]:
+    try:
+        info = os.stat(path)
+        if os.path.islink(path):
+            result = ['link',os.readlink(path),os.path.realpath(path)]
+        elif stat.S_ISDIR(info.st_mode):
+            result = ['dir']
+        elif stat.S_ISREG(info.st_mode):
+            result = ['file',info.st_size]
+        else:
+            result = ['special']
+    except (FileNotFoundError,NotADirectoryError):
+        result = ['broken' if os.path.islink(path) else 'missing']
+    except OSError as exc:
+        result = ['error',exc.errno]
+    out[path] = result
+print(json.dumps(out))
+"""
+
+
+def probe_paths(remote,paths):
+    paths = sorted(set(paths))
+    result = {}
+    for i in range(0,len(paths),100):
+        batch = paths[i:i+100]
+        data = json.loads(remote('python3','-I','-S','-c',PATH_PROBE,*batch))
+        require(data.keys()==set(batch),'Incomplete SSH manifest response')
+        result.update(data)
+    return result
+
+
+def covered(path,roots):
+    return path in roots or any(str(parent) in roots for parent in PurePosixPath(path).parents)
+
+
+def stage_gaps(stage,entries,check_size=True):
+    gaps = []
+    for name,meta in entries.items():
+        path = stage/name[1:]
+        if path.parent.resolve()!=path.parent:
+            gaps.append(name)
+            continue
+        if meta[0]=='link':
+            ok = path.is_symlink() and os.readlink(path)==meta[1]
+        elif meta[0]=='dir':
+            ok = not path.is_symlink() and path.is_dir()
+        else:
+            ok = not path.is_symlink() and path.is_file() and (not check_size or path.stat().st_size==meta[1])
+        if not ok:
+            gaps.append(name)
+    return gaps
+
+
+def refresh_manifest(src,dst,remote,job,repair,save):
+    mounts,refs,required,optional = dependency_inputs(remote,src['apps'])
+    old = set(src.get('mounts',[])) | set(src.get('definitions','').splitlines())
+    if src.get('docker_store') and not mounts:
+        raise ValueError('Docker is unavailable on source. Cannot verify active mounts.')
+    src['mounts'] = mounts
+    src['definitions'] = '\n'.join(refs)
+    roots = discover(src,dst,remote)
+    if mounts:
+        require(covered(mounts[0],set(roots)),'Unsupported Docker root: '+mounts[0])
+    evidence = set(roots) | set(required) | set(optional) | set(refs)
+    evidence = {p for p in evidence if p.startswith('/') and '..' not in PurePosixPath(p).parts}
+    status = probe_paths(remote,evidence)
+    # A symlink in staging must not be resolved against the target's live root.
+    # Include its application-owned referent in the same transfer.
+    linked = {meta[2]:name for name,meta in status.items() if meta[0]=='link' and
+              meta[2].startswith(('/opt/','/srv/','/etc/','/usr/local/','/root/cert/','/var/www/','/var/lib/'))}
+    if linked:
+        for path,link in linked.items():
+            if link in required:
+                required[path] = required[link]+' via '+link
+        src['definitions'] += '\n'+'\n'.join(linked)
+        roots = discover(src,dst,remote)
+        status.update(probe_paths(remote,(set(roots)|set(linked))-status.keys()))
+    skipped = {p:'stale' for p in old-evidence if p.startswith('/')}
+    errors = []
+    for name,meta in status.items():
+        kind = meta[0]
+        if name.endswith(('.pid','.sock')) and name not in required:
+            skipped[name] = 'runtime'
+            continue
+        if kind in ('missing','broken','error','special'):
+            if name in required and kind!='special':
+                errors.append(f'{required[name]}: {name} ({kind})')
+            skipped[name] = ('optional ' if name in optional else '')+kind
+    roots = [p for p in roots if p not in skipped]
+    rootset = set(roots)
+    entries = {p:meta for p,meta in status.items() if p not in skipped and covered(p,rootset)}
+    for path in required:
+        if path not in entries and path not in skipped and path.startswith(('/opt/','/srv/','/var/www/','/root/cert/')):
+            errors.append('Required path outside transfer: '+path)
+    # A nested required file remains mandatory even if rsync sends its parent tree.
+    mandatory = {name:meta for name,meta in entries.items() if name in required or
+                 name in ('/var/lib/docker','/var/lib/containerd','/var/lib/mysql','/var/lib/postgresql')}
+    report = dict(roots=roots,entries=entries,mandatory=mandatory,required=required,
+                  optional=optional,skipped=skipped,errors=errors)
+    save(job/'dependencies.json',report)
+    require(not errors,'Missing mandatory source dependencies: '+'; '.join(errors[:10]))
+    stage = job/'stage'
+    gaps = stage_gaps(stage,entries)
+    if gaps:
+        print('Repair staging:',len(gaps),flush=True)
+        repair([p for p in gaps if not any(str(parent) in gaps for parent in PurePosixPath(p).parents)])
+        gaps = stage_gaps(stage,entries)
+    require(not gaps,'Staging incomplete: '+', '.join(gaps[:10]))
+    src['mounts'] = [p for p in mounts if p in entries]
+    save(job/'source.json',src)
+    return roots
+
 
 
 def discover(src,dst,remote,protected=None):
@@ -377,6 +540,8 @@ def resources(stage,paths):
     require(ram+swap>=128,'Insufficient available memory for migration')
     # Stage and rollback copies may be on a different filesystem from live data.
     needed = {}
+    journal = stage.parent/'original.json'
+    checkpointed = json.loads(journal.read_text()) if journal.exists() else {}
     def reserve(parent,size):
         while not parent.exists():
             parent = parent.parent
@@ -392,7 +557,7 @@ def resources(stage,paths):
             continue
         require(live.parent.resolve()==live.parent and staged.parent.resolve()==staged.parent,name)
         reserve(live.parent,size(staged))
-        if exists(live):
+        if name not in checkpointed and exists(live):
             reserve(stage,size(live))
     for folder,total in needed.values():
         free = shutil.disk_usage(folder).free
@@ -696,6 +861,12 @@ def worker(ident,operation):
         call('systemctl','daemon-reload')
         return
     prepare = operation=='prepare'
+    checked = (job/'dependencies.json').exists()
+    if not prepare and checked:
+        manifest = json.loads((job/'dependencies.json').read_text())
+        require(manifest['roots']==s['paths'],'Manifest changed during cutover')
+        gaps = stage_gaps(job/'stage',manifest['mandatory'],check_size=False)
+        require(not gaps,'Missing data: '+', '.join(gaps[:10]))
     if prepare:
         mapping = []
     else:
@@ -716,8 +887,9 @@ def worker(ident,operation):
         require(path.parent.resolve()==path.parent,name)
         staged = job/'stage'/name[1:]
         if not exists(staged):
-            require(name not in ('/var/lib/docker','/var/lib/containerd','/var/lib/mysql','/var/lib/postgresql')
-                    and name not in src.get('mounts',[]),'Missing data: '+name)
+            legacy_required = name in src.get('mounts',[]) or name in (
+                '/var/lib/docker','/var/lib/containerd','/var/lib/mysql','/var/lib/postgresql')
+            require(prepare or checked or not legacy_required,'Missing data: '+name)
             continue
         if staged.is_symlink() and path.is_symlink() and os.readlink(staged)==os.readlink(path):
             continue
@@ -746,7 +918,8 @@ def worker(ident,operation):
             path.mkdir(exist_ok=True,parents=True)
             def mapped(argv,**kwargs):
                 if argv[0]=='rsync':
-                    argv = [argv[0],*mapping,*argv[1:]]
+                    verify = ['--checksum'] if s.get('source_recovered') else []
+                    argv = [argv[0],*verify,*mapping,*argv[1:]]
                 return backup.deploy_command(argv,**kwargs)
             backup.deploy_rsync(staged,path,call=mapped,home=name.startswith('/home/'))
             restore_acl(staged,path,mapping)
@@ -850,19 +1023,22 @@ def containers(cmd,ids,stop):
                 time.sleep(3)
 
 
-def sync(ssh,peer,stage,paths,final):
+def sync(ssh,peer,stage,paths,final,repair=False):
     # Rebuild the manifest for the cold pass so vanished files are not replayed.
-    manifest = stage.parent/'manifest'
+    manifest = stage.parent/('repair-manifest' if repair else 'manifest')
     manifest.write_text(''.join(p[1:]+'\n' for p in paths))
     args = ['rsync','-aHAXSrR','--numeric-ids','--partial','--delete','--info=progress2',
             '--ignore-missing-args','--files-from='+str(manifest),'-e',shlex.join(ssh)]
+    if repair:
+        args.remove('--delete')
+        args.append('--ignore-existing' if repair=='missing' else '--checksum')
     args.extend('--exclude='+p for p in EXCLUDE)
     args.extend(['--exclude=/usr/local/bin/rfs','--exclude=/usr/local/bin/vps-manager',
                  '--exclude=/etc/ssl/private/ssl-cert-snakeoil.key','--exclude=/home/*/.gnupg'])
     if final:
         args.append('--checksum')
     args.extend(['--timeout=120','--stats','--human-readable','--outbuf=L'])
-    if not final:
+    if not final and repair!='missing':
         import shutil
         def estimate():
             return subprocess.check_output([*(x for x in args if x!='--human-readable'),'--dry-run','--info=progress0',
@@ -1114,7 +1290,14 @@ def main(lang,automatic=None):
         if s['phase'] in ('ready','retry'):
             if automatic:
                 return
-            s['paths'] = discover(src,dst,remote)
+            def repair(paths):
+                sync(ssh,peer,stage,paths,False,repair=True)
+            s['paths'] = refresh_manifest(src,dst,remote,job,repair,backup.atomic_json)
+            if s['phase']=='retry' and s['paths']:
+                # Recover missing descendants even when the directory itself survived.
+                sync(ssh,peer,stage,s['paths'],False,repair='missing')
+            backup.atomic_json(state,s)
+            (job/'manifest').write_text(''.join(p[1:]+'\n' for p in s['paths']))
             for unit in units:
                 require(UNIT.fullmatch(unit) and not SYSTEM.match(unit),unit)
                 if call('systemctl','show','-p','LoadState','--value',unit).strip()!='loaded':
@@ -1179,7 +1362,8 @@ def main(lang,automatic=None):
         except Exception as error:
             if s['phase'] in ('final','publish','start'):
                 with (job/'operation.log').open('a') as log:
-                    print(backup.utc(),s['phase'],type(error).__name__,file=log)
+                    detail = str(error) if isinstance(error,ValueError) else type(error).__name__
+                    print(backup.utc(),s['phase'],detail,file=log)
                 recover_source(s,src,remote,phase)
             raise
         report = 'DNS A/AAAA, client endpoints: '+s['host']+' -> '+call('hostname','-I')

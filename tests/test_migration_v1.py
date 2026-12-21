@@ -93,6 +93,151 @@ class LiveInventory(unittest.TestCase):
         self.assertIn(d+':443',m.binding_conflicts(mapping,live,[])[0])
 
 
+
+class Manifest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.job = Path(tmp.name).resolve()
+        self.stage = self.job/'stage'
+        self.live = '/opt/mtproxyl/config.toml'
+        self.old = '/opt/mtproxymax/mtproxy/config.toml'
+        self.src = dict(apps=['mtproxyl.service'],mounts=['/var/lib/docker',self.old],
+                        definitions='/opt/retired/old',software={'rows':[{'name':'MTProxyMax'}]},
+                        packages='',dkms='')
+        self.props = 'Id=mtproxyl.service\nEnvironmentFiles=/etc/optional.env (ignore_errors=yes)'
+        self.meta = {'/var/lib/docker':['dir'],'/opt/mtproxyl':['dir'],self.live:['file',4]}
+        for path in ('var/lib/docker','opt/mtproxyl'):
+            (self.stage/path).mkdir(parents=True)
+        self.repairs = []
+
+    def remote(self,*argv):
+        if argv[0]=='systemctl':
+            return self.props
+        if argv[0]=='docker':
+            return '/var/lib/docker\n'
+        if argv[0]=='python3':
+            return json.dumps({p:self.meta.get(p,['missing']) for p in argv[5:]})
+        if 'echo running' in argv[-1]:
+            return 'running'
+        if 'docker inspect' in argv[-1]:
+            return '\n'.join(name+' '+state+' '+json.dumps([{'Source':path,'Type':'bind'}])
+                for name,state,path in [('/mtproxyl','true',self.live),('/retired','false',self.old)])
+        return '/opt/mtproxyl\n'
+
+    def repair(self,paths):
+        self.repairs.extend(paths)
+        for path in paths:
+            (self.stage/path[1:]).write_text('data')
+
+    def refresh(self):
+        from types import SimpleNamespace
+        def save(p,data):
+            p.write_text(json.dumps(data))
+        with patch.dict(sys.modules,backup=SimpleNamespace(protected_package=lambda _:False)):
+            return m.refresh_manifest(self.src,dict(packages=''),self.remote,self.job,self.repair,save)
+
+    def test_retired_mount_and_partial_stage(self):
+        previous = self.job/'original.json'
+        previous.write_text('{"/opt/mtproxyl":false}')
+        other = self.stage/'kept'
+        other.write_text('existing')
+        self.assertEqual(set(self.refresh()),{'/opt/mtproxyl','/var/lib/docker'})
+        self.assertEqual(self.repairs,[self.live])
+        self.assertNotIn(self.old,self.src['mounts'])
+        report = json.loads((self.job/'dependencies.json').read_text())
+        self.assertEqual(report['skipped'][self.old],'optional missing')
+        self.assertEqual(report['skipped']['/opt/retired/old'],'stale')
+        self.assertEqual(report['skipped']['/etc/optional.env'],'optional missing')
+        self.assertIn(self.live,report['mandatory'])
+        self.assertNotIn(self.old,report['mandatory'])
+        self.refresh()
+        self.assertEqual(self.repairs,[self.live])
+        self.assertEqual(other.read_text(),'existing')
+        self.assertEqual(previous.read_text(),'{"/opt/mtproxyl":false}')
+
+    def test_active_bind_missing(self):
+        del self.meta[self.live]
+        with self.assertRaisesRegex(ValueError,'Docker /mtproxyl'):
+            self.refresh()
+        self.assertFalse(self.repairs)
+
+    def test_active_service_and_broken_link(self):
+        self.props += '\nEnvironmentFiles=/etc/mandatory.env (ignore_errors=no)'
+        with self.assertRaisesRegex(ValueError,'mandatory.env'):
+            self.refresh()
+        self.meta['/etc/mandatory.env'] = ['broken']
+        with self.assertRaisesRegex(ValueError,'broken'):
+            self.refresh()
+
+    def test_incomplete_repair_blocks_cutover(self):
+        self.repair = lambda paths:None
+        with self.assertRaisesRegex(ValueError,'Staging incomplete'):
+            self.refresh()
+
+    def test_retry_rebuilds_saved_operation_without_prepare(self):
+        import contextlib
+        from types import SimpleNamespace
+        root = self.job/'state'
+        root.mkdir()
+        ident = 'e'*32
+        job = root/ident
+        job.mkdir()
+        self.job = job
+        self.stage = job/'stage'
+        for path in ('var/lib/docker','opt/mtproxyl'):
+            (self.stage/path).mkdir(parents=True)
+        def save(p,data):
+            p.write_text(json.dumps(data))
+        def private(path):
+            return root if path.name=='migration' else path
+        fake = SimpleNamespace(Engine=lambda:None,runs=lambda e:[],utc=lambda:'test',
+            private_dir=private,atomic_json=save,protected_package=lambda _:False)
+        state = root/'current.json'
+        save(state,dict(phase='retry',id=ident,host='source',key='',port=11122,
+                        machine='src',units=['mtproxyl.service'],paths=[self.old],source_recovered=True))
+        save(job/'source.json',dict(self.src,enabled='',docker=[],machine='src'))
+        save(job/'target.json',dict(apps=[],enabled='',docker=[],machine='dst',packages=''))
+        save(job/'original.json',{'/opt/mtproxyl':False})
+        def cmd(*args):
+            if args[0]=='ssh':
+                import shlex
+                values = shlex.split(args[-1])
+                return 'src' if values[0]=='cat' else self.remote(*values)
+            return 'loaded' if args[0]=='systemctl' else 'dst'
+        def sync(ssh,peer,stage,paths,final,repair):
+            self.assertFalse(final)
+            if repair is True:
+                self.repair(paths)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules,backup=fake,software_inventory=SimpleNamespace()))
+            stack.enter_context(patch.object(m,'migration_lock',lambda r:contextlib.nullcontext()))
+            stack.enter_context(patch.object(m,'resources'))
+            stack.enter_context(patch.object(m,'call',cmd))
+            stack.enter_context(patch.object(m,'sync',sync))
+            dispatch = stack.enter_context(patch.object(m,'dispatch'))
+            stop = stack.enter_context(patch.object(m,'control'))
+            stack.enter_context(patch('builtins.input',side_effect=['2','']))
+            stack.callback(os.umask,os.umask(0o077))
+            m.main('en')
+            dispatch.assert_not_called()
+            stop.assert_not_called()
+        saved = json.loads(state.read_text())
+        self.assertEqual(saved['id'],ident)
+        self.assertNotIn(self.old,saved['paths'])
+        self.assertEqual(self.repairs,[self.live])
+        self.assertEqual(json.loads((job/'original.json').read_text()),{'/opt/mtproxyl':False})
+
+    def test_stat_batch(self):
+        file = self.job/'file'
+        file.write_text('abc')
+        paths = [str(file),str(self.job/'missing')]
+        data = m.probe_paths(lambda _,*args:subprocess.check_output([sys.executable,*args],text=True),paths)
+        self.assertEqual(data[paths[0]],['file',3])
+        self.assertEqual(data[paths[1]],['missing'])
+
+
+
 class Planner(unittest.TestCase):
     def test_acl_order_after_id_swap(self):
         import struct
@@ -241,7 +386,7 @@ class Planner(unittest.TestCase):
             stack.enter_context(patch.object(m,'control',control))
             stack.enter_context(patch.object(m,'network'))
             stack.enter_context(patch.object(m,'resources'))
-            stack.enter_context(patch.object(m,'discover',return_value=['/opt/demo']))
+            stack.enter_context(patch.object(m,'refresh_manifest',return_value=['/opt/demo']))
             stack.enter_context(patch.object(m,'dispatch',lambda s:phases.append(s['phase'])))
             stack.enter_context(patch.object(m,'sync',side_effect=[None,KeyboardInterrupt,None]))
             stack.enter_context(patch('builtins.input',side_effect=['2','STOP','3','ROLLBACK']))
@@ -278,6 +423,11 @@ class Linux(unittest.TestCase):
             m.sync([str(transport)],'fixture',stage,[str(source)],False)
             dest = stage/db.relative_to('/')
             self.assertEqual(dest.read_bytes(),b'old')
+            (dest.parent/'stale').unlink()
+            (dest.parent/'kept').touch()
+            m.sync([str(transport)],'fixture',stage,[str(source)],False,repair='missing')
+            self.assertTrue((dest.parent/'kept').exists())
+            self.assertTrue((dest.parent/'stale').exists())
             timestamp = db.stat().st_mtime_ns
             db.write_bytes(b'new')
             os.utime(db,ns=(timestamp,timestamp))
@@ -307,6 +457,18 @@ class Linux(unittest.TestCase):
             m.copy_tree(source,stage,exact=True)
             self.assertFalse((stage/'stale').exists())
             self.assertEqual((stage/'db').read_bytes(),b'final-write')
+
+    def test_worker_preserves_manifest_error(self):
+        import backup
+        with tempfile.TemporaryDirectory() as d:
+            engine = backup.Engine(Path(d)/'engine')
+            with patch.object(backup.subprocess,'run'):
+                run = backup.start(engine,'migration','a'*32,snapshot='publish')
+            detail = 'Missing data: /opt/active/config.toml'
+            with patch.object(m,'worker',side_effect=ValueError(detail)):
+                with self.assertRaisesRegex(backup.Failure,'Missing data'):
+                    backup.execute(engine,run['id'])
+            self.assertEqual(backup.run_get(engine,run['id'])['error'],detail)
 
     def test_worker_undo(self):
         import backup

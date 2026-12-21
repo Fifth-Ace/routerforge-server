@@ -933,7 +933,11 @@ def execute(e, ident):
                     elif data['operation']=='dependency-install': install_dependency(data['profile'])
                     elif data['operation']=='migration':
                         import migration
-                        migration.worker(data['profile'],data['snapshot'])
+                        import backup as engine_module
+                        try:
+                            migration.worker(data['profile'],data['snapshot'])
+                        except (ValueError,engine_module.Failure) as exc:
+                            raise Failure(str(exc)) from exc
                     elif data['operation']=='recovery-cleanup':data['freed_bytes']=cleanup_stage(e,data['snapshot'])
                     elif data['operation']=='recovery-deploy': deploy_execute(e,data)
                     elif data['operation']=='check': e.check(e.profile(data['profile']))
