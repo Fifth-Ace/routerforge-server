@@ -260,8 +260,9 @@ apt-get(){ :; }; updates
             self.assertIn('1234567890ab',data)
             self.assertTrue('ОБНОВЛЕНИЕ' in data or 'Обновление' in data or 'Доступно обновление' in data)
             numbered=[line for line in data.splitlines() if re.search(r'\[[0-9]+\] ',line)]
-            self.assertEqual(len(numbered),8)
-            self.assertEqual([int(re.search(r'\[([0-9]+)\] ',line)[1]) for line in numbered],list(range(1,8))+[0])
+            self.assertEqual(len(numbered),9)
+            self.assertEqual([int(re.search(r'\[([0-9]+)\] ',line)[1]) for line in numbered],list(range(1,9))+[0])
+            self.assertIn('Миграция сервера',numbered[7])
             self.assertTrue(all(len(line.rstrip('\r'))<=cols for line in numbered))
             if cols>=80:self.assertIn('(VPS, Ubuntu, APT, мониторинг)',data)
         self.send('\n');self.wait_for('CLEAN_EXIT')
