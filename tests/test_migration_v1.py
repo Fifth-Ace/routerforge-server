@@ -61,10 +61,64 @@ class Planner(unittest.TestCase):
     def test_late_failure(self):
         with patch.object(m.time,'sleep'):
             with self.assertRaises(ValueError):
-                states = iter(['active','active','failed'])
+                states = iter(['active','0','active','0','failed'])
                 m.control(lambda *a:next(states) if 'show' in a else '',['app.service'],False,'a'*32)
 
 
+
+    def test_ambiguous_values_and_credentials(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'app.conf'
+            path.write_text('listen 192.0.2.1:80 # 192.0.2.1\npeer=192.0.2.1\n'
+                            'bind=192.0.2.1 token=secret\ninterface=eth0\n')
+            review = set()
+            m.adapt(path,'dev eth0 src 192.0.2.1','dev ens3 src 198.51.100.1',review)
+            self.assertEqual(path.read_text(),'listen 198.51.100.1:80 # 192.0.2.1\npeer=192.0.2.1\n'
+                             'bind=192.0.2.1 token=secret\ninterface=ens3\n')
+            self.assertEqual(review,{(str(path),2),(str(path),3)})
+
+    def test_bounded_transport_retries(self):
+        from unittest.mock import Mock
+        with patch.object(m.time,'sleep'):
+            error = subprocess.CalledProcessError(255,'ssh')
+            action = Mock(side_effect=[error,error,'connected'])
+            self.assertEqual(m.retry(action),'connected')
+            failure = Mock(side_effect=error)
+            with self.assertRaises(RuntimeError):
+                m.retry(failure)
+            self.assertEqual(failure.call_count,3)
+            fatal = Mock(side_effect=subprocess.CalledProcessError(23,'rsync'))
+            with self.assertRaises(RuntimeError):
+                m.retry(fatal,(10,12,30,255))
+            self.assertEqual(fatal.call_count,1)
+
+    def test_sqlite_integrity(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            db = sqlite3.connect(root/'app.db')
+            db.execute('create table t(v)')
+            db.close()
+            m.verify_sqlite(root,['/app.db'])
+            (root/'app.db').write_bytes(b'SQLite format 3\0'+b'x'*256)
+            with self.assertRaises(sqlite3.DatabaseError):
+                m.verify_sqlite(root,['/app.db'])
+
+    def test_failure_fences_before_restarting(self):
+        state = dict(id='a'*32,units=['demo.service'],machine='source',fenced=True)
+        events = []
+        def remote(*args):
+            return 'source'
+        with patch.object(m,'call',return_value='loaded'),patch.object(m,'control',
+                side_effect=lambda cmd,units,stop,ident:events.append((cmd is remote,stop))):
+            m.recover_source(state,{'docker':[]},remote,events.append)
+        self.assertEqual(events,['recovering',(False,True),(True,False),'retry'])
+        self.assertFalse(state['fenced'])
+        with patch.object(m,'call',return_value='loaded'),patch.object(m,'control',
+                side_effect=ValueError('not stopped')) as control:
+            with self.assertRaises(ValueError):
+                m.recover_source(state,{'docker':[]},remote,events.append)
+            self.assertEqual(control.call_count,1)
 
     def test_disconnect_resume_and_undo(self):
         import contextlib
@@ -106,10 +160,11 @@ class Planner(unittest.TestCase):
             stack.enter_context(patch.object(m,'call',cmd))
             stack.enter_context(patch.object(m,'control',control))
             stack.enter_context(patch.object(m,'network'))
+            stack.enter_context(patch.object(m,'resources'))
             stack.enter_context(patch.object(m,'discover',return_value=['/opt/demo']))
             stack.enter_context(patch.object(m,'dispatch',lambda s:phases.append(s['phase'])))
             stack.enter_context(patch.object(m,'sync',side_effect=[None,KeyboardInterrupt,None]))
-            stack.enter_context(patch('builtins.input',side_effect=['2','STOP','2','3','ROLLBACK']))
+            stack.enter_context(patch('builtins.input',side_effect=['2','STOP','3','ROLLBACK']))
             stack.enter_context(patch('builtins.print'))
             old = os.umask(0o077)
             stack.callback(os.umask,old)
@@ -117,7 +172,7 @@ class Planner(unittest.TestCase):
                 m.main('en')
             self.assertEqual(json.loads(state.read_text())['phase'],'final')
             self.assertFalse(any(active.values()))
-            m.main('en')
+            m.main('en',automatic=job.name)
             self.assertEqual(active,dict(src=False,dst=True))
             m.main('en')
             self.assertEqual(active,dict(src=True,dst=False))
@@ -127,6 +182,30 @@ class Planner(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform=='linux' and os.geteuid()==0,'Linux root fixture')
 class Linux(unittest.TestCase):
+    def test_two_pass_remote_protocol(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source,stage = root/'source',root/'stage'
+            source.mkdir()
+            stage.mkdir()
+            transport = root/'local-transport'
+            transport.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+            transport.chmod(0o700)
+            db = source/'db'
+            db.write_bytes(b'old')
+            stale = source/'stale'
+            stale.touch()
+            m.sync([str(transport)],'fixture',stage,[str(source)],False)
+            dest = stage/db.relative_to('/')
+            self.assertEqual(dest.read_bytes(),b'old')
+            timestamp = db.stat().st_mtime_ns
+            db.write_bytes(b'new')
+            os.utime(db,ns=(timestamp,timestamp))
+            stale.unlink()
+            m.sync([str(transport)],'fixture',stage,[str(source)],True)
+            self.assertEqual(dest.read_bytes(),b'new')
+            self.assertFalse((dest.parent/'stale').exists())
+
     def test_cold_sync(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

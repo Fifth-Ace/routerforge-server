@@ -75,10 +75,11 @@ def packages(text):
 def package_plan(src,dst,protected):
     installed = packages(dst['packages'])
     names = []
+    alternatives = ({'mtr','mtr-tiny'},{'inetutils-ping','iputils-ping'},{'inetutils-traceroute','traceroute'})
     for name in packages(src['packages']):
         if name in installed or protected(name):
             continue
-        if name in ('mtr','mtr-tiny') and {'mtr','mtr-tiny'} & installed.keys():
+        if any(name in pair and installed.keys() & pair for pair in alternatives):
             continue
         names.append(name)
     return sorted(names)
@@ -120,6 +121,9 @@ def inspect_host(cmd):
     data['ssh_ports'] = cmd('sh','-c',"sshd -T | sed -n 's/^port //p'")
     data['sources'] = cmd('sh','-c','cat /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true')
     data['legacy'] = cmd('sh','-c','cat /etc/apt/sources.list 2>/dev/null || true')
+    for key,command in [('sets','ipset list -name'),('forward','iptables -S FORWARD'),
+                        ('nft','nft list tables')]:
+        data[key] = cmd('sh','-c',command+' 2>/dev/null || true')
     data['nat'] = cmd('sh','-c','if command -v iptables-save >/dev/null; then iptables-save -t nat; fi')
     data['apps'] = app_units(data['active'])
     data['apps'].extend(u for u in app_units(data['units']) if u not in data['apps'] and
@@ -143,11 +147,13 @@ def discover(src,dst,remote,protected=None):
     files = remote('sh','-c',r"""
 find /opt /srv /usr/local /var/www /home /etc/apt/keyrings /etc/apt/sources.list.d /etc/apt/trusted.gpg.d /etc/cron.d /var/spool/cron/crontabs -mindepth 1 -maxdepth 1 -print 2>/dev/null
 find /etc/systemd/system -maxdepth 1 \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.d' \) -print
-for x in /root/cert /root/.acme.sh /etc/letsencrypt /etc/ssl/private /etc/docker /etc/containerd /var/lib/docker /var/lib/containerd /etc/amnezia /etc/wireguard /etc/fail2ban /etc/nginx /etc/mysql /etc/postgresql /var/lib/mysql /var/lib/postgresql /var/lib/redis /var/lib/mongodb /var/lib/letsencrypt /etc/iproute2/rt_tables.d; do
+for x in /etc/ipset.conf /root/cert /root/.acme.sh /etc/letsencrypt /etc/ssl/private /etc/docker /etc/containerd /var/lib/docker /var/lib/containerd /etc/amnezia /etc/wireguard /etc/fail2ban /etc/nginx /etc/mysql /etc/postgresql /var/lib/mysql /var/lib/postgresql /var/lib/redis /var/lib/mongodb /var/lib/letsencrypt /etc/iproute2/rt_tables.d; do
   if test -e "$x"; then echo "$x"; fi
 done
 true""").splitlines()
     files.extend(src['mounts'])
+    files.extend(re.findall(r'(?m)^(/(?:etc|usr/lib)/systemd/system/[^/\s]+\.d)/',
+                            src.get('definitions','').replace('=','\n').replace(' ','\n')))
     files.extend(re.findall(r'(?:signed-by=|Signed-By:\s*)(/[^\s\]]+)',src.get('sources','')))
     files.extend(remote('sh','-c',r'''find /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly -type f 2>/dev/null |
 while IFS= read -r p; do dpkg-query -S "$p" >/dev/null 2>&1 || echo "$p"; done
@@ -176,6 +182,8 @@ true''').splitlines())
             unit = p.name.removesuffix('.d')
             if not UNIT.fullmatch(unit) or SYSTEM.match(unit):
                 continue
+        elif path in src['mounts'] and re.match(r'^/(?:mnt|data|media)/.',path):
+            pass
         elif not re.match(r'^/(?:opt|srv|home|var/www|usr/local|usr/src|var/lib|root|etc|usr/share/keyrings|var/spool/cron/crontabs)/.',path):
             continue
         if re.match(r'^/(?:etc/(?:ssh|netplan|cloud|network|ufw|apt(?!/(?:keyrings/|sources.list.d/|trusted.gpg.d/))|apt/sources.list.d/ubuntu|systemd/(?!system/)|passwd|shadow|group|gshadow|machine-id|fstab|hosts|hostname|resolv|sudo|pam|grub|default$|security|init.d$|profile.d$|ssl$|cron.d$|sysctl.d$|modules-load.d$|os-release|apparmor|dbus|polkit|kernel|udev|skel|nsswitch|logrotate.d$)|root/\.ssh|var/lib/(?:apt|dpkg|systemd|cloud|snapd|misc|dbus|dkms|ubuntu|initramfs)|(?:opt|var/lib)/routerforge|usr/share/keyrings/ubuntu)',path):
@@ -192,10 +200,25 @@ true''').splitlines())
     return safe
 
 
-def adapt(path,old,new):
+
+def retry(action, transient=(255,)):
+    for attempt in range(3):
+        try:
+            return action()
+        except subprocess.CalledProcessError as error:
+            if error.returncode not in transient or attempt==2:
+                raise RuntimeError(f'Transport/command failed (rc={error.returncode})') from None
+            print(f'Connection interrupted. Retry {attempt+1}/2',flush=True)
+            time.sleep(2**(attempt+1))
+
+
+def adapt(path,old,new,issues=None):
     if path.is_symlink() or not path.is_file() or path.stat().st_size>4*1024*1024:
         return
-    if path.suffix not in ('.conf','.cfg','.ini','.service','.sh','.json','.yaml','.yml','.env','.rules','.network','.toml','.local') or 'log' in path.parts:
+    if any(x.lower() in ('log','logs','history','.git','archive','backups') for x in path.parts):
+        return
+    if path.suffix not in ('','.conf','.cfg','.ini','.service','.sh','.json','.yaml','.yml','.env',
+                           '.rules','.network','.toml','.local','.list') and path.name!='.env':
         return
     raw = path.read_bytes()
     if b'\0' in raw:
@@ -205,15 +228,121 @@ def adapt(path,old,new):
     except UnicodeError:
         return
     out = []
-    for line in text.splitlines(True):
-        if re.search(r'(?i)\b(listen|bind|interface|dev|local|address|src|snat|dnat|postup|postdown|execstart|ip|iptables|nft|external_ip|public_ip)\b',line) and not line.lstrip().startswith(('#',';')):
-            for key in ('src','dev'):
-                a,b = (re.search(r'\b'+key+r' (\S+)',r) for r in (old,new))
-                if a and b:
-                    line = re.sub(r'(?<![\w.-])'+re.escape(a[1])+r'(?![\w.-])',lambda _:b[1],line)
+    fields = {
+        'src':r'listen|bind|local_address|listen_address|bind_address|external_ip|public_ip',
+        'dev':r'interface|bind_interface|outbound_interface|wan_iface'}
+    tokens = []
+    for key,names in fields.items():
+        a,b = (re.search(r'\b'+key+r' (\S+)',r) for r in (old,new))
+        if not a or not b or a[1]==b[1]:
+            continue
+        token = r'(?<![\w.-])'+re.escape(a[1])+r'(?![\w.-])'
+        prefix = r'^\s*["\x27]?(?:'+names+r')["\x27]?(?:\s*[:=]\s*|\s+)["\x27]?'
+        if key=='dev':
+            prefix += r'|^\s*(?:ip\s+(?:-\d\s+)?(?:link|route|addr)\b[^;#]*?\bdev|(?:PostUp|PostDown)\s*=\s*iptables\b[^;#]*?\s-[io])\s+'
+        tokens.append((re.compile(token),re.compile('('+prefix+')'+token,re.I),b[1]))
+    for number,line in enumerate(text.splitlines(True),1):
+        active = line.split('#',1)[0]
+        if not active.strip() or active.lstrip().startswith((';','//')):
+            out.append(line)
+            continue
+        for token,field,value in tokens:
+            if not token.search(active):
+                continue
+            if not re.search(r'(?i)secret|token|password|private.?key|client|peer|credential|://',active):
+                line = field.sub(lambda m:m[1]+value,line,count=1)
+            if issues is not None and token.search(line.split('#',1)[0]):
+                issues.add((str(path),number))
         out.append(line)
     if ''.join(out)!=text:
         path.write_bytes(''.join(out).encode())
+
+
+def resources(stage,paths):
+    import shutil
+    mem = dict(re.findall(r'(?m)^(MemAvailable|SwapFree):\s+(\d+)',Path('/proc/meminfo').read_text()))
+    ram,swap = (int(mem[k])//1024 for k in ('MemAvailable','SwapFree'))
+    print(f'RAM {ram} MiB + swap {swap} MiB available',flush=True)
+    require(ram+swap>=128,'Insufficient available memory for migration')
+    # Stage and rollback copies may be on a different filesystem from live data.
+    needed = {}
+    def reserve(parent,size):
+        while not parent.exists():
+            parent = parent.parent
+        dev = parent.stat().st_dev
+        folder,total = needed.get(dev,(parent,0))
+        needed[dev] = folder,total+size
+    def size(path):
+        return int(call('du','-sx','-B1','--',str(path)).split()[0])
+    for name in paths:
+        staged = stage/name[1:]
+        live = Path(name)
+        if not exists(staged) or name.startswith(('/etc/apt/','/usr/share/keyrings/','/usr/src/')):
+            continue
+        require(live.parent.resolve()==live.parent and staged.parent.resolve()==staged.parent,name)
+        reserve(live.parent,size(staged))
+        if exists(live):
+            reserve(stage,size(live))
+    for folder,total in needed.values():
+        free = shutil.disk_usage(folder).free
+        print(f'{folder}: free {free//2**20} MiB, copy + rollback {total//2**20} MiB')
+        require(free>total+256*2**20,'Insufficient free space on '+str(folder))
+
+
+def verify_sqlite(stage,paths):
+    import sqlite3
+    for name in paths:
+        if name.startswith(('/var/lib/docker','/var/lib/containerd')):
+            continue
+        base = stage/name[1:]
+        if base.is_symlink() or not base.exists():
+            continue
+        for path in base.rglob('*') if base.is_dir() else [base]:
+            if path.suffix.lower() not in ('.sqlite','.db','.sqlite3') or path.is_symlink() or not path.is_file():
+                continue
+            with path.open('rb') as stream:
+                if stream.read(16)!=b'SQLite format 3\0':
+                    continue
+            db = sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)
+            try:
+                require(db.execute('PRAGMA quick_check(1)').fetchone()==('ok',),'SQLite integrity: '+str(path))
+            finally:
+                db.close()
+
+
+def resume_timer(ident,enable):
+    # The timer never supplies confirmation or credentials. A live UI holds the lock.
+    name = 'rfs-migration-'+ident
+    timer,service = (UNIT_DIR/(name+suffix) for suffix in ('.timer','.service'))
+    if enable:
+        service.write_text('[Unit]\nAfter=network-online.target\nWants=network-online.target\n'
+                           '[Service]\nType=oneshot\nTimeoutStartSec=infinity\n'
+                           'StandardError=null\nExecStart=/usr/bin/python3 -B /opt/routerforge-server/migration.py --resume '+ident+'\n')
+        timer.write_text('[Timer]\nOnActiveSec=60s\nOnUnitInactiveSec=90s\nAccuracySec=5s\n'
+                         '[Install]\nWantedBy=timers.target\n')
+        call('systemctl','daemon-reload')
+        call('systemctl','enable','--now',timer.name)
+    elif timer.exists():
+        call('systemctl','disable','--now',timer.name)
+        timer.unlink()
+        service.unlink(missing_ok=True)
+        call('systemctl','daemon-reload')
+
+
+def recover_source(s,src,remote,phase):
+    # Keep the destination fenced until the next explicit cutover.
+    phase('recovering')
+    if src['docker'] and call('systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
+        running = call('docker','ps','-q','--no-trunc').split()
+        containers(call,running,True)
+    loaded = [u for u in s['units'] if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
+    control(call,loaded,True,s['id'])
+    require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
+    control(remote,s['units'],False,s['id'])
+    containers(remote,src['docker'],False)
+    s.update(fenced=False,docker_frozen=False,source_recovered=True)
+    phase('retry')
+    print('Source restored. Target fenced. Staging retained. Target packages and system changes remain.')
 
 
 
@@ -300,7 +429,7 @@ def copy_tree(src,dst,mapping=(),exact=False):
     if directory:
         dst.mkdir(exist_ok=True)
         if exact:
-            args.append('--delete')
+            args.extend(['--delete','--checksum'])
         args.extend(['--exclude=.ssh','--exclude=90-rfs-*.conf'])
         if dst==Path('/usr/local/bin'):
             args.extend(['--exclude=rfs','--exclude=vps-manager'])
@@ -348,7 +477,12 @@ def install_packages(job,src,dst):
         names += ['dkms','linux-headers-'+release]
     if not names:
         return
-    run = backup.deploy_command
+    def run(argv,**kwargs):
+        # APT output can include authenticated repository URLs.
+        if argv[0] in ('apt-get','unshare') and not kwargs.get('capture'):
+            print('APT / '+argv[0],flush=True)
+            kwargs['capture']=True
+        return backup.deploy_command(argv,**kwargs)
     run(['apt-get','update'],timeout=600)
     # Pin versions that the target repositories still publish.
     available = {}
@@ -357,6 +491,10 @@ def install_packages(job,src,dst):
             parts = [v.strip() for v in line.split('|')]
             if len(parts)>1:
                 available.setdefault(parts[0],set()).add(parts[1])
+    for name in names:
+        if name.startswith(('docker-ce','docker.io','containerd','postgresql-','mysql-server','mariadb-server')):
+            if available.get(name) and versions.get(name) not in available[name]:
+                print('APT candidate differs:',name,flush=True)
     if dkms and not available.get('linux-headers-'+release) and not Path('/lib/modules',release,'build/Makefile').exists():
         run([*backup.APT_RECOVERY_FLAGS,'-y','install','linux-generic','linux-headers-generic'],timeout=3600)
         (job/'reboot').write_text(release)
@@ -366,8 +504,10 @@ def install_packages(job,src,dst):
     try:
         preview = run([*flags,'-s','install',*pinned],capture=True,timeout=240)
     except backup.Failure:
-        pinned = names
-        preview = run([*flags,'-s','install',*names],capture=True,timeout=240)
+        # Keep exact versions for stateful runtimes when relaxing unrelated pins.
+        pinned = [x if x.startswith(('docker','containerd','postgresql','mysql','mariadb','redis','mongodb'))
+                  else x.split('=',1)[0] for x in pinned]
+        preview = run([*flags,'-s','install',*pinned],capture=True,timeout=240)
     for line in preview.splitlines():
         require(not line.startswith('Remv '),line)
         if re.match(r'^Inst \S+ \[',line) and backup.protected_package(line.split()[1]):
@@ -398,6 +538,7 @@ def install_packages(job,src,dst):
     backup.atomic_json(job/'version-differences.json',{n:[v,installed.get(n)] for n,v in versions.items()
                         if not backup.protected_package(n) and installed.get(n)!=v})
     if dkms:
+        require(Path('/lib/modules',release,'build/Makefile').is_file(),'Kernel headers unavailable')
         for mod,version in re.findall(r'(?m)^([\w.-]+)/([\w.+~-]+)',src['dkms']):
             if Path('/usr/src',mod+'-'+version,'dkms.conf').exists() and not Path('/var/lib/dkms',mod,version).exists():
                 run(['dkms','add','-m',mod,'-v',version],timeout=120)
@@ -455,6 +596,7 @@ def worker(ident,operation):
         for unit in s['units']:
             state = call('systemctl','show','-p','ActiveState','--value',unit).strip()
             require(state in ('inactive','failed'),unit+' still running')
+    issues = set()
     for name in s['paths']:
         if name.startswith(('/etc/apt/','/usr/share/keyrings/','/usr/src/'))!=prepare:
             continue
@@ -482,9 +624,9 @@ def worker(ident,operation):
         if not prepare and name not in src.get('mounts',[])[:1] and not name.startswith(('/var/lib/','/home/','/root/cert')):
             if staged.is_dir() and not staged.is_symlink():
                 for child in staged.rglob('*'):
-                    adapt(child,src['route'],dst['route'])
+                    adapt(child,src['route'],dst['route'],issues)
             else:
-                adapt(staged,src['route'],dst['route'])
+                adapt(staged,src['route'],dst['route'],issues)
         print('Restore',name,flush=True)
         store = name in ('/var/lib/docker','/var/lib/containerd') or name in src.get('mounts',[])[:1]
         if not store and name.startswith(('/opt/','/home/','/srv/','/var/www/')) and staged.is_dir() and not staged.is_symlink():
@@ -510,6 +652,8 @@ def worker(ident,operation):
             dest.chmod(0o644)
         install_packages(job,src,dst)
         return
+    backup.atomic_json(job/'review.json',[(str(Path(path).relative_to(job/'stage')),n)
+                                         for path,n in sorted(issues)])
     jail = Path('/etc/fail2ban')
     if jail.is_dir():
         for config in [*jail.glob('jail.*'),*jail.glob('jail.d/*')]:
@@ -564,11 +708,15 @@ def control(cmd,units,stop,ident):
             cmd('rm','-f',guard)
     cmd('systemctl','daemon-reload')
     cmd('systemctl','stop' if stop else 'start',*units)
+    restarts = {}
     for delay in ([0] if stop else [2,5,10]):
         time.sleep(delay)
         for unit in units:
             state = cmd('systemctl','show','--value','-p','ActiveState',unit).strip()
             require(state==('inactive' if stop else 'active'),unit+' '+state)
+            if not stop and unit.endswith('.service'):
+                count = cmd('systemctl','show','--value','-p','NRestarts',unit).strip()
+                require(restarts.setdefault(unit,count)==count,unit+' restarting')
 
 
 def containers(cmd,ids,stop):
@@ -601,8 +749,23 @@ def sync(ssh,peer,stage,paths,final):
                  '--exclude=/etc/ssl/private/ssl-cert-snakeoil.key','--exclude=/home/*/.gnupg'])
     if final:
         args.append('--checksum')
-    result = subprocess.run([*args,peer+':/',str(stage)+'/'])
-    require(result.returncode==0 or (not final and result.returncode==24),'rsync '+str(result.returncode))
+    args.extend(['--timeout=120','--stats','--human-readable','--outbuf=L'])
+    if not final:
+        import shutil
+        def estimate():
+            return subprocess.check_output([*(x for x in args if x!='--human-readable'),'--dry-run','--info=progress0',
+                peer+':/',str(stage)+'/'],text=True,env={**os.environ,'LC_ALL':'C'})
+        stats = retry(estimate,(10,12,30,35,255))
+        match = re.search(r'Total transferred file size: ([0-9,]+)',stats)
+        if match:
+            pending = int(match[1].replace(',',''))
+            print(f'Staging: {pending//2**20} MiB pending',flush=True)
+            require(shutil.disk_usage(stage).free>pending+256*2**20,'Insufficient staging space')
+    def transfer():
+        result = subprocess.run([*args,peer+':/',str(stage)+'/'])
+        if final or result.returncode!=24:
+            result.check_returncode()
+    retry(transfer,(10,12,30,35,255))
 
 
 def network(job,src,dst,undo=False):
@@ -625,12 +788,18 @@ def network(job,src,dst,undo=False):
             call(*args)
             applied.append(args)
             backup.atomic_json(journal,applied)
-    if 'Status: active' in src['ufw'] and 'Status: active' in dst['ufw']:
+    if 'Status: active' in src['ufw'] and 'Status: active' in call('sh','-c','LC_ALL=C ufw status verbose 2>/dev/null || true'):
         for port in re.findall(r'(?m)^(\d+(?:/(?:tcp|udp))?)\s+ALLOW(?: IN)?\s+Anywhere\s*$',src['ufw']):
             if not re.search(r'(?m)^'+re.escape(port)+r'\s+',dst['ufw']):
                 add(['ufw','allow',port])
                 require(re.search(r'(?m)^'+re.escape(port)+r'\s+ALLOW',call('env','LC_ALL=C','ufw','status','verbose')),
                         'UFW rule missing: '+port)
+    # Only point-to-point tunnel forwarding. Never replace the host's default policy.
+    for line in src.get('forward','').splitlines():
+        if not re.fullmatch(r'-A FORWARD -[io] (?:tun|awg|wg)[\w.-]* -j ACCEPT',line):
+            continue
+        if Path('/sys/class/net',line.split()[3]).exists() and line not in call('iptables','-S','FORWARD').splitlines():
+            add(['iptables','-w','-t','filter',*line.split()])
     for line in src['nat'].splitlines():
         # Replay tunnel egress only. Do not copy Docker, provider or SSH DNAT chains.
         if not re.fullmatch(r'-A POSTROUTING -s [0-9./]+ -o [\w.-]+ -j MASQUERADE',line):
@@ -653,23 +822,37 @@ def network(job,src,dst,undo=False):
 
 
 
-def main(lang):
+def main(lang,automatic=None):
     import backup
     import software_inventory
     os.umask(0o077)
     root = backup.private_dir(Path('/var/lib/routerforge-server/migration'))
     state = root / 'current.json'
-    choice = input('1 Start migration / 2 Resume / 3 Cancel / 0 Back > ' if lang == 'en' else
+    choice = '2' if automatic else input('1 Start migration / 2 Resume / 3 Cancel / 0 Back > ' if lang == 'en' else
                    '1 Начать миграцию / 2 Продолжить миграцию / 3 Отменить миграцию / 0 Назад > ')
     def prompt(ru,en):
         return input(en if lang=='en' else ru)
     if choice not in ('1','2','3'):
         return
     with migration_lock(root):
+        s = json.loads(state.read_text()) if state.exists() else {}
+        if automatic:
+            if s.get('id')!=automatic or s['phase'] in ('done','cancelled','ready','retry','undo','restart-source'):
+                resume_timer(automatic,False)
+                return
+            if s.get('resume_count',0)>=3:
+                resume_timer(automatic,False)
+                return
+            s['resume_count']=s.get('resume_count',0)+1
+            backup.atomic_json(state,s)
         engine = backup.Engine()
         for prior in backup.runs(engine):
             if prior['operation']=='migration' and prior['state'] not in backup.TERMINAL:
-                follow(engine,prior)
+                try:
+                    follow(engine,prior)
+                except ValueError:
+                    if prior.get('profile')!=s.get('id'):
+                        raise
         s = json.loads(state.read_text()) if state.exists() else {}
         if choice == '1':
             require(not s or s['phase']=='cancelled', 'Existing operation')
@@ -678,6 +861,8 @@ def main(lang):
             s = dict(id=uuid.uuid4().hex,host=host,port=int(prompt('Порт [22] > ','Port [22] > ') or 22),
                      key=prompt('Путь к ключу [пароль или стандартный ключ] > ','Key path [password/default] > '),phase='inventory')
         require(s and s['phase']!='cancelled','No operation')
+        if not automatic:
+            s['resume_count']=0
         job = backup.private_dir(root / s['id'])
         stage = backup.private_dir(job / 'stage')
         print(job)
@@ -685,24 +870,36 @@ def main(lang):
             raise ValueError('Legacy operation state requires the matching migration version')
 
         def phase(value):
+            if value!=s.get('phase'):
+                s['resume_count']=0
             s['phase'] = value
             backup.atomic_json(state,s)
-            print(value,flush=True)
+            labels = {'initial':'Первичная синхронизация','prepare':'Подготовка пакетов и ядра',
+                      'ready':'Проверка готовности цели','final':'Остановка и финальная синхронизация',
+                      'publish':'Восстановление приложений','start':'Запуск и проверка служб',
+                      'recovering':'Возврат служб на источник','retry':'Источник восстановлен, повтор доступен',
+                      'undo':'Откат изменений','done':'Миграция завершена','inventory':'Инвентаризация'}
+            print(labels.get(value,value) if lang=='ru' else value,flush=True)
             with (job / 'operation.log').open('a') as log:
                 print(backup.utc(),value,file=log)
+            if value in ('done','cancelled','retry'):
+                resume_timer(s['id'],False)
 
         phase(s['phase'])
         if choice=='3' and s['phase'] in ('inventory','initial'):
             phase('cancelled')
             return
-        ssh = ['ssh','-p',str(s['port']),'-o','ControlMaster=auto','-o','ControlPersist=60',
+        ssh = ['ssh','-p',str(s['port']),'-o','ControlMaster=auto','-o','ControlPersist=600',
+               '-o','ConnectTimeout=15','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',
                '-S',str(job / 'ssh')]
         if s['key']:
             ssh.extend(['-i',s['key']])
+        if automatic:
+            ssh.extend(['-o','BatchMode=yes'])
         peer = 'root@'+s['host']
 
         def remote(*args):
-            return call(*ssh,peer,shlex.join(args))
+            return retry(lambda:call(*ssh,peer,shlex.join(args)))
 
         if s['phase']=='inventory':
             import shutil
@@ -717,34 +914,53 @@ def main(lang):
             remote('sh','-c','command -v rsync >/dev/null || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get --no-remove -y install rsync)')
             dst['software'] = software_inventory.scan()
             probe = Path(software_inventory.__file__).read_text()
-            src['software'] = json.loads(subprocess.check_output([*ssh,peer,'python3 -B -'],
-                text=True,input=probe.split("if __name__==")[0]+'\nprint(json.dumps(scan()))\n'))
+            src['software'] = json.loads(retry(lambda:subprocess.check_output([*ssh,peer,'python3 -B -'],
+                text=True,input=probe.split("if __name__==")[0]+'\nprint(json.dumps(scan()))\n')))
+            # Persist dependency paths without credentials, command arguments or repository URLs.
+            for host_data in (src,dst):
+                host_data['definitions'] = '\n'.join(re.findall(
+                    r'(?<![\w.])/(?:etc|opt|srv|usr/local|root|var/lib|var/www|usr/lib/systemd/system)/[\w+./@-]+',
+                    host_data.get('definitions','')))
+                host_data['sources'] = re.sub(r'(://)[^/\s]+@',r'\1',host_data['sources'])
+                host_data['legacy'] = '\n'.join(line for line in host_data['legacy'].splitlines()
+                                                if not re.search(r'://[^/\s]+@',line))
             backup.atomic_json(job/'source.json',src)
             backup.atomic_json(job/'target.json',dst)
             paths = discover(src,dst,remote)
             s.update(machine=src['machine'],units=src['apps'],paths=paths)
             print('Source units:',*s['units'])
-            print('Paths:',*paths)
+            print('Paths:',len(paths))
+            resume_timer(s['id'],True)
             phase('initial')
 
-        require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
+        if s['phase'] not in ('final','publish','start','recovering'):
+            require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
         src,dst = [json.loads((job/(name+'.json')).read_text()) for name in ('source','target')]
         units = s['units']
         enabled = sorted(set(app_units(src['enabled']))-set(app_units(dst['enabled'])))
         original = sorted(set(dst['apps']) & set(units))
 
+        if s['phase']=='recovering':
+            recover_source(s,src,remote,phase)
+            return
         if choice=='3' or s['phase'] in ('undo','restart-source'):
             if prompt('Отбросить изменения на цели и вернуть службы на источник? ROLLBACK > ','Discard target writes and restart source? ROLLBACK > ')!='ROLLBACK':
                 return
             if s['phase']!='restart-source':
                 if s['phase']!='undo':
-                    s['undo_stop']=s['phase'] in ('start','done','publish')
+                    s['undo_stop']=s['phase'] in ('start','done','publish','retry')
                     phase('undo')
                 if s.get('undo_stop'):
                     loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
                     if src['docker'] and call('systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
-                        containers(call,src['docker'],True)
+                        containers(call,call('docker','ps','-q','--no-trunc').split(),True)
                     control(call,loaded,True,s['id'])
+                if s.get('fenced'):
+                    control(remote,units,False,s['id'])
+                    containers(remote,src['docker'],False)
+                    s.update(fenced=False,source_recovered=True)
+                    backup.atomic_json(state,s)
+                if s.get('undo_stop'):
                     network(job,src,dst,True)
                     for unit in s.get('enabled',[]):
                         if unit in loaded:
@@ -760,9 +976,10 @@ def main(lang):
                 guard = UNIT_DIR/(unit+'.d')/('90-rfs-'+s['id']+'.conf')
                 guard.unlink(missing_ok=True)
             call('systemctl','daemon-reload')
-            if original and s.get('fenced'):
+            if original and (s.get('fenced') or s.get('source_recovered')):
                 call('systemctl','start',*original)
             phase('cancelled')
+            print('Cleanup finished. Target package, kernel and system changes may remain.')
             return
         if s['phase']=='initial':
             sync(ssh,peer,stage,s['paths'],False)
@@ -771,7 +988,7 @@ def main(lang):
             # Keep newly installed services gated across maintainer scripts and reboots.
             for unit in set(units)-set(dst['apps']):
                 guard = UNIT_DIR/(unit+'.d')/('90-rfs-'+s['id']+'.conf')
-                guard.parent.mkdir(exist_ok=True)
+                guard.parent.mkdir(mode=0o755,exist_ok=True)
                 guard.write_text('[Unit]\nConditionPathExists=/run/rfs-'+s['id']+'\n')
             call('systemctl','daemon-reload')
             reboot = job/'reboot'
@@ -780,65 +997,105 @@ def main(lang):
             if not reboot.exists():
                 dispatch(s)
             if reboot.exists():
-                if prompt('Перезагрузить цель и затем продолжить миграцию? REBOOT > ','Reboot target, then resume migration? REBOOT > ')=='REBOOT':
+                if not automatic and prompt('Перезагрузить цель и затем продолжить миграцию? REBOOT > ','Reboot target, then resume migration? REBOOT > ')=='REBOOT':
                     call('systemctl','reboot')
                 return
             phase('ready')
-        if s['phase']=='ready':
-            print('Stop:',*units)
-            if prompt('Остановить прикладные службы на источнике? STOP > ','Stop application services on source? STOP > ')!='STOP':
+        if s['phase'] in ('ready','retry'):
+            if automatic:
                 return
-            s['fenced']=True
-            phase('final')
-        if s['phase']=='final':
-            if 'docker_store' in src and remote('systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
-                if not s.get('docker_frozen'):
-                    src['docker_store'] = docker_store(remote)
-                    src['docker'] = remote('docker','ps','-q','--no-trunc').split()
-                    backup.atomic_json(job/'source.json',src)
-                    s['docker_frozen']=True
-                    backup.atomic_json(state,s)
-                containers(remote,src['docker'],True)
-                require(not remote('docker','ps','-q').strip(),'Docker writers still running')
-            control(remote,units,True,s['id'])
-            loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
-            control(call,loaded,True,s['id'])
             s['paths'] = discover(src,dst,remote)
-            sync(ssh,peer,stage,s['paths'],True)
-            phase('publish')
-        if s['phase']=='publish':
-            dispatch(s)
-            s['published']=True
-            s['enabled']=[]
-            phase('start')
-        if s['phase']=='start':
             for unit in units:
-                require(remote('systemctl','show','--value','-p','ActiveState',unit).strip()=='inactive',
-                        unit+' restarted on source')
-            for unit in enabled:
-                if unit not in s['enabled'] and call('systemctl','show','-p','LoadState','--value',unit).strip()=='loaded':
-                    call('systemctl','enable',unit)
-                    s['enabled'].append(unit)
-                    backup.atomic_json(state,s)
-            control(call,units,False,s['id'])
-            containers(call,src['docker'],False)
-            verify_store(src)
-            network(job,src,dst)
-            require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+                require(UNIT.fullmatch(unit) and not SYSTEM.match(unit),unit)
+                if call('systemctl','show','-p','LoadState','--value',unit).strip()!='loaded':
+                    template = re.sub(r'@[^.]+\.', '@.',unit)
+                    require(any((stage/folder/name).is_file() for name in (unit,template)
+                            for folder in ('etc/systemd/system','usr/lib/systemd/system')),
+                            'Missing unit on target and stage: '+unit)
+            resources(stage,s['paths'])
             if dst.get('ssh_ports'):
                 call('sshd','-t')
                 require(call('sh','-c',"sshd -T | sed -n 's/^port //p'")==dst['ssh_ports'],'SSH ports changed')
-            phase('done')
+            require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+            print('Stop:',*units)
+            if prompt('Остановить прикладные службы на источнике? STOP > ','Stop application services on source? STOP > ')!='STOP':
+                return
+            resume_timer(s['id'],True)
+            s['fenced']=True
+            phase('final')
+        try:
+            if s['phase'] in ('final','publish','start'):
+                require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
+            if s['phase']=='final':
+                if 'docker_store' in src and remote('systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
+                    if not s.get('docker_frozen'):
+                        src['docker_store'] = docker_store(remote)
+                        src['docker'] = remote('docker','ps','-q','--no-trunc').split()
+                        backup.atomic_json(job/'source.json',src)
+                        s['docker_frozen']=True
+                        backup.atomic_json(state,s)
+                    containers(remote,src['docker'],True)
+                    require(not remote('docker','ps','-q').strip(),'Docker writers still running')
+                control(remote,units,True,s['id'])
+                loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
+                control(call,loaded,True,s['id'])
+                sync(ssh,peer,stage,s['paths'],True)
+                verify_sqlite(stage,s['paths'])
+                phase('publish')
+            if s['phase']=='publish':
+                dispatch(s)
+                s['published']=True
+                s.setdefault('enabled',[])
+                phase('start')
+            if s['phase']=='start':
+                for unit in units:
+                    require(remote('systemctl','show','--value','-p','ActiveState',unit).strip()=='inactive',
+                            unit+' restarted on source')
+                for unit in enabled:
+                    if unit not in s['enabled'] and call('systemctl','show','-p','LoadState','--value',unit).strip()=='loaded':
+                        call('systemctl','enable',unit)
+                        s['enabled'].append(unit)
+                        backup.atomic_json(state,s)
+                control(call,units,False,s['id'])
+                containers(call,src['docker'],False)
+                verify_store(src)
+                network(job,src,dst)
+                require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+                if dst.get('ssh_ports'):
+                    call('sshd','-t')
+                    require(call('sh','-c',"sshd -T | sed -n 's/^port //p'")==dst['ssh_ports'],'SSH ports changed')
+                phase('done')
+        except Exception as error:
+            if s['phase'] in ('final','publish','start'):
+                with (job/'operation.log').open('a') as log:
+                    print(backup.utc(),s['phase'],type(error).__name__,file=log)
+                recover_source(s,src,remote,phase)
+            raise
         report = 'DNS A/AAAA, client endpoints: '+s['host']+' -> '+call('hostname','-I')
-        report += '\nOld route: '+src.get('route','')+'\nNew route: '+dst.get('route','')
-        report += '\nSource policy rules\n'+src.get('rules','')+'\nTarget policy rules\n'+call('ip','rule')
-        report += '\nSource NAT\n'+src.get('nat','')+'\nTarget NAT\n'+call(
-            'sh','-c','if command -v iptables-save >/dev/null; then iptables-save -t nat; fi')
-        report += '\nSource firewall\n'+src['ufw']+'\nTarget firewall\n'+call(
-            'sh','-c','if command -v ufw >/dev/null; then LC_ALL=C ufw status verbose; fi')
+        review = job/'review.json'
+        references = json.loads(review.read_text()) if review.exists() else []
+        report += f'\nReview IP/interface references: {len(references)}'
+        report += ''.join(f'\n/{path}:{number}' for path,number in references[:20])
+        if len(references)>20:
+            report += '\n'+str(review)
+        report += '\nFirewall, NAT and policy snapshots: '+str(job/'network-review.json')
+        backup.atomic_json(job/'network-review.json',{k:[src.get(k,''),call('sh','-c',cmd)] for k,cmd in {
+            'sets':'ipset list -name 2>/dev/null || true','forward':'iptables -S FORWARD 2>/dev/null || true',
+            'nft':'nft list tables 2>/dev/null || true',
+            'rules':'ip rule','ufw':'if command -v ufw >/dev/null; then LC_ALL=C ufw status verbose; fi',
+            'nat':'if command -v iptables-save >/dev/null; then iptables-save -t nat; fi'}.items()})
         (job/'report.txt').write_text(report)
         print(report)
 
 
 if __name__=='__main__':
-    main(sys.argv[1])
+    auto = sys.argv[2] if len(sys.argv)==3 and sys.argv[1]=='--resume' else None
+    if auto:
+        require(re.fullmatch('[a-f0-9]{32}',auto),'Invalid operation')
+    try:
+        main(sys.argv[1],auto)
+    except BlockingIOError:
+        if not auto:
+            raise SystemExit('Migration already running')
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(f'Command failed (rc={exc.returncode})') from None
