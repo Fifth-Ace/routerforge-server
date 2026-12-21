@@ -16,6 +16,132 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_inventory_preserves_bridge_options(self):
+        from unittest.mock import patch
+        opts={'com.docker.network.driver.mtu':'1420','com.docker.network.bridge.name':'amn0'}
+        row=dict(Name='appnet',Id='f'*64,Driver='bridge',Scope='local',Options=opts,
+                 IPAM=dict(Driver='default',Config=[dict(Subnet='172.29.51.0/24',Gateway='172.29.51.1')]))
+        def capture():
+            replies=[subprocess.CompletedProcess([],0,s) for s in ('','','net1\n',json.dumps(row))]
+            with patch.object(b.Path,'exists',return_value=True),patch.object(b.shutil,'which',return_value='/usr/bin/docker'),patch.object(b.subprocess,'run',side_effect=replies):
+                return {'docker':b.docker_inventory()}
+        inv=capture()
+        profile=b.env_network_recipe(endpoint(),{'NetworkMode':'appnet'},inv)[2][0]
+        self.assertEqual(profile['options'],opts)
+        self.assertFalse(profile['legacy'])
+        opts['unknown']='private-value'
+        inv=capture()
+        self.assertNotIn('private-value',json.dumps(inv))
+        with self.assertRaisesRegex(b.Failure,'BRIDGE_OPTIONS_UNSUPPORTED'):
+            b.env_network_recipe(endpoint(),{'NetworkMode':'appnet'},inv)
+
+    def test_old_awg_bridge(self):
+        import tempfile
+        from unittest.mock import patch
+        net='amnezia-dns-net'
+        row=dict(Name=net,Id='f'*64,Driver='bridge',Scope='local',EnableIPv6=False,Internal=False,Options=True,
+                 IPAM=dict(Driver='default',Options=False,Config=[dict(Subnet='172.29.172.0/24',Gateway='172.29.172.1',UnsupportedOptions=False)]))
+        name='amnezia-awg2';ident='e'*64
+        inv=dict(docker=dict(networks=[row],containers=[dict(name=name,status='Up 5 minutes')]))
+        cfg=endpoint(net,'172.29.172.2','172.29.172.1')
+        cfg.update(Name='/'+name,Config={'Image':name},Image='sha256:'+ident,MountPoints={'/lib/modules':dict(Source='/lib/modules',Type='bind',RW=True)})
+        host=dict(NetworkMode=net,CapAdd=['NET_ADMIN','SYS_MODULE'])
+        mode,eps,profiles=b.env_network_recipe(cfg,host,inv)
+        self.assertEqual(profiles,[dict(name=net,legacy=True,options_missing=True,subnet='172.29.172.0/24',gateway='172.29.172.1')])
+        self.assertNotIn('IPAMConfig',eps[net])
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve()
+            (root/'var/lib/docker/containers'/ident).mkdir(parents=True)
+            diff=root/'diff';diff.mkdir()
+            with patch.object(b,'env_container_config',return_value=(cfg,host)),patch.object(b,'env_overlay_diff',return_value=diff),patch.object(b,'env_host_modules',return_value='/usr/lib/modules'),patch.object(b,'awg_action',return_value='loaded'):
+                item=b.env_standalone_items(root,inv,[],set())[0]
+                self.assertEqual(item['state'],'ready')
+                self.assertTrue(item['network_defaults'] and item['network_review'])
+                self.assertFalse(item['default_select'])
+                spec=b.env_container_spec(root,ident,name,inv,[],planned=True)[0]
+                self.assertEqual(spec['HostConfig']['CapAdd'],['NET_ADMIN'])
+                self.assertTrue(spec['HostConfig']['Mounts'][0]['ReadOnly'])
+        row['Internal']=True
+        with self.assertRaisesRegex(b.Failure,'DRIVER_UNSUPPORTED'):b.env_network_recipe(cfg,host,inv)
+        row.update(Internal=False,Options=False)
+        self.assertFalse(b.env_network_recipe(cfg,host,inv)[2][0]['legacy'])
+
+    def stats_fixture(self):
+        import tempfile
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        base=Path(temp.name).resolve()
+        root=base/'stage';target=base/'target'
+        src=root/b.ANTISCAN_STATE[1:];dst=target/b.ANTISCAN_STATE[1:]
+        (target/'run').mkdir(parents=True)
+        script=target/'usr/local/bin/antiscan-aggregate-logs.sh'
+        script.parent.mkdir(parents=True)
+        script.write_text('state = json.loads(state_path.read_text(encoding="utf-8"))\n# '+b.ANTISCAN_STATE)
+        for f in (src,dst):f.parent.mkdir(parents=True)
+        src.write_text('{"version":1,"rows":{"v4":{}}}')
+        dst.write_bytes(bytes.fromhex('0fff89040102ff8a')+b'old');dst.chmod(0o600)
+        return root,target,src,dst
+
+    def test_stats_selected_timer_backup_verify_retry(self):
+        root,target,src,dst=self.stats_fixture()
+        original=dst.read_bytes()
+        timer='antiscan-aggregate.timer';service='antiscan-aggregate.service'
+        for folder in (root,target):
+            u=folder/'etc/systemd/system';(u/'timers.target.wants').mkdir(parents=True)
+            (u/service).write_text('[Service]\nExecStart=/usr/local/bin/antiscan-aggregate-logs.sh\n')
+            (u/'timers.target.wants'/timer).symlink_to('../'+timer)
+            (u/timer).write_text('[Timer]\nOnBootSec=1min\n[Install]\nWantedBy=timers.target\n')
+        items=[dict(kind='unit-definition',name=service,state='restored',id='s')]
+        completed={b.deploy_item_id('schedule','/etc/systemd/system/'+timer)}
+        b.recovery_timers(root,target,items,completed,[])
+        item=items[-1]
+        self.assertEqual(item['state'],'ready')
+        self.assertTrue(item['stats_repair'])
+        self.assertFalse(item['default_select'])
+        self.assertEqual(dst.read_bytes(),original)
+        calls=[]
+        def run(args,**kw):
+            calls.append(args)
+            if args[1]=='start':self.assertEqual(src.read_bytes(),dst.read_bytes())
+            return {'is-active':'active','is-enabled':'enabled','show':'loaded\ninactive\nsuccess'}.get(args[1])
+        result=b.restore_timer(root,item,target,run)
+        self.assertTrue(result['execution_verified'])
+        self.assertEqual(Path(result['stats_backup']).read_bytes(),original)
+        self.assertEqual(dst.stat().st_mode&0o777,0o600)
+        self.assertIn(['systemctl','start',service],calls)
+        b.recovery_timers(root,target,items,completed,[])
+        self.assertEqual(items[-1]['state'],'restored')
+        self.assertNotIn('stats_repair',items[-1])
+
+    def test_stats_failed_replace_keeps_original_and_allows_retry(self):
+        from unittest.mock import patch
+        root,target,src,dst=self.stats_fixture()
+        item=b.stats_repair_plan(root,target);original=dst.read_bytes()
+        with patch.object(b.os,'replace',side_effect=OSError('no space')):
+            with self.assertRaises(OSError):b.restore_stats(root,target,item)
+        self.assertEqual(list(dst.parent.iterdir()),[dst])
+        self.assertEqual(dst.read_bytes(),original)
+        self.assertEqual(b.stats_repair_plan(root,target),item)
+        self.assertEqual(b.restore_stats(root,target,item).read_bytes(),original)
+
+    def test_stats_refuse_changed_or_unknown(self):
+        root,target,src,dst=self.stats_fixture()
+        item=b.stats_repair_plan(root,target);self.assertTrue(item)
+        original=dst.read_bytes()
+        for bad in (b'\xff',b'{}',b'{"version":1,"rows":[]}',b'{"version":1,"rows":{},"rows":{}}'):
+            src.write_bytes(bad)
+            self.assertFalse(b.stats_repair_plan(root,target))
+        src.write_text('{"version":1,"rows":{}}')
+        with self.assertRaisesRegex(b.Failure,'STATS_CHANGED'):b.restore_stats(root,target,item)
+        self.assertEqual(dst.read_bytes(),original)
+        item=b.stats_repair_plan(root,target)
+        dst.write_bytes(original+b'changed')
+        with self.assertRaisesRegex(b.Failure,'STATS_CHANGED'):b.restore_stats(root,target,item)
+        dst.write_bytes(src.read_bytes())
+        self.assertFalse(b.stats_repair_plan(root,target))
+        dst.write_bytes(b'unknown')
+        self.assertFalse(b.stats_repair_plan(root,target))
+        self.assertEqual(list(dst.parent.iterdir()),[dst])
+
     def test_preflight_has_size_and_accepts_legacy(self):
         import tempfile
         from unittest.mock import patch

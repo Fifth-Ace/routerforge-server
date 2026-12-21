@@ -480,7 +480,11 @@ def docker_inventory():
             try:
                 obj=json.loads(raw_network)
                 row={k:obj.get(k) for k in ('Name','Id','Driver','Scope','EnableIPv6','Internal','Ingress','ConfigOnly')}
-                row['Options']=bool(obj.get('Options'));ipam=obj.get('IPAM') or {};pool=[]
+                # Retain supported settings only. Never copy arbitrary driver secrets.
+                try:row['Options']=bridge_options(obj)
+                except Failure:
+                    row.update(Options={},UnsupportedOptions=True)
+                ipam=obj.get('IPAM') or {};pool=[]
                 for config in ipam.get('Config') or []:
                     if not isinstance(config,dict):continue
                     pool.append({**{k:config.get(k) for k in ('Subnet','Gateway')},'UnsupportedOptions':any(bool(v) for k,v in config.items() if k not in ('Subnet','Gateway'))})
@@ -3062,6 +3066,58 @@ def loose_files(root,target,items,commands,owned,notes,prior=()):
             except (Failure,OSError):notes.append('File: '+name)
 
 
+ANTISCAN_STATE='/var/lib/rkn-guard/attack-stats.json'
+
+
+def stats_repair_plan(root,target):
+    # Only migrate a known binary state when the installed reader requires
+    # a v1 JSON object and the archive contains a usable replacement.
+    try:
+        dst=deploy_inside(target,ANTISCAN_STATE)
+        if not dst.is_file() or dst.stat().st_size>32*1024*1024 or dst.stat().st_nlink!=1:return {}
+        with dst.open('rb') as f:
+            if f.read(8)!=bytes.fromhex('0fff89040102ff8a'):return {}
+        script=deploy_read(target,'/usr/local/bin/antiscan-aggregate-logs.sh',524288)
+        if 'json.loads(state_path.read_text(' not in script or ANTISCAN_STATE not in script:return {}
+        src=deploy_inside(root,ANTISCAN_STATE)
+        if not src.is_file() or src.stat().st_size>32*1024*1024:return {}
+        raw=src.read_bytes()
+        parsed=json.loads(raw.decode('utf-8'),object_pairs_hook=unique_pairs)
+        if not isinstance(parsed,dict) or type(parsed.get('version')) is not int or parsed.get('version')!=1 or not isinstance(parsed.get('rows'),dict):return {}
+        return dict(stats_repair=True,stats_sha=hashlib.sha256(raw).hexdigest(),stats_old=file_digest(dst)[1])
+    except (Failure,RFFError,OSError,ValueError,RecursionError):return {}
+
+
+def restore_stats(root,target,item):
+    dst=deploy_inside(target,ANTISCAN_STATE)
+    env_safe_config_dir(dst.parent)
+    lock=deploy_inside(target,'/run/rkn-guard-stats.lock')
+    with os.fdopen(os.open(lock,os.O_CREAT|os.O_WRONLY|os.O_NOFOLLOW|os.O_NONBLOCK,0o600),'wb') as guard:
+        need(stat.S_ISREG(os.fstat(guard.fileno()).st_mode),'DEPLOY_STATS_LOCK_INVALID')
+        deadline=time.monotonic()+5
+        while True:
+            try:fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB);break
+            except BlockingIOError:
+                need(time.monotonic()<deadline,'DEPLOY_STATS_BUSY')
+                time.sleep(0.1)
+        current=stats_repair_plan(root,target)
+        need(current and all(item.get(k)==v for k,v in current.items()),'DEPLOY_STATS_CHANGED')
+        old=dst.with_name('.rfs-previous-attack-stats-'+uuid.uuid4().hex)
+        with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+            new=Path(tmp)/'stats'
+            shutil.copyfile(deploy_inside(root,ANTISCAN_STATE),new)
+            new.chmod(0o600)
+            need(file_digest(new)[1]==item['stats_sha'],'DEPLOY_STATS_CHANGED')
+            os.link(dst,old,follow_symlinks=False)
+            try:
+                need(not old.is_symlink() and file_digest(old)[1]==item['stats_old'] and old.samefile(dst),'DEPLOY_STATS_CHANGED')
+                os.replace(new,dst)
+            except Exception:
+                if old.samefile(dst):old.unlink()
+                raise
+        return old
+
+
 def recovery_timers(root,target,items,completed,notes):
     base='/etc/systemd/system/'
     try:folder=deploy_inside(root,base[:-1])
@@ -3084,7 +3140,11 @@ def recovery_timers(root,target,items,completed,notes):
             state='ready'
             if exists:
                 state=('restored' if ident in completed else 'ready') if timer_matches(src,dest) else 'TARGET_EXISTS'
-            items.append(dict(kind='schedule',name=base+src.name,id=ident,timer=True,enabled=enabled,service=service,state=state,default_select=False,depends=[services[service]['id']],digest=file_digest(src)[1]))
+            repair={}
+            if enabled and service=='antiscan-aggregate.service' and src.name=='antiscan-aggregate.timer' and state!='TARGET_EXISTS':
+                repair=stats_repair_plan(root,target)
+                if repair:state='ready'
+            items.append(dict(**repair,kind='schedule',name=base+src.name,id=ident,timer=True,enabled=enabled,service=service,state=state,default_select=False,depends=[services[service]['id']],digest=file_digest(src)[1]))
         except (Failure,OSError,UnicodeError):notes.append('Timer: '+src.name)
 
 
@@ -3128,7 +3188,19 @@ def restore_timer(root,item,target,call):
             except Failure:pass
         dst.unlink(missing_ok=True);call(['systemctl','daemon-reload'],timeout=30)
         raise
-    return dict(schedule_installed=True,timer=True,enabled=item['enabled'],execution_verified=False)
+    result=dict(schedule_installed=True,timer=True,enabled=item['enabled'],execution_verified=False)
+    if item.get('stats_repair') and item['enabled']:
+        need(item['service']=='antiscan-aggregate.service' and dst.name=='antiscan-aggregate.timer','DEPLOY_STATS_PLAN_INVALID')
+        previous=restore_stats(root,target,item)
+        result.update(stats_backup=str(previous))
+        print('ANTISCAN / previous state saved /',previous,flush=True)
+        try:
+            call(['systemctl','start','antiscan-aggregate.service'],timeout=120)
+            check_timer_worker(item['service'],call)
+        except Failure as exc:
+            raise Failure('DEPLOY_TIMER_SERVICE_FAILED / '+item['service']+' / '+str(exc)+' / previous='+str(previous)) from None
+        result['execution_verified']=True
+    return result
 
 
 def check_timer_worker(service,call):
@@ -3853,7 +3925,8 @@ ENV_DOCKER_DEFAULT={'NetworkMode':('','default','bridge'),'Runtime':('','runc'),
 # Old RFF archives have endpoints but not network definitions. An explicitly
 # selected legacy bridge reconstruction is not an exact driver/options restore.
 def bridge_options(row):
-    opts=row.get('Options') or {}
+    opts=row.get('Options')
+    if opts is False or opts is None:opts={}
     need(isinstance(opts,dict),'DEPLOY_CONTAINER_NETWORK_DRIVER_UNSUPPORTED')
     for key,value in opts.items():
         valid=False
@@ -3912,7 +3985,11 @@ def env_network_recipe(config,host,inventory):
             need(len(rows)==1 and (not source_id or rows[0].get('Id')==source_id),'DEPLOY_CONTAINER_NETWORK_METADATA_INVALID')
             row=rows[0];legacy=False
             need(row.get('Driver')=='bridge' and row.get('Scope')=='local' and not row.get('EnableIPv6') and not row.get('Internal') and not row.get('Ingress') and not row.get('ConfigOnly'),'DEPLOY_CONTAINER_NETWORK_DRIVER_UNSUPPORTED')
-            options=bridge_options(row)
+            need(not row.get('UnsupportedOptions'),'DEPLOY_BRIDGE_OPTIONS_UNSUPPORTED')
+            # Old catalogs retained only a flag. Keep the known IPAM config and
+            # require a reviewed bridge reconstruction rather than inventing flags.
+            missing_options=row.get('Options') is True
+            options={} if missing_options else bridge_options(row)
             alloc=row.get('IPAM') or {};pool=alloc.get('Config') or []
             need(alloc.get('Driver','default')=='default' and not alloc.get('Options') and isinstance(pool,list) and len(pool)==1 and isinstance(pool[0],dict) and not any(v for k,v in pool[0].items() if k not in ('Subnet','Gateway')),'DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED')
             subnet=ipaddress.IPv4Network(pool[0]['Subnet']);gateway=ipaddress.IPv4Address(pool[0]['Gateway'])
@@ -3938,6 +4015,7 @@ def env_network_recipe(config,host,inventory):
             endpoint['IPAMConfig']={'IPv4Address':str(addr)}
         endpoints[name]=endpoint
         profiles.append({'name':name,'subnet':str(subnet),'gateway':str(gateway),'legacy':legacy})
+        if not legacy and missing_options:profiles[-1].update(legacy=True,options_missing=True)
         if not legacy and options:profiles[-1]['options']=options
     if builtin:
         endpoints={'bridge':{},**endpoints}
@@ -4180,7 +4258,9 @@ def env_container_spec(root,ident,name,inventory,items,planned=False):
     try:mode,endpoints,profiles=env_network_recipe(config,host,inventory)
     except (ValueError,TypeError,KeyError,AttributeError):raise Failure('DEPLOY_CONTAINER_NETWORK_METADATA_INVALID') from None
     caps=host.get('CapAdd') or [];devices=host.get('Devices') or []
-    caps=portable_caps(caps,mode,config.get('MountPoints') or {},name.startswith('amnezia-awg'),planned)
+    # A validated user-defined bridge is also a bridge for capability handling.
+    cap_mode='bridge' if profiles and all(not p.get('dynamic') for p in profiles) else mode
+    caps=portable_caps(caps,cap_mode,config.get('MountPoints') or {},name.startswith('amnezia-awg'),planned)
     need(isinstance(devices,list) and all(isinstance(x,dict) and set(x)<={'PathOnHost','PathInContainer','CgroupPermissions'} and x.get('PathOnHost')==x.get('PathInContainer')=='/dev/net/tun' and isinstance(x.get('CgroupPermissions'),str) and bool(x['CgroupPermissions']) and set(x['CgroupPermissions'])<=set('rwm') for x in devices),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Devices')
     sysctls=host.get('Sysctls') or {}
     need(isinstance(sysctls,dict) and (not sysctls or mode not in ('host','none') and all(k in ('net.ipv4.conf.all.src_valid_mark','net.ipv4.ip_forward','net.ipv6.conf.all.disable_ipv6','net.ipv6.conf.all.forwarding','net.ipv6.conf.default.disable_ipv6','net.ipv6.conf.default.forwarding','net.ipv4.conf.all.route_localnet') and v in ('0','1') for k,v in sysctls.items())),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Sysctls')
@@ -4283,7 +4363,7 @@ def env_standalone_items(root,inventory,data_items,completed):
             points=source_cfg.get('MountPoints') or {}
             if isinstance(points,dict):
                 item['bind_paths']=[m['Source'] for m in points.values() if isinstance(m,dict) and m.get('Type')=='bind' and isinstance(m.get('Source'),str)]
-            if name.startswith('amnezia-awg') and source_mode in ('default','bridge') and any(isinstance(c,str) and c.upper().removeprefix('CAP_')=='SYS_MODULE' for c in source_host.get('CapAdd') or []):
+            if name.startswith('amnezia-awg') and source_mode not in ('host','none') and any(isinstance(c,str) and c.upper().removeprefix('CAP_')=='SYS_MODULE' for c in source_host.get('CapAdd') or []):
                 action=awg_action()
                 if not action:
                     recipe=archived_awg(root,inventory)
@@ -4299,6 +4379,7 @@ def env_standalone_items(root,inventory,data_items,completed):
             item.update(source_id=matches[0],depends=depends,volumes=volumes,start=status.startswith('Up '),image_mode='overlay-rebuild' if env_overlay_has_changes(env_overlay_diff(root,matches[0])) else 'exact-image')
             cfg,host=env_container_config(root,matches[0]);mode,endpoints,profiles=env_network_recipe(cfg,host,inventory)
             item.update(network_mode=mode,network_reconstructed=any(p['legacy'] for p in profiles),network_profiles=profiles,network_endpoints=endpoints)
+            if any(p.get('options_missing') for p in profiles):item.update(network_defaults=True,network_review=True)
             if item.get('bind_paths'):item['default_select']=False
             if mode=='host' or profiles or body['HostConfig'].get('Sysctls') or body['HostConfig'].get('CapAdd') or body['HostConfig'].get('Devices'):item.update(default_select=False,host_access_review=True)
             if ident in completed:item['state']='restored'
@@ -4395,6 +4476,7 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
         env_network_cleanup(networks_created,docker)
         raise
     result={'running':bool(item['start']),'volumes':len(volumes),'image_verified':True,'image_rebuilt':rebuilt,'network_mode':mode,'network_reconstructed':any(p['legacy'] for p in profiles)}
+    if any(p.get('options_missing') for p in profiles):result['network_defaults']=True
     if rebuilt:result.update(source_image_id=image_id,target_image_id=body['Image'],layer_report=layer_report)
     return result
 
