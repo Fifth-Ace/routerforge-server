@@ -51,7 +51,7 @@ for name in install.sh manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor
   [[ -f "$tmp/source/$name" && ! -L "$tmp/source/$name" ]] || { echo "FAIL: $name missing" >&2; exit 1; }
   bash -n "$tmp/source/$name"
 done
-for name in https_api.py monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py routerforge-monitor.service; do
+for name in https_api.py monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py routerforge-monitor.service; do
   [[ -f "$tmp/source/$name" && ! -L "$tmp/source/$name" ]] || { echo "FAIL: $name missing" >&2; exit 1; }
 done
 for name in management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service routerforge-management-native.socket routerforge-management-native@.service; do

@@ -64,7 +64,7 @@ rfs_geometry(){
 # Action IDs are internal only; selecting a number resolves against this catalog.
 rfs_menu_entries(){
  case "$1" in
- '') printf '%s\n' '1|Система и диагностика|VPS, Ubuntu, APT, мониторинг' '2|Управление сервером|бэкапы, Reverse Proxy' '3|SSH и защита|SSH, UFW, ICMP' '4|Установка сервисов|приложения и панели' '5|Сканирование и отчёты|TLS, GeoIP, отчёты' '7|Настройки|язык, проверка версии' 'update|Обновить RFS|установка новой сборки';;
+ '') printf '%s\n' '1|Система и диагностика|VPS, Ubuntu, APT, мониторинг' '2|Управление сервером|бэкапы, Reverse Proxy' '3|SSH и защита|SSH, UFW, ICMP' '4|Установка сервисов|приложения и панели' '5|Сканирование и отчёты|TLS, GeoIP, отчёты' '7|Настройки|язык, проверка версии' 'update|Обновить RFS|установка новой сборки' '22|Миграция сервера|SSH + rsync';;
  1) printf '%s\n' '1|Состояние VPS|ресурсы и сеть' '2|Обновить Ubuntu|системные пакеты' '21|Обновить кэш APT|списки пакетов' '18|API RouterForge|мониторинг и управление';;
  2) printf '%s\n' '20|Резервное копирование|RFF, NAS, снимки' '19|Reverse Proxy Manager|конфигурация Nginx';;
  3) printf '%s\n' '3|Подготовить SSH: указать порт вручную (без рестарта)|настройка порта' '4|Статус UFW|правила файрвола' '5|Разрешить действующие SSH-порты|правила UFW' '6|ICMP DROP (опасно — отдельно подтверждается)|фильтрация ICMP';;
@@ -316,6 +316,7 @@ rfs_menu(){
    choice=${choices[choice-1]%%|*}
    if [[ -z "$RFS_MENU_PAGE" ]]; then
      if [[ "$choice" == update ]]; then choice=10
+     elif [[ "$choice" == 22 ]]; then :
      else RFS_MENU_PAGE=$choice; continue; fi
    fi
    if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then rfs_geometry; fi
@@ -344,6 +345,7 @@ rfs_menu(){
     18) monitor_menu || info "STATE: FAIL / RC=$?";;
     19) proxy_menu || info "STATE: FAIL / RC=$?";;
     20) backup_menu || info "STATE: FAIL / RC=$?";;
+    22) python3 -B "$APP_DIR/migration.py" "$RFS_LANG" || info "STATE: FAIL / RC=$?";;
     21) rfs_action apt_refresh;;
     11) rfs_action rfs_install_third_party 3x-ui;;
     12) rfs_action rfs_install_third_party lucx-ui;;

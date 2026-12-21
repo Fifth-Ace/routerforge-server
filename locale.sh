@@ -35,6 +35,7 @@ RFS_EN['Снимки хранилища']='Repository snapshots'
 RFS_EN['Восстановить снимок']='Restore snapshot'
 RFS_EN['Извлечь снимок в отдельный каталог?']='Restore snapshot to a separate directory?'
 
+RFS_EN['Миграция сервера']='Server migration'
 RFS_EN['Резервное копирование']='Backup Center'
 RFS_EN['Установить / проверить Restic']='Install / check Restic'
 RFS_EN['Установить Restic?']='Install Restic?'
