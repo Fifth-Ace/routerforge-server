@@ -3218,6 +3218,10 @@ def final_health(chosen,report,incomplete,call):
             if item['kind']=='container' and item.get('start'):
                 state=call(['docker','--host','unix:///var/run/docker.sock','inspect','--format','{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}',name],capture=True,timeout=20).strip()
                 need(state in ('running healthy','running none'),'DEPLOY_CONTAINER_HEALTH_FAILED')
+                need(row.get('awg_interface')!='not-up','DEPLOY_AWG_INTERFACE_NOT_UP')
+                if row.get('awg_interface')=='unverified':
+                    print('WARNING /',name,'DEPLOY_AWG_INTERFACE_UNVERIFIED',flush=True)
+                    continue
             elif (item['kind'] in ('unit','unit-activate') and row.get('active')) or (item.get('timer') and row.get('enabled')):
                 unit=Path(name).name
                 state=call(['systemctl','show','--property=ActiveState,Result,Type','--value',unit],capture=True,timeout=20).splitlines()
@@ -3239,7 +3243,14 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     root,_,inventory=deploy_stage(e,data['snapshot']);plan=deploy_plan(e,data['snapshot'],target,account_state)
     chosen=deploy_selection(plan,data['deploy_digest'],data['deploy_items'])
     report={'stage':data['snapshot'],'mode':'server-environment','whole_system':False,'items':[],'not_migrated':plan['not_migrated'],'not_migrated_count':plan['not_migrated_count']}
-    unavailable=[{'name':x['name'][:180],'reason':x['state']} for x in plan['items'] if x['state'] not in ('ready','restored')]
+    unavailable=[]
+    for x in plan['items']:
+        if x['state'] in ('ready','restored'):continue
+        skip=dict(name=x['name'][:180],reason=x['state'])
+        if x.get('host_option'):skip['host_option']=x['host_option']
+        unavailable.append(skip)
+    # Show actionable errors before existing targets even when the report is capped.
+    unavailable.sort(key=lambda x:x['reason']=='TARGET_EXISTS')
     report['unavailable']=unavailable[:48]
     report['unavailable_count']=len(unavailable)
     data['deployment']=report
@@ -3302,7 +3313,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__;persist()
                 if not isinstance(exc,Failure):raise
                 if not (str(exc).startswith('DEPLOY_DEPENDENCY_INCOMPLETE / ') or
-                        (kind=='container' and str(exc).startswith(('DEPLOY_AWG_SETUP_FAILED / ','DEPLOY_CONTAINER_EXISTS','DEPLOY_TARGET_VOLUME_EXISTS','DEPLOY_TARGET_NETWORK_CONFLICT','DEPLOY_NETWORK_SUBNET_CONFLICT'))) or
+                        (kind=='container' and str(exc).startswith(('DEPLOY_AWG_SETUP_FAILED / ','DEPLOY_AWG_RUNTIME_FAILED','DEPLOY_CONTAINER_EXISTS','DEPLOY_TARGET_VOLUME_EXISTS','DEPLOY_TARGET_NETWORK_CONFLICT','DEPLOY_NETWORK_SUBNET_CONFLICT'))) or
                         (kind=='merge' and str(exc)=='DEPLOY_MERGE_SYMLINK_REQUIRES_REVIEW') or
                         (kind=='data' and str(exc)=='DEPLOY_TARGET_CHANGED') or
                         (kind=='schedule' and str(exc).startswith(('DEPLOY_TIMER_FAILED / ','DEPLOY_COMMAND_FAILED / crontab / rc=', 'DEPLOY_CRON_TARGET_CHANGED','DEPLOY_CRON_USER_MISSING','DEPLOY_CRON_SYNTAX_INVALID'))) or
@@ -3325,7 +3336,8 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     progress.report(force=True,entries=len(chosen))
     for x in plan['items']:
         if x['state']!='restored' and x['id'] not in data['deploy_items']:
-            print('SKIPPED /',x['kind'],x['name'],x['state'],flush=True)
+            detail=' / '+x['host_option'] if x.get('host_option') else ''
+            print('SKIPPED /',x['kind'],x['name'],x['state']+detail,flush=True)
     for reason in plan['not_migrated']:
         if reason.startswith(('CLI: ','Timer: ','systemd: ','Files / CLI: ')):print('SKIPPED /',reason,flush=True)
     print('PHASE: ENVIRONMENT SELECTION COMPLETE / TARGET OS PRESERVED',flush=True)
@@ -4247,6 +4259,21 @@ def portable_caps(caps,mode,points,awg=False,planned=False):
     return result
 
 
+def awg_portable_profile(name,host,points,mode):
+    # The kernel module is provided by the target. Neither privileged mode
+    # nor a disabled container label belongs in the resulting Engine request.
+    if mode!='bridge' or not re.fullmatch(r'amnezia-awg[0-9]*',name):return False
+    mount=points.get('/lib/modules')
+    if not isinstance(mount,dict) or mount.get('Type')!='bind' or mount.get('Source')!='/lib/modules':return False
+    caps={c.upper().removeprefix('CAP_') for c in host.get('CapAdd') or [] if isinstance(c,str)}
+    return caps=={'NET_ADMIN','SYS_MODULE'} and not host.get('CapDrop') and host.get('Privileged') is True
+
+
+def docker_option_names(value):
+    # Only field names are exposed. No option values, argv or environment.
+    return ', '.join(x for x in value.split(', ')[:8] if re.fullmatch(r'[A-Za-z0-9._-]{1,80}',x))
+
+
 def env_container_spec(root,ident,name,inventory,items,planned=False):
     config,host=env_container_config(root,ident)
     diff=env_overlay_diff(root,ident)
@@ -4264,11 +4291,15 @@ def env_container_spec(root,ident,name,inventory,items,planned=False):
     need(isinstance(devices,list) and all(isinstance(x,dict) and set(x)<={'PathOnHost','PathInContainer','CgroupPermissions'} and x.get('PathOnHost')==x.get('PathInContainer')=='/dev/net/tun' and isinstance(x.get('CgroupPermissions'),str) and bool(x['CgroupPermissions']) and set(x['CgroupPermissions'])<=set('rwm') for x in devices),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Devices')
     sysctls=host.get('Sysctls') or {}
     need(isinstance(sysctls,dict) and (not sysctls or mode not in ('host','none') and all(k in ('net.ipv4.conf.all.src_valid_mark','net.ipv4.ip_forward','net.ipv6.conf.all.disable_ipv6','net.ipv6.conf.all.forwarding','net.ipv6.conf.default.disable_ipv6','net.ipv6.conf.default.forwarding','net.ipv4.conf.all.route_localnet') and v in ('0','1') for k,v in sysctls.items())),'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Sysctls')
+    adapted=awg_portable_profile(name,host,config.get('MountPoints') or {},cap_mode)
+    blocked=[]
     for k,v in host.items():
         if k=='Sysctls':continue
         if k in ENV_DOCKER_HOST or k in ('Binds','Mounts','CapAdd','Devices','NetworkMode'):continue
         if k in ENV_DOCKER_DEFAULT and v in ENV_DOCKER_DEFAULT[k]:continue
-        need(not v,'DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / '+k)
+        if adapted and (k=='Privileged' or (k=='SecurityOpt' and v==['label=disable'])):continue
+        if v:blocked.append(k if re.fullmatch(r'[A-Za-z0-9._-]{1,80}',k) else 'unknown')
+    if blocked:raise Failure('DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / '+', '.join(sorted(blocked)[:8]))
     need(not host.get('AutoRemove'),'DEPLOY_CONTAINER_AUTOREMOVE_UNSUPPORTED')
     log=host.get('LogConfig') or {}
     need(isinstance(log,dict) and log.get('Type','json-file') in ('','json-file','local','none') and set(log.get('Config') or {})<= {'max-size','max-file','compress'},'DEPLOY_CONTAINER_LOG_DRIVER_UNSUPPORTED')
@@ -4279,8 +4310,10 @@ def env_container_spec(root,ident,name,inventory,items,planned=False):
     mounts=[];volume_names=[];depends=set();destinations=set()
     for dest,m in sorted(points.items()):
         need(isinstance(m,dict) and isinstance(dest,str) and dest.startswith('/') and dest!='/' and all(x not in ('','.','..') for x in dest.split('/')[1:]) and m.get('Destination',dest)==dest,'DEPLOY_CONTAINER_MOUNT_INVALID')
-        need(m.get('Propagation','') in ('','rprivate','private') and set(str(m.get('Mode','')).split(','))<= {'','ro','rw','rprivate','private'},'DEPLOY_CONTAINER_MOUNT_OPTION_UNSUPPORTED')
-        need(type(m.get('RW')) is bool,'DEPLOY_CONTAINER_MOUNT_INVALID')
+        mount_mode=m.get('Mode')
+        if mount_mode is None:mount_mode=''
+        need(m.get('Propagation','') in ('','rprivate','private') and isinstance(mount_mode,str) and set(mount_mode.split(','))<= {'','ro','rw','rprivate','private'},'DEPLOY_CONTAINER_MOUNT_OPTION_UNSUPPORTED')
+        need(type(m.get('RW')) is bool or (adapted and dest=='/lib/modules' and 'RW' not in m),'DEPLOY_CONTAINER_MOUNT_INVALID')
         typ=m.get('Type');spec=m.get('Spec') or {}
         need(isinstance(spec,dict) and not spec.get('Consistency') and not spec.get('BindOptions') and not spec.get('TmpfsOptions') and not spec.get('ImageOptions'),'DEPLOY_CONTAINER_MOUNT_OPTION_UNSUPPORTED')
         if typ=='volume':
@@ -4318,6 +4351,10 @@ def env_container_spec(root,ident,name,inventory,items,planned=False):
     body['HostConfig'].update(NetworkMode=mode,Mounts=mounts)
     if endpoints:body['NetworkingConfig']={'EndpointsConfig':endpoints}
     if sysctls:body['HostConfig']['Sysctls']=sysctls
+    if adapted:
+        need(len(caps)==1 and caps[0].upper().removeprefix('CAP_')=='NET_ADMIN','DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / CapAdd')
+        caps=['NET_ADMIN']
+        body['HostConfig']['Privileged']=False
     if caps:body['HostConfig']['CapAdd']=caps
     if devices:body['HostConfig']['Devices']=devices
     for key in ('IpcMode','CgroupnsMode','Runtime'):
@@ -4374,6 +4411,7 @@ def env_standalone_items(root,inventory,data_items,completed):
                 item.update(awg_action=action,default_select=False,network_review=True)
             body,_,_,volumes,depends=env_container_spec(root,matches[0],name,inventory,data_items,planned=bool(item.get('awg_action')))
             if any(isinstance(c,str) and c.upper().removeprefix('CAP_')=='SYS_MODULE' for c in source_host.get('CapAdd') or []):item['target_module']=True
+            if body['HostConfig'].get('Privileged') is False:item.update(awg_adapted=True,default_select=False,network_review=True)
             item['resolved_binds']=[m['Source'] for m in body['HostConfig']['Mounts'] if m['Type']=='bind' and m['Target']!='/lib/modules' and m['Source'] not in item.get('bind_paths',[])]
             status=row.get('status','');need(isinstance(status,str) and (status.startswith(('Up ','Exited ','Created')) or status=='Created') and '(Paused)' not in status and '(Restarting)' not in status,'DEPLOY_CONTAINER_STATE_UNSUPPORTED')
             item.update(source_id=matches[0],depends=depends,volumes=volumes,start=status.startswith('Up '),image_mode='overlay-rebuild' if env_overlay_has_changes(env_overlay_diff(root,matches[0])) else 'exact-image')
@@ -4386,7 +4424,8 @@ def env_standalone_items(root,inventory,data_items,completed):
         except (Failure,OSError,ValueError,TypeError,KeyError) as exc:
             item['state']=str(exc).split(' / ')[0] if isinstance(exc,Failure) else 'DEPLOY_CONTAINER_METADATA_INVALID'
             option=str(exc).partition(' / ')[2]
-            if item['state']=='DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED' and re.fullmatch(r'[A-Za-z0-9._-]{1,80}',option):item['host_option']=option
+            if item['state']=='DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED':
+                item['host_option']=docker_option_names(option) or 'unknown'
         result.append(item)
     counts={}
     for item in result:
@@ -4414,6 +4453,24 @@ def env_docker_create(name,body):
         ident=json.loads(data).get('Id');need(isinstance(ident,str) and ENV_CONTAINER_ID.fullmatch(ident),'DEPLOY_DOCKER_CREATE_RESPONSE_INVALID');return ident
     except (OSError,http.client.HTTPException,ValueError):raise Failure('DEPLOY_DOCKER_CREATE_UNAVAILABLE') from None
     finally:conn.close()
+
+
+def awg_interface_status(container,docker,call):
+    # Use host tools in the network namespace. A running entrypoint alone
+    # does not prove that the tunnel is up. Do not query keys or peers.
+    deadline=time.monotonic()+30
+    while True:
+        state=docker('inspect','--format','{{.State.Status}} {{.State.Pid}} {{.HostConfig.Privileged}}',container,capture=True,timeout=10).split()
+        need(len(state)==3 and state[0]=='running' and state[2]=='false' and re.fullmatch('[1-9][0-9]*',state[1]),'DEPLOY_AWG_RUNTIME_FAILED')
+        try:
+            links=json.loads(call(['nsenter','--target',state[1],'--net','--','ip','-j','-d','link','show'],capture=True,timeout=5))
+            if not isinstance(links,list):return 'unverified'
+            for link in links:
+                if isinstance(link,dict) and (link.get('linkinfo') or {}).get('info_kind') in ('amneziawg','awg') and 'UP' in (link.get('flags') or []):
+                    return 'up'
+        except (Failure,ValueError,TypeError,AttributeError):return 'unverified'
+        if time.monotonic()>=deadline:return 'not-up'
+        time.sleep(2)
 
 
 def env_container_restore(root,item,inventory,roots,target,call=deploy_command,create=env_docker_create):
@@ -4444,6 +4501,10 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
         except Failure:
             docker('pull',image,timeout=1800);found=docker('image','inspect','--format','{{.Id}}',image,capture=True,timeout=30).strip()
         need(found==image_id,'DEPLOY_CONTAINER_IMAGE_VERSION_CHANGED')
+    adapted=body['HostConfig'].get('Privileged') is False
+    need(adapted==bool(item.get('awg_adapted')),'DEPLOY_AWG_PROFILE_CHANGED')
+    if adapted:print('AWG / host module / NET_ADMIN / read-only modules / privileged=false',flush=True)
+    tunnel=None
     token=uuid.uuid4().hex;created=[];container=None;networks_created=[]
     def owned(v):return docker('volume','inspect','--format','{{index .Labels "com.routerforge.recovery"}}',v,capture=True,timeout=30).strip()==token
     try:
@@ -4465,6 +4526,9 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
                 need(state=='running starting' and time.monotonic()<deadline,'DEPLOY_CONTAINER_NOT_RUNNING_OR_HEALTHY');time.sleep(2)
         else:need(docker('inspect','--format','{{.State.Status}}',container,capture=True,timeout=30).strip()=='created','DEPLOY_CONTAINER_STATE_VERIFY_FAILED')
         env_network_verify(container,mode,endpoints,docker)
+        if adapted and item['start']:
+            tunnel=awg_interface_status(container,docker,call)
+            print('AWG / interface /',tunnel,flush=True)
     except Exception:
         if container:
             try:docker('rm','-f',container,capture=True,timeout=60)
@@ -4476,6 +4540,7 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
         env_network_cleanup(networks_created,docker)
         raise
     result={'running':bool(item['start']),'volumes':len(volumes),'image_verified':True,'image_rebuilt':rebuilt,'network_mode':mode,'network_reconstructed':any(p['legacy'] for p in profiles)}
+    if adapted:result.update(awg_adapted=True,awg_interface=tunnel)
     if any(p.get('options_missing') for p in profiles):result['network_defaults']=True
     if rebuilt:result.update(source_image_id=image_id,target_image_id=body['Image'],layer_report=layer_report)
     return result

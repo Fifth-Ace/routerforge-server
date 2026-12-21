@@ -16,6 +16,101 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_awg2_portable_host_and_running_tunnel(self):
+        import tempfile
+        from unittest.mock import patch
+        name='amnezia-awg2';ident='e'*64;image='sha256:'+'1'*64
+        host=dict(NetworkMode='bridge',CapAdd=['CAP_NET_ADMIN','CAP_SYS_MODULE'],
+                  Sysctls={'net.ipv4.conf.all.src_valid_mark':'1'},Privileged=True,Runtime='runc',IpcMode='private',
+                  CgroupnsMode='private',SecurityOpt=['label=disable'],ConsoleSize=[0,0],
+                  Binds=['/lib/modules:/lib/modules'],ShmSize=67108864,LogConfig={'Type':'json-file','Config':{}},
+                  PortBindings={'55555/udp':[dict(HostIp='',HostPort='55555')]},RestartPolicy={'Name':'unless-stopped'})
+        cfg=dict(ID=ident,Name='/'+name,Config={'Image':name},Image=image,NetworkSettings={'Networks':{'bridge':{}}},
+                 MountPoints={'/lib/modules':dict(Source='/lib/modules',Type='bind',Mode=None,RW=True)})
+        inv={'docker':{'containers':[dict(name=name,status='Up 5 minutes')]}}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve();folder=root/'var/lib/docker/containers'/ident;folder.mkdir(parents=True)
+            (folder/'config.v2.json').write_text(json.dumps(cfg))
+            (folder/'hostconfig.json').write_text(json.dumps(host))
+            mount=root/'var/lib/docker/image/overlay2/layerdb/mounts'/ident
+            mount.mkdir(parents=True);(mount/'mount-id').write_text(ident)
+            (root/'var/lib/docker/overlay2'/ident/'diff').mkdir(parents=True)
+            created=[]
+            def create(n,body):
+                self.assertEqual(n,name)
+                sent=body['HostConfig']
+                self.assertIs(sent['Privileged'],False)
+                self.assertNotIn('SecurityOpt',sent)
+                self.assertEqual(sent['CapAdd'],['NET_ADMIN'])
+                self.assertNotIn('Binds',sent)
+                self.assertEqual(sent['Mounts'],[dict(Type='bind',Source='/usr/lib/modules',Target='/lib/modules',ReadOnly=True)])
+                for key in ('PortBindings','RestartPolicy','Sysctls','NetworkMode'):self.assertEqual(host[key],sent[key])
+                created.append(n)
+                return 'c'*64
+            def call(a,**kw):
+                if a[0]=='nsenter':
+                    self.assertEqual(a[1:5],['--target','4567','--net','--'])
+                    return json.dumps([dict(flags=['UP'],linkinfo=dict(info_kind='amneziawg'))])
+                if a[3] in ('ps','volume','start'):return ''
+                if a[3]=='image':return image
+                if a[3]=='inspect':return 'running 4567 false' if '.State.Pid' in a[5] else 'running none'
+                self.fail(a)
+            with patch.object(b,'env_host_modules',return_value='/usr/lib/modules'),patch.object(b,'awg_loaded',return_value=True):
+                item=b.env_standalone_items(root,inv,[],set())[0]
+                self.assertEqual(item['state'],'ready',item)
+                self.assertTrue(item['awg_adapted'])
+                self.assertFalse(item['default_select'])
+                row=b.env_container_restore(root,item,inv,[],root,call,create)
+                self.assertEqual(created,[name]);self.assertEqual(row['awg_interface'],'up')
+                host['SecurityOpt'].append('other=private-value')
+                (folder/'hostconfig.json').write_text(json.dumps(host))
+                rejected=b.env_standalone_items(root,inv,[],set())[0]
+                self.assertEqual(rejected['host_option'],'SecurityOpt')
+                self.assertNotIn('private-value',str(rejected))
+                host['CapAdd']=['NET_ADMIN']
+                (folder/'hostconfig.json').write_text(json.dumps(host))
+                self.assertEqual(b.env_standalone_items(root,inv,[],set())[0]['host_option'],'Privileged, SecurityOpt')
+                host['CapAdd']=['NET_ADMIN','SYS_MODULE']
+                host['SecurityOpt']=['label=disable']
+                self.assertFalse(b.awg_portable_profile('generic',host,cfg['MountPoints'],'bridge'))
+                self.assertFalse(b.awg_portable_profile(name,host,cfg['MountPoints'],'host'))
+                self.assertFalse(b.awg_portable_profile(name,host,{},'bridge'))
+
+    def test_awg_interface_not_just_a_running_container(self):
+        from unittest.mock import patch
+        def docker(*a,**kw):return 'running 125 false'
+        def unavailable(*a,**kw):raise b.Failure('nsenter unavailable')
+        self.assertEqual(b.awg_interface_status('container',docker,unavailable),'unverified')
+        with self.assertRaisesRegex(b.Failure,'AWG_RUNTIME_FAILED'):
+            b.awg_interface_status('container',lambda *a,**kw:'running 125 true',unavailable)
+        with patch.object(b.time,'monotonic',side_effect=[0,31]):
+            status=b.awg_interface_status('container',docker,lambda *a,**kw:'[{"flags":["UP"],"linkinfo":{"info_kind":"veth"}}]')
+        self.assertEqual(status,'not-up')
+        item=dict(kind='container',id='a',start=True,name='amnezia-awg2')
+        for status in ('not-up','unverified','up'):
+            row=dict(id='a',state='success',awg_interface=status)
+            failed={}
+            b.final_health([item],dict(items=[row]),failed,lambda *a,**kw:'running none')
+            self.assertEqual(bool(failed),status=='not-up')
+            self.assertEqual(bool(row.get('health_verified')),status=='up')
+
+    def test_docker_options_are_visible_before_existing_targets(self):
+        import tempfile,contextlib,io
+        from unittest.mock import patch
+        items=[dict(id='a'*24,kind='schedule',name='demo',state='ready')]
+        items.extend(dict(id=str(i),kind='data',name='/opt/old'+str(i),state='TARGET_EXISTS') for i in range(50))
+        items.append(dict(id='b'*24,kind='container',name='extra',state='DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED',host_option='Privileged, SecurityOpt'))
+        plan=dict(items=items,digest='c'*64,not_migrated=[],not_migrated_count=0)
+        data=dict(id='d'*32,snapshot='e'*32,deploy_digest=plan['digest'],deploy_items=['a'*24])
+        with tempfile.TemporaryDirectory() as tmp,contextlib.ExitStack() as stack:
+            for fn,value in [('deploy_stage',(Path(tmp),{},{})),('deploy_plan',plan),('deploy_dependencies',None),('deploy_control_state',[]),('env_cron_restore',{}),('run_path',Path(tmp)/'run.json')]:
+                stack.enter_context(patch.object(b,fn,return_value=value))
+            log=stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            b.deploy_execute(None,data,Path(tmp),lambda *a,**kw:'')
+            self.assertEqual(data['deployment']['unavailable'][0]['host_option'],'Privileged, SecurityOpt')
+            self.assertEqual(data['deployment']['unavailable_count'],51)
+            self.assertIn('DEPLOY_CONTAINER_HOST_OPTION_UNSUPPORTED / Privileged, SecurityOpt',log.getvalue())
+
     def test_inventory_preserves_bridge_options(self):
         from unittest.mock import patch
         opts={'com.docker.network.driver.mtu':'1420','com.docker.network.bridge.name':'amn0'}
