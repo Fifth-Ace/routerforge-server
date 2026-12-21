@@ -16,6 +16,56 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_existing_container_excluded_and_late_conflict(self):
+        item=dict(name='mtproxyl',state='ready',source_id='a'*64,awg_action='archive-dkms')
+        calls=[]
+        def docker(argv,**kw):
+            calls.append(argv)
+            return 'mtproxyl\n'
+        b.env_existing_containers([item],docker)
+        self.assertEqual(item['state'],'TARGET_EXISTS')
+        with self.assertRaisesRegex(b.Failure,'DEPLOY_CONTAINER_EXISTS'):
+            b.env_container_restore(None,item,{},[],None,docker)
+        self.assertEqual([x[3] for x in calls],['ps','ps'])
+
+    def test_bridge_option_roundtrip(self):
+        opts={'com.docker.network.driver.mtu':'1420','com.docker.network.bridge.enable_icc':'false'}
+        row=dict(Name='appnet',Id='f'*64,Driver='bridge',Scope='local',Options=opts,
+                 IPAM=dict(Config=[dict(Subnet='172.29.51.0/24',Gateway='172.29.51.1')]))
+        inv={'docker':{'networks':[row]}}
+        profiles=b.env_network_recipe(endpoint(),{'NetworkMode':'appnet'},inv)[2]
+        def docker(*args,**kwargs):
+            if args[1]=='ls':return ''
+            if args[1]=='create':
+                for k,v in opts.items():self.assertIn(k+'='+v,args)
+                row['Labels']=dict([args[args.index('--label')+1].split('=',1)])
+                return 'c'*64
+            self.assertEqual(args[1],'inspect')
+            return json.dumps([row])
+        self.assertEqual(b.env_network_ensure(profiles,docker,lambda *a,**kw:'[]'),['c'*64])
+        opts['unknown']='foo'
+        with self.assertRaisesRegex(b.Failure,'DRIVER_UNSUPPORTED'):
+            b.env_network_recipe(endpoint(),{'NetworkMode':'appnet'},inv)
+
+    def test_merge_existing_link_preserved(self):
+        import tempfile,shutil
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d).resolve();target=root/'dst'
+            for base in (root,target):
+                folder=base/'opt/demo';folder.mkdir(parents=True)
+                (folder/'current').symlink_to('app')
+            (root/'opt/demo/app').write_text('ok')
+            with patch.object(b,'deploy_rsync',lambda a,z,c:shutil.copytree(a,z,symlinks=True,dirs_exist_ok=True)),patch.object(b,'deploy_sqlite',return_value=0):
+                item=dict(name='/opt/demo',policy='missing-only')
+                b.env_merge_restore(root,item,target,{})
+                self.assertEqual(os.readlink(folder/'current'),'app')
+                self.assertEqual((folder/'app').read_text(),'ok')
+                (root/'opt/demo/other').symlink_to('/etc/shadow')
+                with self.assertRaisesRegex(b.Failure,'SYMLINK_REQUIRES_REVIEW'):
+                    b.env_merge_restore(root,item,target,{})
+                self.assertFalse((folder/'other').is_symlink())
+
     def test_timer_retry_latest_failure(self):
         from unittest.mock import patch
         def row(state):

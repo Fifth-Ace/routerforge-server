@@ -2511,7 +2511,9 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
         item_id=deploy_item_id('compose',project)
         if item_id in completed:state='restored'
         items.append({'id':item_id,'kind':'compose','name':project,'state':state,'files':files if state=='ready' else [],'depends':sorted(depends)})
-    standalone=env_standalone_items(root,inventory,data_items,completed);items.extend(standalone)
+    standalone=env_standalone_items(root,inventory,data_items,completed)
+    if target==Path('/') and standalone:env_existing_containers(standalone,deploy_command)
+    items.extend(standalone)
     recovered={'Docker: '+x['name'] for x in standalone}
     omitted=[x for x in omitted if x not in recovered]
     units,unit_notes=env_custom_units(root,target,inventory,items,completed);items.extend(units)
@@ -3142,7 +3144,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__;persist()
                 if not isinstance(exc,Failure):raise
                 if not (str(exc).startswith('DEPLOY_DEPENDENCY_INCOMPLETE / ') or
-                        (kind=='container' and str(exc).startswith('DEPLOY_AWG_SETUP_FAILED / ')) or
+                        (kind=='container' and str(exc).startswith(('DEPLOY_AWG_SETUP_FAILED / ','DEPLOY_CONTAINER_EXISTS','DEPLOY_TARGET_VOLUME_EXISTS','DEPLOY_TARGET_NETWORK_CONFLICT','DEPLOY_NETWORK_SUBNET_CONFLICT'))) or
                         (kind=='merge' and str(exc)=='DEPLOY_MERGE_SYMLINK_REQUIRES_REVIEW') or
                         (kind=='data' and str(exc)=='DEPLOY_TARGET_CHANGED') or
                         (kind=='schedule' and str(exc).startswith(('DEPLOY_TIMER_FAILED / ','DEPLOY_COMMAND_FAILED / crontab / rc=', 'DEPLOY_CRON_TARGET_CHANGED','DEPLOY_CRON_USER_MISSING','DEPLOY_CRON_SYNTAX_INVALID'))) or
@@ -3738,8 +3740,14 @@ def env_merge_restore(root,item,target,inventory,call=deploy_command):
             for leaf in dirs+files:
                 p=Path(directory)/leaf
                 if p.is_symlink():
-                    # A relative source link could resolve differently through an
-                    # existing target link. Do not silently publish it.
+                    # Skip an identical link without following any destination link.
+                    rel=p.relative_to(staging)
+                    parent=dst/rel.parent
+                    if parent.resolve()==parent:
+                        old=dst/rel
+                        if old.is_symlink() and os.readlink(old)==os.readlink(p):
+                            p.unlink()
+                            continue
                     raise Failure('DEPLOY_MERGE_SYMLINK_REQUIRES_REVIEW')
         report=env_merge_tree(staging,dst)
     report.update(policy='missing-only',sqlite_copies_prepared=count)
@@ -3758,6 +3766,21 @@ ENV_DOCKER_DEFAULT={'NetworkMode':('','default','bridge'),'Runtime':('','runc'),
 # W4.16D: recover Docker network intent without overwriting target networking.
 # Old RFF archives have endpoints but not network definitions. An explicitly
 # selected legacy bridge reconstruction is not an exact driver/options restore.
+def bridge_options(row):
+    opts=row.get('Options') or {}
+    need(isinstance(opts,dict),'DEPLOY_CONTAINER_NETWORK_DRIVER_UNSUPPORTED')
+    for key,value in opts.items():
+        valid=False
+        if key=='com.docker.network.driver.mtu':
+            valid=isinstance(value,str) and bool(re.fullmatch('[1-9][0-9]{2,4}',value)) and 576<=int(value)<=65535
+        elif key in ('com.docker.network.bridge.enable_ip_masquerade','com.docker.network.bridge.enable_icc'):
+            valid=value in ('true','false')
+        elif key=='com.docker.network.bridge.name':
+            valid=isinstance(value,str) and bool(re.fullmatch(r'(?:br-|amn|awg)[a-zA-Z0-9_-]{1,12}',value))
+        need(valid,'DEPLOY_CONTAINER_NETWORK_DRIVER_UNSUPPORTED')
+    return opts
+
+
 def env_network_recipe(config,host,inventory):
     import ipaddress
     mode=host.get('NetworkMode') or 'default'
@@ -3802,7 +3825,8 @@ def env_network_recipe(config,host,inventory):
         if rows:
             need(len(rows)==1 and (not source_id or rows[0].get('Id')==source_id),'DEPLOY_CONTAINER_NETWORK_METADATA_INVALID')
             row=rows[0];legacy=False
-            need(row.get('Driver')=='bridge' and row.get('Scope')=='local' and not row.get('EnableIPv6') and not row.get('Internal') and not row.get('Ingress') and not row.get('ConfigOnly') and not row.get('Options'),'DEPLOY_CONTAINER_NETWORK_DRIVER_UNSUPPORTED')
+            need(row.get('Driver')=='bridge' and row.get('Scope')=='local' and not row.get('EnableIPv6') and not row.get('Internal') and not row.get('Ingress') and not row.get('ConfigOnly'),'DEPLOY_CONTAINER_NETWORK_DRIVER_UNSUPPORTED')
+            options=bridge_options(row)
             alloc=row.get('IPAM') or {};pool=alloc.get('Config') or []
             need(alloc.get('Driver','default')=='default' and not alloc.get('Options') and isinstance(pool,list) and len(pool)==1 and isinstance(pool[0],dict) and not any(v for k,v in pool[0].items() if k not in ('Subnet','Gateway')),'DEPLOY_CONTAINER_NETWORK_IPAM_UNSUPPORTED')
             subnet=ipaddress.IPv4Network(pool[0]['Subnet']);gateway=ipaddress.IPv4Address(pool[0]['Gateway'])
@@ -3828,6 +3852,7 @@ def env_network_recipe(config,host,inventory):
             endpoint['IPAMConfig']={'IPv4Address':str(addr)}
         endpoints[name]=endpoint
         profiles.append({'name':name,'subnet':str(subnet),'gateway':str(gateway),'legacy':legacy})
+        if not legacy and options:profiles[-1]['options']=options
     if builtin:
         endpoints={'bridge':{},**endpoints}
         mode='bridge'
@@ -3859,12 +3884,16 @@ def env_network_ensure(profiles,docker,call=deploy_command):
                     try:other=ipaddress.IPv4Network(dst,strict=False)
                     except ValueError:raise Failure('DEPLOY_TARGET_ROUTE_INVENTORY_INVALID') from None
                     need(not subnet.overlaps(other),'DEPLOY_NETWORK_SUBNET_CONFLICT / '+name)
-                nid=docker('network','create','--driver','bridge','--subnet',str(subnet),'--gateway',gateway,'--label','com.routerforge.recovery.network='+label,name,capture=True,timeout=60).strip()
+                opts=bridge_options({'Options':p.get('options')})
+                iface=opts.get('com.docker.network.bridge.name')
+                if iface:need(not deploy_exists(Path('/sys/class/net')/iface),'DEPLOY_TARGET_NETWORK_CONFLICT / '+name)
+                args=[v for k in sorted(opts) for v in ('--opt',k+'='+opts[k])]
+                nid=docker('network','create','--driver','bridge',*args,'--subnet',str(subnet),'--gateway',gateway,'--label','com.routerforge.recovery.network='+label,name,capture=True,timeout=60).strip()
                 need(ENV_CONTAINER_ID.fullmatch(nid),'DEPLOY_NETWORK_CREATE_RESPONSE_INVALID');created.append(nid)
             rows=json.loads(docker('network','inspect',name,capture=True,timeout=30))
             need(isinstance(rows,list) and len(rows)==1 and isinstance(rows[0],dict),'DEPLOY_TARGET_NETWORK_CONFLICT')
             row=rows[0];pool=(row.get('IPAM') or {}).get('Config') or []
-            need(row.get('Name')==name and row.get('Driver')=='bridge' and row.get('Scope')=='local' and not row.get('Internal') and not row.get('EnableIPv6') and not row.get('Options') and (row.get('Labels') or {}).get('com.routerforge.recovery.network')==label and len(pool)==1 and pool[0].get('Subnet')==str(subnet) and pool[0].get('Gateway')==gateway,'DEPLOY_TARGET_NETWORK_CONFLICT / '+name)
+            need(row.get('Name')==name and row.get('Driver')=='bridge' and row.get('Scope')=='local' and not row.get('Internal') and not row.get('EnableIPv6') and (row.get('Options') or {})==p.get('options',{}) and (row.get('Labels') or {}).get('com.routerforge.recovery.network')==label and len(pool)==1 and pool[0].get('Subnet')==str(subnet) and pool[0].get('Gateway')==gateway,'DEPLOY_TARGET_NETWORK_CONFLICT / '+name)
         return created
     except Exception:
         env_network_cleanup(created,docker);raise
@@ -4130,6 +4159,15 @@ def env_container_spec(root,ident,name,inventory,items,planned=False):
     return body,image,image_id,sorted(set(volume_names)),sorted(depends)
 
 
+def env_existing_containers(items,call):
+    try:
+        names=set(call(['docker','--host','unix:///var/run/docker.sock','ps','-a','--format','{{.Names}}'],capture=True,timeout=10).splitlines())
+    except Failure:return  # Docker may be installed by the dependency stage.
+    for item in items:
+        if item['state']=='ready' and item['name'] in names:
+            item.update(state='TARGET_EXISTS',default_select=False)
+
+
 def env_standalone_items(root,inventory,data_items,completed):
     docker=inventory.get('docker',{});rows=docker.get('containers',[]) if isinstance(docker,dict) else [];result=[]
     if not isinstance(rows,list):return result
@@ -4213,12 +4251,13 @@ def env_docker_create(name,body):
 
 def env_container_restore(root,item,inventory,roots,target,call=deploy_command,create=env_docker_create):
     name=item['name'];ident=item['source_id']
+    def docker(*args,**kwargs):return call(['docker','--host','unix:///var/run/docker.sock',*args],**kwargs)
+    existing=docker('ps','-a','--format','{{.Names}}',capture=True,timeout=30).splitlines();need(name not in existing,'DEPLOY_CONTAINER_EXISTS')
     if item.get('awg_action')=='archive-dkms':
         if not awg_loaded():
             try:build_archived_awg(root,inventory,item.get('dkms_recipe'),call,target)
             except (OSError,Failure,ValueError) as exc:raise Failure('DEPLOY_AWG_SETUP_FAILED / '+str(exc)) from None
     elif item.get('awg_action'):prepare_awg(item['awg_action'],call)
-    def docker(*args,**kwargs):return call(['docker','--host','unix:///var/run/docker.sock',*args],**kwargs)
     data_items=[{'kind':'data','name':'/'+str(x.relative_to(target)),'id':'restored','state':'restored'} for x in roots]
     body,image,image_id,volumes,_=env_container_spec(root,ident,name,inventory,data_items)
     cfg,host=env_container_config(root,ident);mode,endpoints,profiles=env_network_recipe(cfg,host,inventory)
@@ -4227,7 +4266,6 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
             if m['Target']=='/lib/modules' and m['ReadOnly'] and m['Source'] in ('/lib/modules','/usr/lib/modules'):
                 need(m['Source']==env_host_modules(),'DEPLOY_TARGET_MODULES_MISSING')
             else:deploy_path_in_roots(m['Source'],roots,target)
-    existing=docker('ps','-a','--format','{{.Names}}',capture=True,timeout=30).splitlines();need(name not in existing,'DEPLOY_CONTAINER_EXISTS')
     present=set(docker('volume','ls','--format','{{.Name}}',capture=True,timeout=30).splitlines());need(not present.intersection(volumes),'DEPLOY_TARGET_VOLUME_EXISTS')
     for dev in body['HostConfig'].get('Devices',[]):
         st=Path(dev['PathOnHost']).stat();need(stat.S_ISCHR(st.st_mode) and (os.major(st.st_rdev),os.minor(st.st_rdev))==(10,200),'DEPLOY_CONTAINER_TUN_UNAVAILABLE')
