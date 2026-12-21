@@ -13,6 +13,86 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import migration as m
 
 
+class LiveInventory(unittest.TestCase):
+    def test_isolated_stdin(self):
+        with tempfile.TemporaryDirectory() as work:
+            env = dict(os.environ)
+            env.pop('PYTHONPATH',None)
+            env.pop('PYTHONHOME',None)
+            payload = m.inventory_payload()
+            check = ('import sys\nassert sys.flags.isolated and sys.flags.no_site\n'
+                     'assert not ({"managed_proxy","backup","proxy","public_proxy","software_inventory"} & set(sys.modules))\n')
+            data = subprocess.check_output([sys.executable,'-I','-S','-B','-'],cwd=work,
+                env=env,input=(payload+check).encode(),timeout=45)
+            result = json.loads(data)
+            self.assertEqual(result['mode'],'read_only')
+            self.assertIn('systemctl',result['sources'])
+            self.assertIsNone(result['lastOperation'])
+            self.assertFalse(result['updateAvailable'])
+            self.assertFalse(result['packageAvailable'])
+            self.assertEqual(list(Path(work).iterdir()),[])
+
+    def test_resume_inventory_password_port(self):
+        import contextlib
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
+            root = Path(work)
+            ident = 'c'*32
+            job = root/ident
+            job.mkdir()
+            (job/'stage').mkdir()
+            (job/'stage/partial').write_text('kept')
+            state = root/'current.json'
+            state.write_text(json.dumps(dict(id=ident,phase='inventory',host='example.test',port=11122,key='')))
+            backup = SimpleNamespace(Engine=lambda:None,runs=lambda e:[],utc=lambda:'test',
+                private_dir=lambda p:root if p.name=='migration' else p,
+                atomic_json=lambda p,data:p.write_text(json.dumps(data)))
+            stack.enter_context(patch.dict(sys.modules,backup=backup))
+            stack.enter_context(patch.object(m,'migration_lock',lambda r:contextlib.nullcontext()))
+            stack.enter_context(patch('builtins.input',side_effect=['2']))
+            stack.enter_context(patch('builtins.print'))
+            stack.enter_context(patch('shutil.which',return_value='/usr/bin/rsync'))
+            stack.enter_context(patch('software_inventory.scan',return_value={}))
+            stack.enter_context(patch.object(m,'call',return_value='source'))
+            stack.enter_context(patch.object(m,'discover',return_value=[]))
+            stack.enter_context(patch.object(m,'resume_timer'))
+            stack.enter_context(patch.object(m,'sync',side_effect=KeyboardInterrupt))
+            host = dict(apps=[],enabled='',docker=[],sources='',legacy='')
+            stack.enter_context(patch.object(m,'inspect_host',side_effect=[
+                dict(host,machine='source'),dict(host,machine='target')]))
+            probe = stack.enter_context(patch.object(m.subprocess,'check_output',return_value=b'{}'))
+            stack.callback(os.umask,os.umask(0o077))
+            with self.assertRaises(KeyboardInterrupt):
+                m.main('en')
+            argv = probe.call_args.args[0]
+            self.assertEqual(argv[:3],['ssh','-p','11122'])
+            self.assertEqual(argv[-2:],['root@example.test','python3 -I -S -B -'])
+            self.assertNotIn('BatchMode=yes',argv)
+            self.assertNotIn('-i',argv)
+            resumed = json.loads(state.read_text())
+            self.assertEqual((resumed['id'],resumed['phase']),(ident,'initial'))
+            self.assertEqual((job/'stage/partial').read_text(),'kept')
+
+    def test_public_ipv4_merge(self):
+        a,b,d = '1.1.1.1','8.8.8.8','9.9.9.9'
+        public = m.ipv4_addresses(lambda *args:json.dumps([{'addr_info':[
+            {'family':'inet','local':x} for x in (a,b,'10.0.0.1')]}]))
+        mapping = m.address_map(dict(public_ipv4=public,route='dev eth0 src '+a),
+                                dict(public_ipv4=[d],route='dev ens3 src '+d))
+        self.assertEqual(mapping,{a:d,b:d})
+        with tempfile.TemporaryDirectory() as work:
+            p = Path(work)/'app.conf'
+            p.write_text(f'listen {a}:443\nbind={b}:8443\npeer={a}\nsecret={b}\n')
+            m.adapt(p,'','',mapping=mapping)
+            self.assertEqual(p.read_text(),f'listen {d}:443\nbind={d}:8443\npeer={a}\nsecret={b}\n')
+        live = m.listeners(lambda *args:f'tcp LISTEN 0 128 {a}:443 0.0.0.0:*\n'
+                           f'udp UNCONN 0 0 {b}:443 0.0.0.0:*')
+        self.assertFalse(m.binding_conflicts(mapping,live,[]))
+        self.assertTrue(m.binding_conflicts(mapping,live,[('tcp','0.0.0.0',443,True)]))
+        live.update(m.configured_listeners(f'# bind {a}:80\nListenStream={b}:443\n'))
+        self.assertIn(d+':443',m.binding_conflicts(mapping,live,[])[0])
+
+
 class Planner(unittest.TestCase):
     def test_acl_order_after_id_swap(self):
         import struct

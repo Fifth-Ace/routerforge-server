@@ -1,5 +1,6 @@
 """Cold application migration from a trusted Ubuntu peer."""
 import json
+import ipaddress
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -104,8 +105,115 @@ def verify_store(src):
             require(not missing,'Docker '+key+' missing: '+', '.join(sorted(missing)))
 
 
+def inventory_payload():
+    import software_inventory
+    source = Path(software_inventory.__file__).read_text(encoding='utf-8')
+    # Load as a module, never enter the CLI worker dispatch at the end of the file.
+    return ("__name__ = 'rfs_inventory_probe'\n"+source+
+            "\nprint(json.dumps(scan(standalone=True),ensure_ascii=True))\n")
+
+
+def remote_inventory(ssh,peer):
+    payload = inventory_payload()
+    return json.loads(retry(lambda:subprocess.check_output(
+        [*ssh,peer,'python3 -I -S -B -'],input=payload.encode('utf-8'))))
+
+
+def ipv4_addresses(cmd):
+    links = json.loads(cmd('ip','-j','-4','address','show','scope','global'))
+    return sorted({a['local'] for link in links for a in link.get('addr_info',[])
+                   if a.get('family')=='inet' and ipaddress.IPv4Address(a['local']).is_global})
+
+
+def address_map(src,dst):
+    primary = [re.search(r'\bsrc (\S+)',host.get('route','')) for host in (src,dst)]
+    mapping = {}
+    if all(primary):
+        mapping[primary[0][1]] = primary[1][1]
+    public = dst.get('public_ipv4',[])
+    if len(public)==1:
+        mapping.update(dict.fromkeys(src.get('public_ipv4',[]),public[0]))
+    return mapping
+
+
+def listeners(cmd):
+    result = set()
+    for line in cmd('ss','-H','-4','-lntup').splitlines():
+        fields = line.split()
+        if len(fields)<5 or fields[0] not in ('tcp','udp'):
+            continue
+        address,_,port = fields[4].rpartition(':')
+        if port.isdigit():
+            result.add((fields[0],address.split('%')[0],int(port),'"sshd"' in line))
+    return result
+
+
+def binding_conflicts(mapping,source,target):
+    projected = {}
+    for proto,ip,port,ssh in source:
+        if ssh or ip not in mapping:
+            continue
+        projected.setdefault((proto,mapping[ip],port),set()).add(ip)
+    conflicts = []
+    for (proto,ip,port),origins in sorted(projected.items()):
+        occupied = any(p==proto and n==port and addr in (ip,'0.0.0.0','*')
+                       for p,addr,n,_ in target)
+        if len(origins)>1 or occupied:
+            conflicts.append(f"{proto} {','.join(sorted(origins))} -> {ip}:{port}"+
+                             (' (target occupied)' if occupied else ''))
+    return conflicts
+
+
+def binding_files(stage,paths):
+    for name in paths:
+        if name.startswith(('/var/lib/','/home/','/root/cert')):
+            continue
+        base = stage/name[1:]
+        if base.is_symlink() or base.parent.resolve()!=base.parent:
+            continue
+        for path in base.rglob('*') if base.is_dir() else [base]:
+            if path.suffix not in ('.conf','.cfg','.ini','.socket','.toml','.yaml','.yml','.env','.json',''):
+                continue
+            if path.is_symlink() or not path.is_file() or path.stat().st_size>4*1024*1024:
+                continue
+            if any(x.lower() in ('log','logs','history','.git','archive','backups') for x in path.parts):
+                continue
+            raw = path.read_bytes()
+            if b'\0' in raw:
+                continue
+            try:
+                yield raw.decode()
+            except UnicodeError:
+                continue
+
+
+def configured_listeners(text):
+    pattern = r"""(?im)^\s*["']?(listen|bind|listenstream|listendatagram|listen_address|bind_address)["']?(?:\s*[:=]\s*|[ \t]+)["']?([\d.]+):(\d{1,5})\b([^\n#]*)"""
+    for key,ip,port,options in re.findall(pattern,text):
+        proto = 'udp' if key.lower()=='listendatagram' or re.search(r'\budp\b',options,re.I) else 'tcp'
+        yield proto,ip,int(port),False
+
+
+def check_bindings(src,dst,remote,job,paths):
+    mapping = address_map(src,dst)
+    if not mapping:
+        return
+    active = listeners(remote)
+    candidates = set(active)
+    for config in binding_files(job/'stage',paths):
+        for proto,ip,port,_ in configured_listeners(config):
+            if not any(addr==ip and n==port for _,addr,n,_ in active):
+                candidates.add((proto,ip,port,False))
+    conflicts = binding_conflicts(mapping,candidates,listeners(call))
+    report = job/'ipv4-bindings.txt'
+    report.write_text('\n'.join([f'{ip} -> {new}' for ip,new in mapping.items()]+conflicts)+'\n')
+    print('IPv4:',mapping,flush=True)
+    require(not conflicts,'IPv4 binding conflict: '+'; '.join(conflicts[:8])+' / '+str(report))
+
+
 def inspect_host(cmd):
     data = inventory(cmd)
+    data['public_ipv4'] = ipv4_addresses(cmd)
     data['packages'] = cmd('dpkg-query','-W',r'-f=${db:Status-Abbrev}${binary:Package}\t${Version}\n')
     data['packages'] = '\n'.join(x[3:] for x in data['packages'].splitlines() if x.startswith('ii '))
     data['enabled'] = cmd('systemctl','list-unit-files','--state=enabled','--no-legend','--no-pager')
@@ -212,12 +320,12 @@ def retry(action, transient=(255,)):
             time.sleep(2**(attempt+1))
 
 
-def adapt(path,old,new,issues=None):
+def adapt(path,old,new,issues=None,mapping=None):
     if path.is_symlink() or not path.is_file() or path.stat().st_size>4*1024*1024:
         return
     if any(x.lower() in ('log','logs','history','.git','archive','backups') for x in path.parts):
         return
-    if path.suffix not in ('','.conf','.cfg','.ini','.service','.sh','.json','.yaml','.yml','.env',
+    if path.suffix not in ('','.conf','.cfg','.ini','.service','.socket','.sh','.json','.yaml','.yml','.env',
                            '.rules','.network','.toml','.local','.list') and path.name!='.env':
         return
     raw = path.read_bytes()
@@ -229,18 +337,21 @@ def adapt(path,old,new,issues=None):
         return
     out = []
     fields = {
-        'src':r'listen|bind|local_address|listen_address|bind_address|external_ip|public_ip',
+        'src':r'listen|listenstream|listendatagram|bind|local_address|listen_address|bind_address|external_ip|public_ip',
         'dev':r'interface|bind_interface|outbound_interface|wan_iface'}
     tokens = []
     for key,names in fields.items():
         a,b = (re.search(r'\b'+key+r' (\S+)',r) for r in (old,new))
-        if not a or not b or a[1]==b[1]:
-            continue
-        token = r'(?<![\w.-])'+re.escape(a[1])+r'(?![\w.-])'
+        changes = mapping if key=='src' and mapping is not None else (
+            {a[1]:b[1]} if a and b else {})
         prefix = r'^\s*["\x27]?(?:'+names+r')["\x27]?(?:\s*[:=]\s*|\s+)["\x27]?'
         if key=='dev':
             prefix += r'|^\s*(?:ip\s+(?:-\d\s+)?(?:link|route|addr)\b[^;#]*?\bdev|(?:PostUp|PostDown)\s*=\s*iptables\b[^;#]*?\s-[io])\s+'
-        tokens.append((re.compile(token),re.compile('('+prefix+')'+token,re.I),b[1]))
+        for previous,current in changes.items():
+            if previous==current:
+                continue
+            token = r'(?<![\w.-])'+re.escape(previous)+r'(?![\w.-])'
+            tokens.append((re.compile(token),re.compile('('+prefix+')'+token,re.I),current))
     for number,line in enumerate(text.splitlines(True),1):
         active = line.split('#',1)[0]
         if not active.strip() or active.lstrip().startswith((';','//')):
@@ -597,6 +708,7 @@ def worker(ident,operation):
             state = call('systemctl','show','-p','ActiveState','--value',unit).strip()
             require(state in ('inactive','failed'),unit+' still running')
     issues = set()
+    mapping_ipv4 = address_map(src,dst)
     for name in s['paths']:
         if name.startswith(('/etc/apt/','/usr/share/keyrings/','/usr/src/'))!=prepare:
             continue
@@ -624,9 +736,9 @@ def worker(ident,operation):
         if not prepare and name not in src.get('mounts',[])[:1] and not name.startswith(('/var/lib/','/home/','/root/cert')):
             if staged.is_dir() and not staged.is_symlink():
                 for child in staged.rglob('*'):
-                    adapt(child,src['route'],dst['route'],issues)
+                    adapt(child,src['route'],dst['route'],issues,mapping_ipv4)
             else:
-                adapt(staged,src['route'],dst['route'],issues)
+                adapt(staged,src['route'],dst['route'],issues,mapping_ipv4)
         print('Restore',name,flush=True)
         store = name in ('/var/lib/docker','/var/lib/containerd') or name in src.get('mounts',[])[:1]
         if not store and name.startswith(('/opt/','/home/','/srv/','/var/www/')) and staged.is_dir() and not staged.is_symlink():
@@ -913,9 +1025,7 @@ def main(lang,automatic=None):
             require(not dst['docker'],'Target already running containers')
             remote('sh','-c','command -v rsync >/dev/null || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get --no-remove -y install rsync)')
             dst['software'] = software_inventory.scan()
-            probe = Path(software_inventory.__file__).read_text()
-            src['software'] = json.loads(retry(lambda:subprocess.check_output([*ssh,peer,'python3 -B -'],
-                text=True,input=probe.split("if __name__==")[0]+'\nprint(json.dumps(scan()))\n')))
+            src['software'] = remote_inventory(ssh,peer)
             # Persist dependency paths without credentials, command arguments or repository URLs.
             for host_data in (src,dst):
                 host_data['definitions'] = '\n'.join(re.findall(
@@ -1012,6 +1122,7 @@ def main(lang,automatic=None):
                     require(any((stage/folder/name).is_file() for name in (unit,template)
                             for folder in ('etc/systemd/system','usr/lib/systemd/system')),
                             'Missing unit on target and stage: '+unit)
+            check_bindings(src,dst,remote,job,s['paths'])
             resources(stage,s['paths'])
             if dst.get('ssh_ports'):
                 call('sshd','-t')

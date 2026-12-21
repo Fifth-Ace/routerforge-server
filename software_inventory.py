@@ -95,7 +95,9 @@ def check_rfs_release(v,call=run):
     except (TypeError,KeyError,AttributeError):pass
     return result
 
-def scan(call=None,online=False):
+def scan(call=None,online=False,*,standalone=False):
+    # A migration peer has no RFS management state. Keep OS and adapter probes.
+    local_management = not standalone and call is None and os.name=='posix' and os.geteuid()==0
     deadline=time.monotonic()+25
     warnings=[];rows={};sources={}
     def query(tool,args,allow_rc=()):
@@ -188,20 +190,20 @@ def scan(call=None,online=False):
             unit['actions']=['stop','restart'] if observed['ActiveState']=='active' else ['start']
         except (SoftwareError,OSError,AttributeError):pass
     operation=None
-    if call is None and os.name=='posix' and os.geteuid()==0:
+    if local_management:
         try:operation=last_operation()
         except (ValueError,OSError) as exc:
             warnings.append('software_operation_state_unavailable')
             if nginx:
                 for service in nginx['services']:service['actions']=[]
     update=None;update_available=False;history=[]
-    if call is None and os.name=='posix' and os.geteuid()==0:
+    if local_management:
         try:update=update_status();update_available=os.path.isfile('/usr/bin/systemd-run') and os.path.isdir('/run/systemd/system')
         except (ValueError,OSError):warnings.append('software_update_state_unavailable')
         try:history=update_history(current=update)
         except (ValueError,OSError):history=None;warnings.append('software_update_history_unavailable')
     pkg_job=None;pkg_available=False
-    if call is None and os.name=='posix' and os.geteuid()==0:
+    if local_management:
         try:pkg_job=package_status();pkg_available=update_available and os.path.isfile('/usr/bin/apt-get') and os.path.isfile('/usr/bin/dpkg-deb')
         except (ValueError,OSError):warnings.append('software_package_state_unavailable')
     adapter_deadline=min(deadline,time.monotonic()+3)
