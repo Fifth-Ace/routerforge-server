@@ -734,8 +734,45 @@ def unit_active(ident):
     return r.stdout.strip() in ('activating','active','reloading','deactivating')
 
 
+def recovery_space(folder,required):
+    available=shutil.disk_usage(folder).free
+    require(available>required,f'RECOVERY_INSUFFICIENT_SPACE / {required} / {available}')
+
+
+def recovery_precheck(work,stage,meta):
+    # Older archives carry only the compressed size. Always check the scanned size again.
+    size=meta['bytes']
+    extra=meta.get('required_stage_bytes')
+    if type(extra) is not int or extra<=0:extra=0
+    if work.stat().st_dev==stage.stat().st_dev:recovery_space(work,size+extra)
+    else:
+        recovery_space(work,size)
+        if extra:recovery_space(stage,extra)
+
+
+def cleanup_stage(e,ident):
+    # Called only by the worker under the exclusive engine lock.
+    root,_,_=deploy_stage(e,ident)
+    folder=root.parent
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        mount=line.split()[4]
+        need(mount!=str(folder) and not mount.startswith(str(folder)+'/'),'RECOVERY_STAGE_MOUNTED')
+    row=run_get(e,ident)
+    before=shutil.disk_usage(e.restores).free
+    print('RECOVERY / CLEANUP / '+ident,flush=True)
+    shutil.rmtree(folder)
+    row['recovery']['stage']=None
+    row.pop('result_target',None)
+    row['removed_at']=utc()
+    atomic_json(run_path(e,ident),row)
+    return max(0,shutil.disk_usage(e.restores).free-before)
+
+
 def run_status(e, ident, log=False):
     r = run_get(e,ident)
+    if r.get('operation')=='recovery-stage' and (r.get('recovery') or {}).get('stage'):
+        stage=Path(r['recovery']['stage'])
+        if stage.parent.parent!=e.restores or not stage.is_dir():r['recovery']['stage']=None
     if r['state'] not in TERMINAL and time.time()-r['created_epoch'] > 30 and not unit_active(ident):
         r['state']='interrupted'
         (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
@@ -751,12 +788,13 @@ def run_status(e, ident, log=False):
             if isinstance(event,dict) and event.get('message_type')=='rff_progress':
                 phases=event.get('phases');started=event.get('phase_started')
                 if phases not in (RFFProgress(False).phases,RFFProgress(True).phases,RECOVERY_PHASES,DEPLOY_PHASES,DEPLOY_PHASES_V1) or event.get('phase') not in phases or type(started) not in (int,float) or not 0<started<=time.time()+60:continue
-                fields=('message_type','phase','phases','phase_started','entries','copy_files','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings','integrity_warnings')
+                fields=('message_type','phase','phases','phase_started','entries','copy_files','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings','integrity_warnings','step','durations','files_done','total_files','items_total','item','detail_steps')
                 progress={k:event[k] for k in fields if k in event}
                 end=time.time()
                 if r['state'] in TERMINAL and r.get('finished'):
                     try: end=dt.datetime.fromisoformat(r['finished'].replace('Z','+00:00')).timestamp()
                     except (ValueError,TypeError): pass
+                if r.get('phase_times'):progress['durations']=r['phase_times']
                 progress['phase_seconds']=max(0,int(end-progress['phase_started']))
                 progress['run_seconds']=max(0,int(end-r['created_epoch']))
                 r['progress']=progress;break
@@ -771,19 +809,21 @@ def runs(e):
 
 
 def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
-    need(operation in ('backup','check','restore','portable-export','recovery-stage','dependency-install','recovery-deploy'), 'INVALID_OPERATION')
+    need(operation in ('backup','check','restore','portable-export','recovery-stage','dependency-install','recovery-deploy','recovery-cleanup'), 'INVALID_OPERATION')
     with e.lock():
         for r in runs(e):
             if r['state'] not in TERMINAL:
                 need(run_status(e,r['id'])['state'] in TERMINAL, 'BACKUP_ENGINE_BUSY')
         t = task_get(e,name) if operation=='backup' else None
         profile = t['profile'] if t else name
-        spec = e.profile(profile) if operation not in ('recovery-stage','dependency-install','recovery-deploy') else None
+        spec = e.profile(profile) if operation not in ('recovery-stage','dependency-install','recovery-deploy','recovery-cleanup') else None
         if t:
             need(t.get('enabled',True),'TASK_PAUSED')
             need(spec.get('enabled',True),'STORAGE_PAUSED')
         if operation=='dependency-install':
             need(name in DEPENDENCY_PACKAGES,'DEPENDENCY_UNSUPPORTED')
+        elif operation=='recovery-cleanup':
+            deploy_stage(e,snapshot)
         elif operation=='recovery-deploy':
             need(isinstance(portable,dict) and set(portable)=={'digest','items'},'DEPLOY_REQUEST_INVALID')
             deploy_selection(deploy_plan(e,snapshot),portable['digest'],portable['items'])
@@ -795,7 +835,7 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
             if storage.startswith('nas:'): e.profile(storage[4:])
             rff_dependencies()
         else: e.destination(spec)
-        if operation in ('dependency-install','recovery-deploy'):pass
+        if operation in ('dependency-install','recovery-deploy','recovery-cleanup'):pass
         elif operation=='recovery-stage' or t and t.get('format')=='rff':rff_dependencies()
         else:
             need(not direct_profile(spec),'RESTIC_REPOSITORY_REQUIRED')
@@ -838,6 +878,7 @@ def execute(e, ident):
         try:
             with e.lock():
                 data=run_get(e,ident); need(data['state']=='queued','RUN_NOT_QUEUED')
+                RFFProgress.reset_worker()
                 data['state']='running'; data['started']=utc(); atomic_json(run_path(e,ident),data)
                 try:
                     if data['operation']=='backup':
@@ -848,6 +889,7 @@ def execute(e, ident):
                         if data['task'].get('format')=='rff':data.update(result_archive=result,storage='nas:'+data['profile'])
                         else:data['result_snapshot']=result
                     elif data['operation']=='dependency-install': install_dependency(data['profile'])
+                    elif data['operation']=='recovery-cleanup':data['freed_bytes']=cleanup_stage(e,data['snapshot'])
                     elif data['operation']=='recovery-deploy': deploy_execute(e,data)
                     elif data['operation']=='check': e.check(e.profile(data['profile']))
                     elif data['operation']=='restore': data['result_target']=e.restore(e.profile(data['profile']),data['snapshot'])
@@ -863,6 +905,7 @@ def execute(e, ident):
                         finally: secret.unlink(missing_ok=True)
                         result=recovery_prepare(e,data['snapshot'],data['storage'],key,True,locked=True)
                         data['recovery']={k:result[k] for k in ('archive','source_os','target_os','source_host','entries','logical_bytes','estimated_data_bytes','device_nodes','database_dumps','os_compatible','archive_sha256','stage','live_apply')}
+                        data['recovery'].update(archive_time=result.get('archive_time'),archive_bytes=result.get('archive_bytes'))
                         data['result_target']=result['stage']
                     else: raise Failure('INVALID_OPERATION')
                     data['state']='success'
@@ -870,6 +913,8 @@ def execute(e, ident):
                     data['state']='cancelled' if isinstance(exc,Cancelled) else 'failed'; data['error']=str(exc) if isinstance(exc,(Failure,RFFError)) else type(exc).__name__; raise
                 finally:
                     (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
+                    timing=RFFProgress.finish_worker()
+                    if timing:data['phase_times']=timing
                     data['finished']=utc(); atomic_json(run_path(e,ident),data)
                 return
         except Failure as exc:
@@ -881,7 +926,7 @@ def cancel(e, ident):
     data=run_get(e,ident)
     need(data['state'] not in TERMINAL,'RUN_ALREADY_FINISHED')
     need(data['operation']!='dependency-install','DEPENDENCY_INSTALL_NOT_CANCELLABLE')
-    need(data['operation']!='recovery-deploy','DEPLOY_NOT_CANCELLABLE')
+    need(data['operation'] not in ('recovery-deploy','recovery-cleanup'),'DEPLOY_NOT_CANCELLABLE')
     need(unit_active(ident),'RUN_NOT_ACTIVE')
     subprocess.run(['/usr/bin/systemctl','stop',unit_name(ident)],check=True,timeout=45,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     data=run_get(e,ident)
@@ -1418,6 +1463,9 @@ def shared_storage_export(e,name):
 def rpc(e, req):
     need(isinstance(req,dict) and isinstance(req.get('action'),str),'INVALID_RPC_REQUEST')
     action=req['action']
+    if action=='recovery-cleanup-start':
+        need(set(req)=={'action','stage'},'DEPLOY_REQUEST_INVALID')
+        return start(e,'recovery-cleanup','cleanup',req['stage'])
     if action=='recovery-deploy-plan':
         need(set(req)=={'action','stage'},'DEPLOY_REQUEST_INVALID')
         with e.lock():
@@ -1455,7 +1503,7 @@ def rpc(e, req):
         with e.lock(): scheduler(req['enabled'])
         return scheduler_status()
     need(all(isinstance(v,str) and len(v)<=128 for v in req.values()),'INVALID_RPC_VALUE')
-    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'backup_lifecycle':1,'recovery_stage':1,'recovery_jobs':1,'recovery_deploy':1,'recovery_environment':1,'dependency_install':1,'shared_storage':1,'dependency_available':dependency_status(),'bare_metal_restore':False,'restic_available':bool(e.restic)}
+    if action=='capabilities': return {'schema':1,'portable_rff':2,'portable_storage':1,'portable_ready':rff_ready(),'configuration':1,'sftp_management':1,'direct_rff':1,'nas_management':1,'nas_tools':{'smb':Path('/usr/sbin/mount.cifs').is_file(),'nfs':Path('/usr/sbin/mount.nfs').is_file()},'backends':['local','sftp','s3','smb','nfs'],'operations':['backup','check','restore','portable-export'],'task_modes':['files','config','system','applications','full'],'full_server_capture':1,'backup_lifecycle':1,'recovery_stage':1,'recovery_cleanup':1,'recovery_jobs':1,'recovery_deploy':1,'recovery_environment':1,'dependency_install':1,'shared_storage':1,'dependency_available':dependency_status(),'bare_metal_restore':False,'restic_available':bool(e.restic)}
     if action=='scheduler-status': return scheduler_status()
     if action=='retention-preview':
         with e.lock(): return {'preview':retention(e,task_get(e,req['task']),capture=True),'applied':False}
@@ -1806,7 +1854,7 @@ def check_capture_member(tar,member,index,counts):
     if counts[1]<=10:print('WARNING / LIVE FILE CHANGED /',repr(path),flush=True)
 
 
-def verify_stage_hashes(dest,index):
+def verify_stage_hashes(dest,index,progress=None):
     index.seek(0);count=0
     for line in index:
         name,size,checksum=json.loads(line)
@@ -1816,6 +1864,8 @@ def verify_stage_hashes(dest,index):
         with path.open('rb') as f:
             require(rff_sha(f)==checksum,'RECOVERY_EXTRACT_HASH / '+repr(name))
         count+=1
+        if progress and count%128==0:progress.report(files_done=count)
+    if progress:progress.report(force=True,files_done=count)
     print('RECOVERY / SHA256 VERIFIED /',count,flush=True)
     return count
 
@@ -1825,12 +1875,13 @@ def rff_verify(source, archive_copy, work, key):
     import tarfile
     import threading
     rff_dependencies()
-    result=[]; failure=[];counts=[0,0,0,0]
+    result=[]; failure=[];counts=[0,0,0,0];space=4096  # payload root
     index_path=work/'source-hashes'
     live_path=work/'live-tar'
     changed=set(json.loads(live_path.read_text())) if live_path.exists() else set()
     process=subprocess.Popen(['zstd','-q','-d','--memory=16MB','-c'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
     def inspect_tar():
+        nonlocal space
         try:
             with process.stdout, tarfile.open(fileobj=process.stdout,mode='r|') as tar, contextlib.ExitStack() as stack:
                 index=stack.enter_context(index_path.open('rb')) if index_path.is_file() else None
@@ -1845,6 +1896,10 @@ def rff_verify(source, archive_copy, work, key):
                     member=tar.next()
                     if member is None: break
                     # No live extraction, and no path outside the payload namespace.
+                    space+=4096
+                    if member.isreg():
+                        stored=sum(n for _,n in member.sparse) if member.sparse is not None else member.size
+                        space+=((stored+4095)//4096)*4096
                     actual.update(os.fsencode(member.name[8:])+b'\0')
                     parts=member.name.split('/')
                     tar.members.clear()
@@ -1890,17 +1945,39 @@ def rff_verify(source, archive_copy, work, key):
         require(rc==0,'RFF_ZSTD_INVALID')
         if failure: raise RFFError('RFF_TAR_INVALID') from failure[0]
         require(len(result)==1,'RFF_TAR_INVALID')
-        return {'format':fmt,'snapshot':result[0],'live_changes':counts[1],'sparse_excluded':counts[2]}
+        return {'format':fmt,'snapshot':result[0],'required_stage_bytes':space,'live_changes':counts[1],'sparse_excluded':counts[2]}
     finally:
         rff_stop(process); worker.join()
 
 
 class RFFProgress:
     """Best-effort telemetry only. No synthetic percent or extra filesystem walk."""
+    # systemd starts one Python process per job. All readers in it share the clock.
+    worker=None
+    @classmethod
+    def reset_worker(cls):
+        cls.worker={'durations':{},'step':None}
+    @classmethod
+    def tick(cls,step):
+        w=cls.worker
+        if w is None:return
+        now=time.monotonic()
+        old=w['step']
+        if old:
+            w['durations'][old]=round(w['durations'].get(old,0)+max(0,now-w['since']),3)
+        w.update(step=step,since=now)
+    @classmethod
+    def finish_worker(cls):
+        cls.tick(None)
+        timing=cls.worker['durations'] if cls.worker else {}
+        cls.worker=None
+        return timing
     def __init__(self, remote=False):
         self.phases=['prepare','scan','pack','verify']+(['upload','readback','hash'] if remote else [])+['publish','rotate']
         self.phase=None;self.started=0;self.clock=0;self.last=0;self.values={}
     def begin(self,phase,**values):
+        self.tick(values.get('step',phase))
+        if self.phases==RECOVERY_PHASES:values['detail_steps']=True
         self.phase=phase;self.started=time.time();self.clock=time.monotonic();self.last=0;self.values={}
         self.report(force=True,**values)
     def report(self,force=False,**values):
@@ -1909,6 +1986,7 @@ class RFFProgress:
         if not force and now-self.last<1: return
         self.last=now
         event=dict(message_type='rff_progress',phase=self.phase,phases=self.phases,phase_started=self.started,**self.values)
+        if self.worker:event['durations']=dict(self.worker['durations'])
         if 'bytes_done' in self.values and now>self.clock:
             event['rate_bytes']=int(self.values['bytes_done']/max(now-self.clock,.1))
         try: print(json.dumps(event,separators=(',',':')),flush=True)
@@ -2055,7 +2133,7 @@ def rff_open(engine,ident,storage,progress=None):
     with tempfile.TemporaryDirectory(prefix='.download-',dir=rff_catalog(engine)) as d:
         work=Path(d);meta=remote_metadata(remote,ident,work);p,alias,base=remote;path=work/'archive.rff'
         if progress:
-            require(shutil.disk_usage(work).free>meta['bytes'],'RECOVERY_INSUFFICIENT_SPACE')
+            recovery_precheck(work,engine.restores,meta if getattr(progress,'extract',True) else {'bytes':meta['bytes']})
             progress.begin('recovery-download',total_bytes=meta['bytes'],bytes_done=0)
         with (progress.observe_download(path,meta['bytes']) if progress else contextlib.nullcontext()):
             sftp_batch(p,alias,['get '+base+'/'+ident+'/archive.rff '+sftp_quote(path)],timeout=None)
@@ -2191,7 +2269,7 @@ def recovery_scan(stream,index=None):
     # Absolute symlinks are legitimate OS content; nothing may be stored beneath
     # a symlink/non-directory. Hardlinks must refer to an earlier non-directory
     # entry of a supported kind. Device nodes are metadata, never read as files.
-    nodes={}; parents=set(); logical=0; allocated=0; manifests={}; inventories={}
+    indexed=0;nodes={}; parents=set(); logical=0; allocated=0; manifests={}; inventories={}
     device_nodes={'character':0,'block':0,'whiteout_0_0':0,'hardlinks':0}
     capture=re.compile(r'payload/var/lib/routerforge-server/backup-engine-capture/[a-f0-9]{32}/(manifest|system-inventory)\.json\Z')
     with tarfile.open(fileobj=stream,mode='r|') as tar:
@@ -2252,6 +2330,7 @@ def recovery_scan(stream,index=None):
                         if match:checksum=hashlib.sha256(raw_inventory).hexdigest()
                         else:
                             with tar.extractfile(m) as f:checksum=rff_sha(f)
+                        indexed+=1
                         index.write(json.dumps([m.name[8:],m.size,checksum])+'\n')
             except (RFFError,ValueError,TypeError,tarfile.TarError) as exc:
                 raise RFFError(str(exc)+' / member='+repr(m.name[:1024])) from exc
@@ -2261,7 +2340,7 @@ def recovery_scan(stream,index=None):
         name,manifest=full[0]; inventory=inventories[name]
         require(set(manifest['scope'].get('sources',[]))<=set(meta['paths']),'RECOVERY_SCOPE_MISMATCH')
         require(all(nodes.get('payload/'+x)=='dir' for x in ('etc','usr','var')),'RECOVERY_OS_TREE_INCOMPLETE')
-        return {'snapshot':meta,'manifest_path':name[8:]+'/manifest.json','source_os':recovery_os(inventory.get('os_release','')),'source_host':inventory.get('host',''), 'entries':len(nodes),'logical_bytes':logical,'estimated_data_bytes':allocated,'device_nodes':device_nodes,'database_dumps':len(manifest.get('databases',[])), 'sources':manifest['scope']['sources'],'atomic_snapshot':False}
+        return {'snapshot':meta,'manifest_path':name[8:]+'/manifest.json','source_os':recovery_os(inventory.get('os_release','')),'source_host':inventory.get('host',''), 'entries':len(nodes),'indexed_files':indexed,'logical_bytes':logical,'estimated_data_bytes':allocated,'device_nodes':device_nodes,'database_dumps':len(manifest.get('databases',[])), 'sources':manifest['scope']['sources'],'atomic_snapshot':False}
 
 
 def recovery_os(text):
@@ -2280,6 +2359,7 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
     # Use the existing read-only NAS download path. The source archive is never
     # modified. Hold the engine lock so rotation cannot delete the selected copy.
     progress=RFFProgress(False);progress.phases=['recovery-download','recovery-hash','recovery-inspect','recovery-extract']
+    progress.extract=extract
     print('PHASE: RECOVERY SOURCE / '+ident,flush=True)
     with (contextlib.nullcontext() if locked else engine.lock()),rff_open(engine,ident,storage,progress=progress) as (source,meta):
         parent=private_dir(engine.restores)
@@ -2289,9 +2369,12 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
             # compressed copy. Managed SFTP rff_open already supplies a private copy.
             if remote_rff(engine,storage):path=source
             else:
-                require(shutil.disk_usage(work).free>meta['bytes'],'RECOVERY_INSUFFICIENT_SPACE')
+                recovery_precheck(work,work,meta if extract else {'bytes':meta['bytes']})
                 path=work/'source.rff'
-                with source.open('rb') as src,path.open('xb') as dst:shutil.copyfileobj(src,dst,1024*1024)
+                progress.begin('recovery-download',total_bytes=meta['bytes'],bytes_done=0)
+                with source.open('rb') as src,path.open('xb') as dst:
+                    shutil.copyfileobj(RFFProgressReader(src,progress),dst,1024*1024)
+                progress.report(force=True,bytes_done=path.stat().st_size)
             if not remote_rff(engine,storage):
                 progress.begin('recovery-hash',total_bytes=meta['bytes'],bytes_done=0)
                 require(file_digest(path,progress=progress)==(meta['bytes'],meta['sha256']),'RECOVERY_ARCHIVE_HASH_MISMATCH')
@@ -2307,13 +2390,13 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
             for field in ('live_changes','sparse_excluded'):
                 count=meta.get(field,0)
                 if type(count)==int and count>0:plan['integrity_notes'].append('RFF / '+field+' / '+str(count))
-            plan.update(archive=ident,storage=storage,archive_sha256=meta['sha256'],format=fmt,target_os=target,os_compatible=same_os,live_apply=False,stage=None)
+            plan.update(archive_time=meta['snapshot'].get('time'),archive_bytes=meta['bytes'],archive=ident,storage=storage,archive_sha256=meta['sha256'],format=fmt,target_os=target,os_compatible=same_os,live_apply=False,stage=None)
             # Logical file bytes and a per-entry allocation allowance. Actual
             # available space is also reported; no decompressed tar spool is used.
             plan['required_stage_bytes']=plan['estimated_data_bytes']+plan['entries']*4096
             plan['available_bytes']=shutil.disk_usage(work).free
             if extract:
-                require(plan['available_bytes']>plan['required_stage_bytes'],'RECOVERY_INSUFFICIENT_SPACE')
+                recovery_space(work,plan['required_stage_bytes'])
                 dest=work/'root';dest.mkdir(mode=0o700)
                 print('PHASE: RECOVERY EXTRACT / '+str(dest),flush=True)
                 def unpack(stream):
@@ -2323,8 +2406,10 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
                 ok,extracted_fmt=recovery_stream(path,key,unpack,'recovery-extract')
                 require(ok and extracted_fmt==fmt,'RECOVERY_EXTRACT_FAILED')
                 with integrity.open(encoding='ascii') as index:
-                    plan['verified_files']=verify_stage_hashes(dest,index)
+                    progress.begin('recovery-extract',step='recovery-check-files',files_done=0,total_files=plan['indexed_files'])
+                    plan['verified_files']=verify_stage_hashes(dest,index,progress)
                 integrity.unlink()
+                progress.begin('recovery-extract',step='recovery-finish')
                 materialize_sqlite(dest,plan['manifest_path'])
                 plan['stage']=str(dest)
                 if path.parent==work:path.unlink()
@@ -3078,6 +3163,7 @@ def final_health(chosen,report,incomplete,call):
 
 
 def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=deploy_create_account,account_state=deploy_account_state):
+    progress=RFFProgress(False);progress.phases=DEPLOY_PHASES;progress.begin('deploy-preflight')
     root,_,inventory=deploy_stage(e,data['snapshot']);plan=deploy_plan(e,data['snapshot'],target,account_state)
     chosen=deploy_selection(plan,data['deploy_digest'],data['deploy_items'])
     report={'stage':data['snapshot'],'mode':'server-environment','whole_system':False,'items':[],'not_migrated':plan['not_migrated'],'not_migrated_count':plan['not_migrated_count']}
@@ -3085,10 +3171,9 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     report['unavailable']=unavailable[:48]
     report['unavailable_count']=len(unavailable)
     data['deployment']=report
-    progress=RFFProgress(False);progress.phases=DEPLOY_PHASES
     if call is deploy_command:
         def call(argv,**options):return deploy_command(argv,progress=progress,**options)
-    progress.begin('deploy-preflight');control=deploy_control_state(call)
+    control=deploy_control_state(call)
     roots=[deploy_inside(target,x['name']) for x in plan['items'] if x['kind']=='data' and x['state']=='restored']
     merged=[deploy_inside(target,x['name']) for x in plan['items'] if x['kind']=='merge' and x['state']=='restored']
     def persist():atomic_json(run_path(e,data['id']),data)
@@ -3114,9 +3199,10 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     persist()
     incomplete={}
     for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('certificates','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services')):
-        if progress.phase!=phase:progress.begin(phase,entries=len(report['items']))
+        if progress.phase!=phase:progress.begin(phase,entries=len(report['items']),items_total=len(chosen))
         for item in (x for x in chosen if x['kind']==kind):
             row={'id':item['id'],'kind':kind,'name':item['name'],'state':'running'};report['items'].append(row);persist()
+            progress.report(force=True,item=item['name'][:160])
             print('DEPLOY / '+kind+' / '+item['name'],flush=True)
             try:
                 blocked=next((dep for dep in item.get('depends',[]) if dep in incomplete),None)
@@ -3139,7 +3225,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                     except (Failure,OSError) as exc:raise Failure('DEPLOY_TIMER_FAILED / '+str(exc)) from None
                 elif kind=='schedule':row.update(env_cron_restore(root,item,target,call))
                 else:raise Failure('DEPLOY_KIND_UNSUPPORTED')
-                row['state']='success';persist();progress.report(force=True,entries=len(report['items']))
+                row['state']='success';persist();progress.report(force=True,entries=len(report['items']),item='')
             except Exception as exc:
                 row['state']='failed';row['error']=str(exc)[:512] if isinstance(exc,Failure) else type(exc).__name__;persist()
                 if not isinstance(exc,Failure):raise
@@ -5436,7 +5522,7 @@ def direct_backup(e,t,plan,queued_key=None):
         changes=verified.get('live_changes',0)+verified.get('sparse_excluded',0)
         if changes:print('WARNING / CAPTURE / FILES WITHOUT STABLE HASH /',changes,flush=True)
         details={'snapshot':meta,'format':{'version':2,'profile':compression,'encrypted':key is not None,'compressed_bytes':total},'task_identity':t['identity'],'task_id':t['id'],'created_epoch':time.time()}
-        details.update(live_changes=verified.get('live_changes',0),sparse_excluded=verified.get('sparse_excluded',0))
+        details.update(source_kernel=os.uname().release,required_stage_bytes=verified.get('required_stage_bytes',0),live_changes=verified.get('live_changes',0),sparse_excluded=verified.get('sparse_excluded',0))
         result=rff_commit(catalog,work,details,writer,storage,remote=remote,progress=progress)
         # Only after archive verification AND storage commit can rotation run.
         progress.begin('rotate',archive_size=writer.size,integrity_warnings=changes)

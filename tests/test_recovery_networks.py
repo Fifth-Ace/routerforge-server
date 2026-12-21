@@ -16,6 +16,23 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_preflight_has_size_and_accepts_legacy(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp,patch.object(b.shutil,'disk_usage') as usage:
+            usage.return_value.free=120
+            b.recovery_precheck(Path(tmp),Path(tmp),dict(bytes=70))
+            with self.assertRaisesRegex(b.RFFError,'RECOVERY_INSUFFICIENT_SPACE / 140 / 120'):
+                b.recovery_precheck(Path(tmp),Path(tmp),dict(bytes=70,required_stage_bytes=70))
+
+    def test_worker_step_times(self):
+        from unittest.mock import patch
+        with patch.object(b.time,'monotonic',side_effect=[1,8,11]):
+            b.RFFProgress.reset_worker()
+            b.RFFProgress.tick('recovery-extract')
+            b.RFFProgress.tick('recovery-check-files')
+            self.assertEqual(b.RFFProgress.finish_worker(),{'recovery-extract':7,'recovery-check-files':3})
+
     def test_existing_container_excluded_and_late_conflict(self):
         item=dict(name='mtproxyl',state='ready',source_id='a'*64,awg_action='archive-dkms')
         calls=[]
@@ -209,6 +226,16 @@ class Networks(unittest.TestCase):
             if len(names)>1:self.assertEqual((target/'opt/example/state').read_bytes(),(app/'state').read_bytes())
             repeat=b.deploy_plan(engine,stage,target)
             self.assertFalse(any(x['name'] in names and x['state']=='ready' for x in repeat['items']))
+            self.assertEqual(info['required_stage_bytes'],rec['required_stage_bytes'])
+            with self.assertRaises(b.Failure):b.rpc(engine,dict(action='recovery-cleanup-start',stage='../bad'))
+            with patch.object(b.subprocess,'run'):
+                cleanup=b.rpc(engine,dict(action='recovery-cleanup-start',stage=stage))
+            b.execute(engine,cleanup['id'])
+            self.assertFalse(Path(rec['stage']).exists())
+            self.assertIsNone(b.run_get(engine,stage)['recovery']['stage'])
+            self.assertEqual(b.run_get(engine,cleanup['id'])['state'],'success')
+            self.assertEqual((target/cmd).read_bytes(),(tree/cmd).read_bytes())
+            self.assertTrue((b.rff_catalog(engine)/info['id']/'archive.rff').is_file())
 
     def test_select_dkms_for_source_kernel_and_build_for_target(self):
         import tempfile
