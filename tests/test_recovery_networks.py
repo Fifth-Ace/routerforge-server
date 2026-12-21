@@ -16,6 +16,114 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_service_baselines_are_scoped_and_unknown_is_not_healthy(self):
+        output='lucx.service loaded failed failed Reapply\nother.service loaded failed failed Other\n'
+        src=b.service_failures(output)
+        self.assertEqual(src,{'lucx.service','other.service'})
+        self.assertIsNone(b.service_failures('unrecognized format'))
+        self.assertEqual(b.service_snapshot(lambda *a,**kw:''),set())
+        def offline(*a,**kw):raise b.Failure('offline')
+        self.assertIsNone(b.service_snapshot(offline))
+        items=[dict(kind='unit-definition',name='lucx.service'),dict(kind='schedule',timer=True,service='worker.service')]
+        inv={'commands':{'failed_services':dict(ok=True,names=sorted(src))}}
+        row=b.service_comparison(items,inv,src|{'worker.service'},src)
+        self.assertEqual(row,dict(source=['lucx.service'],before=['lucx.service'],current=['lucx.service','worker.service'],monitored=2))
+        self.assertIsNone(b.service_comparison(items,{},set())['source'])
+        self.assertIsNone(b.service_comparison(items,inv,None)['current'])
+
+    def test_inventory_failed_unit_names_only(self):
+        from unittest.mock import patch
+        def run(argv,**kw):
+            return subprocess.CompletedProcess(argv,0,'foo.service loaded failed failed private description\n' if argv==b.FAILED_SERVICES else '')
+        with patch.object(b.subprocess,'run',run),patch.object(b,'docker_inventory',return_value={}):
+            record=b.system_inventory()['commands']['failed_services']
+        self.assertEqual(record['names'],['foo.service'])
+        self.assertNotIn('private description',str(record))
+
+    def test_existing_content_without_mutation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp)/'src';dst=Path(tmp)/'dst'
+            for folder in (src,dst):
+                (folder/'etc/app').mkdir(parents=True)
+                (folder/'etc/app/config').write_bytes(b'abc')
+            item=dict(id='data',kind='data',state='TARGET_EXISTS',name='/etc/app')
+            same=lambda:b.existing_content_matches(src,dst,[item])
+            self.assertEqual(same(),{'data'})
+            self.assertEqual(item['state'],'TARGET_EXISTS')
+            f=dst/'etc/app/config'
+            f.write_bytes(b'xyz')
+            self.assertEqual(same(),set())
+            f.write_bytes(b'abc')
+            f.chmod(0o700)
+            self.assertEqual(same(),set())
+            f.unlink();f.symlink_to(src/'etc/app/config')
+            self.assertEqual(same(),set())
+            self.assertTrue(f.is_symlink())
+
+    @unittest.skipUnless(__import__('shutil').which('zstd') and __import__('shutil').which('tar'),'requires zstd and tar')
+    def test_live_state_pinned_before_tar_and_verified(self):
+        import io,tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp).resolve();work=base/'work';work.mkdir()
+            src=base/'app';src.mkdir();p=src/'attack-stats.json';p.write_bytes(b'{"rows":{}}')
+            meta=dict(type='server-direct-backup-v1',snapshot='a'*64,time='now',paths=[str(src)])
+            (work/b.MARKER).write_text(json.dumps(meta))
+            wire=io.BytesIO()
+            original=b.rff_pack_command
+            def changing(cmd,*args):
+                p.write_bytes(b'{"updated":true}')
+                return original(cmd,*args)
+            with patch.object(b,'STATE_PREFIXES',(str(src)+'/',)),patch.object(b,'rff_pack_command',changing):
+                b.direct_pack(dict(sources=[str(src)],excludes=[]),work,wire,'fast',None)
+            self.assertEqual(b.rff_verify(io.BytesIO(wire.getvalue()),io.BytesIO(),work,None)['live_changes'],0)
+            record=json.loads((work/'source-hashes').read_text())
+            self.assertEqual(record[:3],[str(p),None,hashlib.sha256(b'{"rows":{}}').hexdigest()])
+            record[2]='0'*64
+            (work/'source-hashes').write_text(json.dumps(record)+'\n')
+            with self.assertRaisesRegex(b.RFFError,'FROZEN_CHECKSUM'):
+                b.rff_verify(io.BytesIO(wire.getvalue()),io.BytesIO(),work,None)
+
+    def test_freeze_limits_and_links(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp,patch.object(b,'STATE_PREFIXES',(tmp,)):
+            root=Path(tmp);p=root/'a.json';p.write_bytes(b'{}')
+            quota=[2,1]
+            self.assertIsNone(b.freeze_state_file(p,root/'copies',quota))
+            quota[1]=100
+            link=root/'b.json';link.symlink_to(p)
+            self.assertIsNone(b.freeze_state_file(link,root/'copies',quota))
+            os.link(p,root/'hard')
+            self.assertIsNone(b.freeze_state_file(p,root/'copies',quota))
+            self.assertEqual(quota,[2,100])
+
+    def test_existing_match_does_not_hide_unverified_services(self):
+        import tempfile,contextlib,io
+        from unittest.mock import patch
+        items=[dict(id='a'*24,kind='schedule',name='demo',state='ready'),
+               dict(id='b'*24,kind='data',name='/opt/app',state='TARGET_EXISTS'),
+               dict(id='c'*24,kind='unit-definition',name='app.service',state='TARGET_EXISTS',conflicts=['/etc/default/app'])]
+        plan=dict(items=items,digest='c'*64,not_migrated=[],not_migrated_count=0)
+        data=dict(id='d'*32,snapshot='e'*32,deploy_digest=plan['digest'],deploy_items=['a'*24])
+        with tempfile.TemporaryDirectory() as tmp,contextlib.ExitStack() as stack:
+            src=Path(tmp)/'src';dst=Path(tmp)/'dst'
+            for folder in (src,dst):
+                (folder/'opt/app').mkdir(parents=True)
+                (folder/'opt/app/state').write_bytes(b'abc')
+                (folder/'etc/systemd/system').mkdir(parents=True)
+                (folder/'etc/systemd/system/app.service').write_bytes(b'[Unit]')
+            for fn,value in [('deploy_stage',(src,{},{})),('deploy_plan',plan),('deploy_dependencies',None),('deploy_control_state',[]),('env_cron_restore',{}),('run_path',Path(tmp)/'run.json')]:
+                stack.enter_context(patch.object(b,fn,return_value=value))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            b.deploy_execute(None,data,dst,lambda *a,**kw:'')
+            report=json.loads((Path(tmp)/'run.json').read_text())['deployment']
+            self.assertEqual(report['matching_content'],['/opt/app'])
+            self.assertEqual(report['unavailable_count'],1)
+            self.assertEqual(report['unavailable'][0]['name'],'app.service')
+            self.assertEqual(report['selected_items_verified'],1)
+
     def test_awg2_portable_host_and_running_tunnel(self):
         import tempfile
         from unittest.mock import patch

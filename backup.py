@@ -428,6 +428,37 @@ def dump_database(kind, name, target):
     need(r.returncode == 0 and target.stat().st_size > 0, 'DATABASE_DUMP_FAILED_' + kind)
 
 
+FAILED_SERVICES=['systemctl','list-units','--state=failed','--type=service','--plain','--no-legend','--no-pager','--full']
+
+
+def service_failures(output):
+    if not isinstance(output,str) or len(output)>1024*1024:return None
+    names=set()
+    for line in output.splitlines():
+        fields=line.split()
+        if not fields:continue
+        if len(fields)<3 or fields[2]!='failed':return None
+        if ENV_UNIT.fullmatch(fields[0]):names.add(fields[0])
+    return names
+
+
+def service_snapshot(call):
+    try:return service_failures(call(FAILED_SERVICES,capture=True,timeout=5))
+    except (Failure,OSError,UnicodeError,subprocess.SubprocessError):return None
+
+
+def service_comparison(items,inventory,current,before=None):
+    # Compare observations only. An identical unit name doesn't prove an identical cause.
+    commands=inventory.get('commands')
+    entry=commands.get('failed_services') if isinstance(commands,dict) else None
+    names=entry.get('names') if isinstance(entry,dict) and entry.get('ok') is True else None
+    source=set(names) if isinstance(names,list) and all(isinstance(n,str) and ENV_UNIT.fullmatch(n) for n in names) else None
+    monitored={x['name'] for x in items if x['kind'] in ('unit','unit-definition','unit-activate')}
+    monitored.update(x['service'] for x in items if x.get('timer') and x.get('service'))
+    def select(names):return sorted(names & monitored) if names is not None else None
+    return dict(source=select(source),before=select(before),current=select(current),monitored=len(monitored))
+
+
 def system_inventory():
     commands = {
         'disks': ['lsblk','-J','-o','NAME,PATH,SIZE,TYPE,FSTYPE,UUID,PARTUUID,MOUNTPOINTS'],
@@ -436,13 +467,18 @@ def system_inventory():
         'units': ['systemctl','list-unit-files','--no-pager','--no-legend','--type=service'],
         'manual_packages': ['apt-mark','showmanual'],
         'dkms':['dkms','status'],
+        'failed_services':FAILED_SERVICES,
     }
     result = {'host': socket.gethostname(), 'captured_at': utc(), 'commands': {}, 'os_release': Path('/etc/os-release').read_text() if Path('/etc/os-release').is_file() else ''}
     for key, argv in commands.items():
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
             result['commands'][key] = {'ok':r.returncode == 0 and len(r.stdout) <= 4*1024*1024, 'output':r.stdout[:4*1024*1024] if r.returncode == 0 else '', 'exit':r.returncode}
-        except (OSError, subprocess.SubprocessError): result['commands'][key] = {'ok':False,'output':''}
+        except (OSError, UnicodeError, subprocess.SubprocessError): result['commands'][key] = {'ok':False,'output':''}
+    # Store only relevant service names and state, never unit descriptions.
+    record=result['commands']['failed_services']
+    names=service_failures(record['output']) if record['ok'] else None
+    record.update(ok=names is not None,output='',names=sorted(names or ()))
     result['kernel']=os.uname().release
     result['machine']=os.uname().machine
     result['docker']=docker_inventory()
@@ -1830,6 +1866,12 @@ def check_capture_member(tar,member,index,counts):
     require(bool(raw),'RFF_SCAN_CHECKSUM_MISSING')
     path,stamp,expected,*identity=json.loads(raw)
     require(path==member.name[7:],'RFF_SCAN_CHECKSUM_PATH')
+    if stamp is None:
+        require(member.isreg() and member.size==identity[0],'RFF_SCAN_FROZEN_SIZE')
+        with tar.extractfile(member) as f:
+            require(bounded_hash(f,member.size).hexdigest()==expected,'RFF_SCAN_FROZEN_CHECKSUM')
+        counts[0]+=1
+        return
     if member.islnk():return
     if expected is None:counts[2]+=1;return
     # A growing log may have gained bytes both before tar opened it and
@@ -2541,6 +2583,65 @@ def deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
     finally:_plan_reads.reset(token)
 
 
+def existing_content_matches(root,target,items):
+    # Report only. Never grant a dependency or overwrite permission based on a comparison.
+    budget=128*1024*1024
+    entries=1536
+    matched=set()
+    flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
+    def compare(a,b,depth=0):
+        nonlocal entries,budget
+        entries-=1
+        if entries<0 or depth>24:return False
+        x,y=os.fstat(a),os.fstat(b)
+        if (x.st_mode,x.st_uid,x.st_gid)!=(y.st_mode,y.st_uid,y.st_gid):return False
+        if stat.S_ISDIR(x.st_mode):
+            def children(fd):
+                names=set()
+                with os.scandir(fd) as rows:
+                    for row in rows:
+                        if len(names)>=entries:raise ValueError
+                        names.add(row.name)
+                return names
+            names=children(a)
+            if (not depth and not names) or names!=children(b):return False
+            for name in sorted(names):
+                with contextlib.ExitStack() as stack:
+                    pair=[]
+                    for fd,parent in ((a,x),(b,y)):
+                        st=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                        if st.st_dev!=parent.st_dev or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):return False
+                        child=os.open(name,flags,dir_fd=fd);stack.callback(os.close,child)
+                        if not os.path.samestat(st,os.fstat(child)):return False
+                        pair.append(child)
+                    if not compare(*pair,depth+1):return False
+        elif stat.S_ISREG(x.st_mode) and x.st_nlink==y.st_nlink==1 and x.st_size==y.st_size and x.st_size<=budget:
+            budget-=x.st_size
+            left=x.st_size
+            while left:
+                chunk=os.read(a,min(262144,left))
+                if not chunk or chunk!=os.read(b,len(chunk)):return False
+                left-=len(chunk)
+        else:return False
+        return x.st_ctime_ns==os.fstat(a).st_ctime_ns and y.st_ctime_ns==os.fstat(b).st_ctime_ns
+    for item in items:
+        if item['state']!='TARGET_EXISTS' or item['kind']!='data':continue
+        path=item['name']
+        try:
+            with contextlib.ExitStack() as stack:
+                fds=[]
+                for base in (root,target):
+                    p=deploy_inside(base,path)
+                    st=p.lstat()
+                    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)) or os.path.ismount(p):raise ValueError
+                    fd=os.open(p,flags);stack.callback(os.close,fd)
+                    if not os.path.samestat(st,os.fstat(fd)):raise ValueError
+                    fds.append(fd)
+                if compare(*fds):matched.add(item['id'])
+        except (OSError,ValueError,RuntimeError,Failure):continue
+    return matched
+
+
 def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
     root,meta,inventory=deploy_stage(e,ident)
     users=deploy_accounts(root);completed=deploy_completed(e,ident);items=[];omitted=[str(x)[:120] for x in inventory.get('_capture_warnings',[])[:20]]
@@ -2642,6 +2743,8 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
     raw=json.dumps(plan,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode()
     need(len(raw)<128*1024,'DEPLOY_PLAN_TOO_LARGE')
     plan['digest']=hashlib.sha256(raw).hexdigest()
+    if target==Path('/'):
+        plan['service_health']=service_comparison(items,inventory,service_snapshot(deploy_command))
     return plan
 
 
@@ -3325,6 +3428,19 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     progress.begin('deploy-verify')
     need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
     final_health(chosen,report,incomplete,call)
+    matches=existing_content_matches(root,target,plan['items'])
+    if matches:
+        report['matching_content']=[x['name'] for x in plan['items'] if x['id'] in matches]
+        remaining=[x for x in plan['items'] if x['state']=='TARGET_EXISTS' and x['id'] not in matches]
+        unavailable=[u for u in unavailable if u['reason']!='TARGET_EXISTS']
+        unavailable.extend(dict(name=x['name'][:180],reason=x['state']) for x in remaining)
+        report.update(unavailable=unavailable[:48],unavailable_count=len(unavailable))
+        print('VERIFY / EXISTING CONTENT MATCH /',len(matches),flush=True)
+    if target==Path('/'):
+        initial=plan.get('service_health',{}).get('current')
+        health=service_comparison(plan['items'],inventory,service_snapshot(call),None if initial is None else set(initial))
+        report['service_health']=health
+        print('VERIFY / FAILED SERVICES /',json.dumps(health),flush=True)
     for timer in plan['items']:
         if timer.get('timer') and timer.get('enabled') and timer['state']=='restored':
             try:check_timer_worker(timer['service'],call)
@@ -3335,6 +3451,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     if incomplete:raise Failure('DEPLOY_PARTIAL / '+str(len(chosen)-len(incomplete))+'/'+str(len(chosen))+' / '+', '.join(incomplete.values())[:300])
     progress.report(force=True,entries=len(chosen))
     for x in plan['items']:
+        if x['id'] in matches:continue
         if x['state']!='restored' and x['id'] not in data['deploy_items']:
             detail=' / '+x['host_option'] if x.get('host_option') else ''
             print('SKIPPED /',x['kind'],x['name'],x['state']+detail,flush=True)
@@ -5613,7 +5730,50 @@ def direct_walk(source, excludes, skip_roots):
             with os.scandir(path) as children: stack.extend(Path(x.path) for x in children)
 
 
+STATE_PREFIXES=('/etc/','/opt/','/var/lib/','/srv/')
+
+
+def freeze_state_file(path,pool,quota):
+    # Stable, independent copies of small application state files. Databases
+    # continue to use their dedicated capture paths. Never follow a final link.
+    if not quota[0] or not quota[1] or not (path.name.endswith(('.json','.jsonl','.gob')) or path.name=='quota' or (path.name.endswith('.txt') and '/diff/' in str(path))):return None
+    if not str(path).startswith(STATE_PREFIXES):return None
+    if str(path).startswith(('/var/lib/docker/','/var/lib/containerd/')) and '/diff/' not in str(path):return None
+    dest=pool/str(path)[1:]
+    for _ in range(2):
+        try:
+            st=path.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_mode&0o7000 or
+                not 0<st.st_size<=min(quota[1],4*1024**2) or st.st_blocks*512<st.st_size or
+                st.st_mtime<time.time()-86400 or path.resolve()!=path):return None
+            with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as src:
+                if not os.path.samestat(st,os.fstat(src.fileno())):continue
+                if os.listxattr(src.fileno()):return None
+                raw=src.read(st.st_size+1)
+                if len(raw)!=st.st_size or st.st_ctime_ns!=os.fstat(src.fileno()).st_ctime_ns:continue
+            end=path.lstat()
+            if not os.path.samestat(st,end) or st.st_ctime_ns!=end.st_ctime_ns:continue
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            with dest.open('xb') as copy:
+                copy.write(raw);copy.flush()
+                if (st.st_uid,st.st_gid)!=(os.geteuid(),os.getegid()):os.fchown(copy.fileno(),st.st_uid,st.st_gid)
+                os.fchmod(copy.fileno(),stat.S_IMODE(st.st_mode))
+                os.utime(copy.fileno(),ns=(st.st_atime_ns,st.st_mtime_ns))
+                if os.listxattr(copy.fileno()):raise OSError('inherited attributes')
+            quota[0]-=1;quota[1]-=len(raw)
+            return dest,hashlib.sha256(raw).hexdigest()
+        except (OSError,RuntimeError):
+            with contextlib.suppress(OSError):dest.unlink()
+            return None
+    return None
+
+
 def direct_pack(plan,work,output,compression,key,progress=None):
+    with tempfile.TemporaryDirectory(prefix='.rff-live-',dir='/tmp') as tmp:
+        return pack_frozen(plan,work,output,compression,key,Path(tmp),progress)
+
+
+def pack_frozen(plan,work,output,compression,key,pool,progress=None):
     marker=work/MARKER;empty=work/'empty';empty.mkdir()
     rel=lambda p:str(p.relative_to('/'))
     # No shell interpolation. Transform only member/hardlink names, not symlink targets.
@@ -5624,10 +5784,18 @@ def direct_pack(plan,work,output,compression,key,progress=None):
     boundaries={Path(p) for p in plan.get('mount_boundaries',[])}
     local_mounts={Path(p) for p in plan.get('local_mounts',[])}
     names=work/'names'
+    tar_input=pool/'input'
+    excludes.append(pool)
+    pool=pool/'files'
+    transform+=';s,^payload/'+escape(rel(pool))+'/,payload/,'
+    quota=[512,64*1024**2]
     entries=0
     if progress:progress.begin('scan',entries=0)
-    with names.open('wb') as out,(work/'source-hashes').open('x',encoding='ascii') as hashes:
-        def add(p):out.write(os.fsencode(rel(p))+b'\0')
+    with names.open('wb') as out,tar_input.open('xb') as paths,(work/'source-hashes').open('x',encoding='ascii') as hashes:
+        def add(p,copy=None):
+            data=os.fsencode(rel(p))+b'\0'
+            out.write(data)
+            paths.write(data if copy is None else os.fsencode(rel(copy))+b'\0')
         add(marker)
         if Path('/') not in roots:add(empty)
         for root in sorted(sources,key=lambda p:(len(p.parts),str(p))):
@@ -5635,12 +5803,20 @@ def direct_pack(plan,work,output,compression,key,progress=None):
             # lift only that generic mount-tree exclusion for that source.
             effective=[x for x in excludes if not (root in local_mounts and x in (Path('/mnt'),Path('/media')) and within(root,x))]
             for path in direct_walk(root,effective,(roots|boundaries)-{root}):
-                add(path);capture_hash(path,hashes);entries+=1
+                frozen=freeze_state_file(path,pool,quota)
+                if frozen:
+                    copy,digest=frozen
+                    add(path,copy)
+                    hashes.write(json.dumps([str(path),None,digest,copy.stat().st_size,0,0])+'\n')
+                else:
+                    add(path);capture_hash(path,hashes)
+                entries+=1
                 if progress:progress.report(entries=entries)
     if progress:
         progress.report(force=True,entries=entries)
         progress.begin('pack',entries=entries,archive_bytes=0)
-    cmd=['tar','--format=pax','--numeric-owner','--acls','--xattrs','--xattrs-include=*','--sparse','--no-recursion','--null','--verbatim-files-from','--transform='+transform,'-C','/','-cf','-','-T',str(names)]
+    cmd=['tar','--format=pax','--numeric-owner','--acls','--xattrs','--xattrs-include=*','--sparse','--no-recursion','--null','--verbatim-files-from','--transform='+transform,'-C','/','-cf','-','-T',str(tar_input)]
+    if quota[0]!=512:print('RFF / STABLE STATE COPIES /',512-quota[0],flush=True)
     live=[]
     total=rff_pack_command(cmd,output,compression,key,key is not None,live)
     if live:(work/'live-tar').write_text(json.dumps(live),encoding='ascii')
