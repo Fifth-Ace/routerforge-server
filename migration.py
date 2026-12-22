@@ -119,10 +119,404 @@ def remote_inventory(ssh,peer):
         [*ssh,peer,'python3 -I -S -B -'],input=payload.encode('utf-8'))))
 
 
+
+FIREWALL_FILES = ('/etc/ufw','/etc/default/ufw')
+VPN_NAME = re.compile(r'^(?:awg|tun|tap|wg|xray|tailscale|zt|vpn|amnezia|veth|docker|br-|virbr|cni|flannel|podman|vxlan|gre|sit|ip6tnl|lo$)',re.I)
+VPN_KIND = {'tun','tap','wireguard','amneziawg','veth','vxlan','gre','ipip','sit','ip6tnl','gretap'}
+
+
+def public_addresses(links,version):
+    result = set()
+    for link in links:
+        if VPN_NAME.match(link.get('ifname','')) or link.get('linkinfo',{}).get('info_kind') in VPN_KIND:
+            continue
+        if set(link.get('flags',[])) & {'LOOPBACK','POINTOPOINT'}:
+            continue
+        for item in link.get('addr_info',[]):
+            addr = ipaddress.ip_address(item['local'])
+            if addr.version==version and addr.is_global and not addr.is_multicast and not item.get('temporary'):
+                result.add(str(addr))
+    return sorted(result)
+
+
+def dns_report(src,dst):
+    lines = []
+    for family,key in [('A','public_ipv4'),('AAAA','public_ipv6')]:
+        old,new = src.get(key,[]),dst.get(key,[])
+        if old and new:
+            lines.append(f'DNS {family}: '+', '.join(old)+' -> '+', '.join(new))
+    return '\n'.join(lines) or 'DNS: no public endpoint pair detected'
+
+
+def awg_tools(cmd):
+    # Explicit tools used by VPN controllers are not necessarily owned by dpkg.
+    text = cmd('sh','-c',r'''
+for name in awg awg-quick; do
+ for file in /usr/local/bin/$name /usr/bin/$name; do
+  if test -f "$file" && test -x "$file"; then echo "$file"; break; fi
+ done
+done''')
+    return [p for p in text.splitlines() if re.fullmatch(r'/usr/(?:local/)?bin/awg(?:-quick)?',p)]
+
+
+
+def ssh_reachable(remote,addresses,ports):
+    # Only the destination's locally observed sshd endpoints. No authentication.
+    if not addresses or not ports:
+        return []
+    probe = r"""
+import json,socket,sys
+ok=[]
+for host,port in json.loads(sys.argv[1]):
+    try:
+        with socket.create_connection((host,port),timeout=3) as sock:
+            if sock.recv(255).startswith(b'SSH-'):
+                ok.append([host,port])
+    except OSError:
+        pass
+print(json.dumps(ok))
+"""
+    return json.loads(remote('python3','-I','-c',probe,json.dumps([[a,p] for a in addresses for p in ports])))
+
+
+def ensure_access(remote,dst):
+    for address,port in dst.get('verified_ssh',[]):
+        require(ssh_reachable(remote,[address],[port]),f'SSH unavailable: {address}:{port}')
+
+
+def ssh_before_rules(text,ports):
+    # Exceptions precede source-specific DROP/REJECT rules and survive ufw reload.
+    output = []
+    inserted = False
+    in_filter = False
+    for line in text.splitlines(keepends=True):
+        if line.startswith('*'):
+            in_filter = line.strip()=='*filter'
+        if in_filter and not inserted and (line.startswith('-A ') or line.strip()=='COMMIT'):
+            chain = next((x.split()[0][1:] for x in output
+                          if x.startswith((':ufw-before-input ',':ufw6-before-input '))),None)
+            require(chain,'Missing UFW input chain')
+            for port in ports:
+                output.append(f'-A {chain} -p tcp --dport {int(port)} -j ACCEPT\n')
+            inserted = True
+        output.append(line)
+    require(inserted,'Missing UFW filter table')
+    return ''.join(output)
+
+
+def awg_libraries(cmd,tools):
+    packages_needed = set()
+    for path in tools:
+        if path.endswith('/awg'):
+            output = cmd('sh','-c',r'''
+ldd "$1" 2>/dev/null | awk '$2=="=>" && $3~/^\// {print $3}' |
+while read -r lib; do
+ dpkg-query -S "$(readlink -f "$lib")" 2>/dev/null || dpkg-query -S "$lib" 2>/dev/null || true
+done''','rfs',path)
+            for row in output.splitlines():
+                pkg = row.partition(': ')[0]
+                if re.fullmatch(r'lib[a-z0-9+.-]+(?::amd64)?',pkg):
+                    packages_needed.add(pkg)
+    return sorted(packages_needed)
+
+
+
+def prepare_tools(job,src):
+    import backup
+    import shutil
+    tools = src.get('awg_tools',[])
+    if not tools:
+        return
+    absent = [name for name in src.get('awg_libraries',[]) if
+              subprocess.run(['dpkg-query','-W','-f=${db:Status-Abbrev}',name],
+                             text=True,capture_output=True).stdout.strip()!='ii']
+    if absent:
+        backup.deploy_command(['apt-get','--no-remove','-y','install',*absent],timeout=600)
+    for name in tools:
+        source = job/'stage'/name[1:]
+        require(source.is_file() and not source.is_symlink() and os.access(source,os.X_OK),
+                'Missing executable: '+name)
+        if name.endswith('-quick'):
+            call('bash','-n',str(source))
+        else:
+            result = subprocess.run(['ldd',str(source)],capture_output=True,text=True)
+            require('not found' not in result.stdout,'Missing AWG shared library: '+result.stdout[:512])
+        dest = Path(name)
+        if not dest.is_file() or not os.access(dest,os.X_OK):
+            checkpoint(job,dest)
+            call('install','-m','0755','--',str(source),name)
+    if any(x.endswith('-quick') for x in tools):
+        dependencies = {'ip':'iproute2','bash':'bash','flock':'util-linux','resolvconf':'resolvconf',
+                        'sysctl':'procps','nft':'nftables','iptables':'iptables'}
+        scripts = '\n'.join((job/'stage'/x[1:]).read_text(errors='replace') for x in tools if x.endswith('-quick'))
+        missing = [pkg for exe,pkg in dependencies.items() if not shutil.which(exe)
+                   and re.search(r'\b'+exe+r'\b',scripts) and pkg in packages(src['packages'])]
+        if missing:
+            backup.deploy_command(['apt-get','--no-remove','-y','install',*missing],timeout=600)
+    if any(x.endswith('/awg') for x in tools):
+        call('awg','--version')
+
+
+def rule_dump(cmd,family):
+    binary = 'ip6tables' if family==6 else 'iptables'
+    dump = cmd('sh','-c',f'if command -v {binary}-save >/dev/null; then {binary}-save; fi')
+    return dump.partition('*filter')[2].partition('COMMIT')[0] if '*' in dump else dump
+
+
+def anti_rules(text):
+    # Restrict restoration to AntiScan-owned chains and the jumps that reach them.
+    rows = [shlex.split(line) for line in text.splitlines() if line.startswith('-A ')]
+    owned = {line[1:].split()[0] for line in text.splitlines()
+             if re.match(r'^:\S*(?:anti[-_]?scan|rkn[-_]?guard)',line,re.I)}
+    result = []
+    for row in rows:
+        jump = row[row.index('-j')+1] if '-j' in row else ''
+        match = row[row.index('--match-set')+1] if '--match-set' in row else ''
+        if row[1] in owned or jump in owned or re.search('anti[-_]?scan|rkn[-_]?guard',match,re.I):
+            result.append(row)
+    return sorted(owned),result
+
+
+def firewall_snapshot(cmd):
+    status = cmd('sh','-c','if command -v ufw >/dev/null; then LC_ALL=C ufw status verbose; fi')
+    state = cmd('sh','-c','systemctl is-enabled ufw.service 2>/dev/null || true').strip()
+    result = {'active':'Status: active' in status,'state':state,'families':{}}
+    for family in (4,6):
+        dump = rule_dump(cmd,family)
+        chains,rules = anti_rules(dump)
+        hooked = bool(re.search(r'^-A INPUT .*?-j ufw6?-',dump,re.M))
+        result['families'][str(family)] = dict(chains=chains,rules=rules,ufw=hooked,
+            drop=bool(re.search(r'^:INPUT (DROP|REJECT) ',dump,re.M)))
+        result['active'] |= hooked
+    return result
+
+
+def live_ports(cmd,family):
+    entries = []
+    for line in cmd('ss','-H','-'+str(family),'-lntup').splitlines():
+        fields = line.split()
+        if len(fields)<5 or fields[0] not in ('tcp','udp'):
+            continue
+        address,_,port = fields[4].rpartition(':')
+        if not port.isdigit():
+            continue
+        owners = re.findall(r'\("([^"]+)",pid=',line)
+        entries.append((fields[0],address.strip('[]').split('%')[0],int(port),owners))
+    return entries
+
+
+def ssh_listeners(cmd):
+    ports = set()
+    for family in (4,6):
+        for proto,addr,port,owners in live_ports(cmd,family):
+            if proto=='tcp' and any(x.startswith('sshd') for x in owners):
+                ports.add(port)
+    sockets = cmd('sh','-c','systemctl list-sockets --no-legend --no-pager | grep -w ssh.socket || true')
+    ports.update(int(p) for p in re.findall(r'(?m)^\S*:(\d+)\s+ssh[.]socket',sockets))
+    return sorted(ports)
+
+
+def runtime_snapshot(cmd,src):
+    links = json.loads(cmd('ip','-j','-d','link','show'))
+    vpn = sorted(link['ifname'] for link in links if
+                 link.get('linkinfo',{}).get('info_kind') in ('tun','tap','wireguard','amneziawg')
+                 or re.fullmatch(r'(?:awg|tun|tap|wg)\d+',link['ifname']))
+    result = dict(vpn=vpn,ports=[],tables=[],firewall=firewall_snapshot(cmd))
+    for family in (4,6):
+        flag = '-'+str(family)
+        routes = cmd('ip',flag,'route','show','table','all')
+        rules = cmd('ip',flag,'rule','show')
+        for line in routes.splitlines():
+            dev = re.search(r'\bdev (\S+)',line)
+            table = re.search(r'\btable ([\w.-]+)',line)
+            if dev and dev[1] in vpn and table and table[1] not in ('local','default','main','255','254','253'):
+                result['tables'].append([family,table[1],dev[1],bool(re.search(r'\blookup '+re.escape(table[1])+r'\b',rules))])
+        for proto,address,port,owners in live_ports(cmd,family):
+            if any(x in ('sshd','sshd-session','systemd','systemd-resolve','systemd-network','chronyd') for x in owners):
+                continue
+            if address not in ('*','0.0.0.0','::',*src.get('public_ipv4',[]),*src.get('public_ipv6',[])):
+                continue
+            if proto=='udp' and not owners and not vpn:
+                continue
+            result['ports'].append([family,proto,address,port,owners])
+    return result
+
+
+
+def ufw_required(src):
+    return src.get('runtime',{}).get('firewall',{}).get('active',False)
+
+
+def check_firewall(expected,current):
+    errors = []
+    if expected['active'] and (not current['active'] or current['state']!='enabled'):
+        errors.append('UFW disabled or masked')
+    for family,baseline in expected['families'].items():
+        now = current['families'][family]
+        if (baseline['ufw'] and not now['ufw']) or (baseline['drop'] and baseline['ufw'] and not now['drop']):
+            errors.append('IPv'+family+' UFW INPUT')
+        if not set(baseline['chains']).issubset(now['chains']) or any(row not in now['rules'] for row in baseline['rules']):
+            errors.append('IPv'+family+' AntiScan chains/hooks')
+    return errors
+
+
+def restore_hooks(job,expected):
+    import backup
+    journal = job/'hooks.json'
+    undo = json.loads(journal.read_text()) if journal.exists() else []
+    for family,baseline in expected['families'].items():
+        if not baseline['rules'] and not baseline['chains']:
+            continue
+        tool = 'ip6tables' if family=='6' else 'iptables'
+        chains,rows = anti_rules(rule_dump(call,int(family)))
+        def apply(args,inverse):
+            call(tool,'-w','10',*args)
+            undo.append([tool,'-w','10',*inverse])
+            backup.atomic_json(journal,undo)
+        for chain in baseline['chains']:
+            if chain not in chains:
+                apply(['-N',chain],['-X',chain])
+        # Fill custom chains before installing any jumps from built-in chains.
+        for rule in baseline['rules']:
+            if rule[1] in baseline['chains'] and rule not in rows:
+                apply(rule,['-D',*rule[1:]])
+        for rule in reversed(baseline['rules']):
+            if rule[1] not in baseline['chains'] and rule not in rows:
+                apply(['-I',rule[1],'1',*rule[2:]],['-D',*rule[1:]])
+
+
+def firewall_restore(job):
+    marker = job/'ufw-previous.json'
+    hooks = job/'hooks.json'
+    if hooks.exists():
+        for args in reversed(json.loads(hooks.read_text())):
+            subprocess.run(args,check=False,stderr=subprocess.DEVNULL)
+        hooks.unlink()
+    if not marker.exists():
+        return
+    previous = json.loads(marker.read_text())
+    if not previous['active']:
+        call('ufw','--force','disable')
+    for name in FIREWALL_FILES:
+        copy_tree(job/'ufw-original'/name[1:],Path(name),exact=True)
+    if previous['active']:
+        call('ufw','--force','enable')
+        call('ufw','reload')
+    if previous['state']!='enabled':
+        call('systemctl','disable','ufw.service')
+    if previous['state']=='masked':
+        call('systemctl','mask','ufw.service')
+    marker.unlink()
+
+
+def configure_firewall(job,src,dst):
+    import backup
+    if not ufw_required(src):
+        return
+    ports = dst['live_ssh']
+    require(ports,'Cannot determine active target SSH ports')
+    marker = job/'ufw-previous.json'
+    if not marker.exists():
+        previous = firewall_snapshot(call)
+        for name in FIREWALL_FILES:
+            copy_tree(Path(name),job/'ufw-original'/name[1:])
+        backup.atomic_json(marker,previous)
+    for name in FIREWALL_FILES:
+        copy_tree(job/'stage'/name[1:],Path(name))
+    for file in ('before.rules','before6.rules'):
+        rules = Path('/etc/ufw')/file
+        if rules.is_file() and not rules.is_symlink():
+            rules.write_text(ssh_before_rules(rules.read_text(),ports))
+    config = Path('/etc/ufw/ufw.conf')
+    config.write_text(re.sub(r'(?m)^ENABLED=.*$','ENABLED=no',config.read_text()))
+    enable_ufw(ports,config)
+
+
+def enable_ufw(ports,config):
+    call('systemctl','unmask','ufw.service')
+    call('systemctl','daemon-reload')
+    call('systemctl','enable','ufw.service')
+    # Write SSH exceptions into both persistent rulesets before enabling filtering.
+    for port in ports:
+        call('ufw','--force','prepend','allow',str(port)+'/tcp')
+    call('ufw','--force','enable')
+    call('systemctl','start','ufw.service')
+    call('ufw','reload')
+    require('ENABLED=yes' in config.read_text(),'UFW not persistent')
+    require('Status: active' in call('env','LC_ALL=C','ufw','status','verbose'),'UFW inactive')
+    require(set(ports)<=set(ssh_listeners(call)),'SSH listener lost')
+
+
+def runtime_errors(src,dst):
+    expected = src['runtime']
+    mapping = address_map(src,dst)
+    errors = check_firewall(expected['firewall'],firewall_snapshot(call))
+    if not set(dst['live_ssh'])<=set(ssh_listeners(call)):
+        errors.append('SSH ports')
+    actual = {link['ifname']:link for link in json.loads(call('ip','-j','link','show'))}
+    for dev in expected['vpn']:
+        if dev not in actual or 'UP' not in actual[dev]['flags']:
+            errors.append('VPN '+dev)
+    for family,table,dev,policy in expected['tables']:
+        flag = '-'+str(family)
+        routes = call('ip',flag,'route','show','table','all')
+        rules = call('ip',flag,'rule','show')
+        if not any(('dev '+dev+' ') in line+' ' and ('table '+table+' ') in line+' ' for line in routes.splitlines()):
+            errors.append('route '+table+'/'+dev)
+        if policy and not re.search(r'\blookup '+re.escape(table)+r'\b',rules):
+            errors.append('policy '+table)
+    endpoints = {f:live_ports(call,f) for f in (4,6)}
+    for family,proto,addr,port,owners in expected['ports']:
+        target = mapping.get(addr,addr)
+        if family==6 and addr in src.get('public_ipv6',[]) and len(dst.get('public_ipv6',[]))==1:
+            target = dst['public_ipv6'][0]
+        if not any(p==proto and n==port and a in (target,'*','0.0.0.0','::')
+                   for p,a,n,_ in endpoints[family]):
+            errors.append(f'IPv{family} {proto}/{port}')
+    return errors
+
+
+def start_applications(job,src,units):
+    try:
+        control(call,units,False,job.name)
+    except (ValueError,subprocess.CalledProcessError):
+        failed = [u for u in units if u in ('x-ui.service','lucx-ui.service') or u.startswith('awg-quick@')]
+        failed = [u for u in failed if call('systemctl','show','--value','-p','ActiveState',u).strip()=='failed']
+        if not failed or not src.get('awg_tools'):
+            raise
+        prepare_tools(job,src)
+        call('systemctl','reset-failed',*failed)
+        control(call,units,False,job.name)
+
+
+def check_runtime(job,src,dst,units):
+    if 'runtime' not in src:
+        return
+    for attempt in range(3):
+        errors = runtime_errors(src,dst)
+        if not errors:
+            return
+        if attempt==1:
+            if any('AntiScan' in e for e in errors):
+                for unit in units:
+                    if 'antiscan-ipset-restore' in unit.lower():
+                        call('systemctl','restart',unit)
+                restore_hooks(job,src['runtime']['firewall'])
+            if any(e.startswith(('VPN ','policy ','route ')) for e in errors):
+                prepare_tools(job,src)
+                for unit in units:
+                    if unit in ('x-ui.service','lucx-ui.service') or unit.startswith('awg-quick@'):
+                        call('systemctl','restart',unit)
+                        control(call,[unit],False,job.name)
+                network(job,src,dst)
+        time.sleep(5)
+    errors = runtime_errors(src,dst)
+    require(not errors,'Runtime missing: '+', '.join(errors))
+
+
+
 def ipv4_addresses(cmd):
-    links = json.loads(cmd('ip','-j','-4','address','show','scope','global'))
-    return sorted({a['local'] for link in links for a in link.get('addr_info',[])
-                   if a.get('family')=='inet' and ipaddress.IPv4Address(a['local']).is_global})
+    return public_addresses(json.loads(cmd('ip','-j','-d','-4','address','show','scope','global')),4)
 
 
 def address_map(src,dst):
@@ -214,8 +608,12 @@ def check_bindings(src,dst,remote,job,paths):
 def inspect_host(cmd):
     data = inventory(cmd)
     data['public_ipv4'] = ipv4_addresses(cmd)
+    data['public_ipv6'] = public_addresses(json.loads(cmd('ip','-j','-d','-6','address','show','scope','global')),6)
+    data['awg_tools'] = awg_tools(cmd)
     data['packages'] = cmd('dpkg-query','-W',r'-f=${db:Status-Abbrev}${binary:Package}\t${Version}\n')
     data['packages'] = '\n'.join(x[3:] for x in data['packages'].splitlines() if x.startswith('ii '))
+    masked = cmd('systemctl','list-unit-files','--state=masked','--no-legend','--no-pager')
+    data['masked'] = [row.split()[0] for row in masked.splitlines() if row.split()]
     data['enabled'] = cmd('systemctl','list-unit-files','--state=enabled','--no-legend','--no-pager')
     data['active'] = cmd('systemctl','list-units','--state=running,listening,waiting','--type=service,socket,timer',
                          '--plain','--no-legend','--no-pager')
@@ -351,6 +749,8 @@ def stage_gaps(stage,entries,check_size=True):
 
 def refresh_manifest(src,dst,remote,job,repair,save):
     mounts,refs,required,optional = dependency_inputs(remote,src['apps'])
+    for path in extra_paths(src):
+        required[path] = 'Network runtime'
     old = set(src.get('mounts',[])) | set(src.get('definitions','').splitlines())
     if src.get('docker_store') and not mounts:
         raise ValueError('Docker is unavailable on source. Cannot verify active mounts.')
@@ -408,6 +808,13 @@ def refresh_manifest(src,dst,remote,job,repair,save):
     save(job/'source.json',src)
     return roots
 
+
+
+def extra_paths(src):
+    paths = [p for p in src.get('awg_tools',[]) if re.fullmatch(r'/usr/(?:local/)?bin/awg(?:-quick)?',p)]
+    if ufw_required(src):
+        paths.extend(FIREWALL_FILES)
+    return paths
 
 
 def discover(src,dst,remote,protected=None):
@@ -468,6 +875,9 @@ true''').splitlines())
         if any(path.startswith(parent+'/') for parent in safe):
             continue
         safe.append(path)
+    for path in extra_paths(src):
+        if not covered(path,set(safe)):
+            safe.append(path)
     return safe
 
 
@@ -498,10 +908,17 @@ def adapt(path,old,new,issues=None,mapping=None):
         text = raw.decode()
     except UnicodeError:
         return
+    if path.parent.name=='mtproxyl' and path.name=='.web-public-ip':
+        value = text.strip()
+        if mapping and value in mapping:
+            path.write_bytes(text.replace(value,mapping[value],1).encode())
+        return
     out = []
     fields = {
         'src':r'listen|listenstream|listendatagram|bind|local_address|listen_address|bind_address|external_ip|public_ip',
         'dev':r'interface|bind_interface|outbound_interface|wan_iface'}
+    if path.parent.name=='mtproxyl' and path.name=='nft-rules.conf':
+        fields['src'] += r'|(?:define\s+|export\s+)?ZAPRET2_FILTER_IP'
     tokens = []
     for key,names in fields.items():
         a,b = (re.search(r'\b'+key+r' (\S+)',r) for r in (old,new))
@@ -520,6 +937,14 @@ def adapt(path,old,new,issues=None,mapping=None):
         if not active.strip() or active.lstrip().startswith((';','//')):
             out.append(line)
             continue
+        if path.parent.name=='mtproxyl' and path.name=='nft-rules.conf' and mapping:
+            assignment = re.fullmatch(r'(\s*(?:define\s+|export\s+)?ZAPRET2_FILTER_IP\s*=\s*["\x27]?\{?\s*)([\d., \t]+?)(\s*\}?["\x27]?;?\s*(?:#[^\n]*)?\n?)',line)
+            if assignment:
+                addresses = [x.strip() for x in assignment[2].split(',')]
+                if all(x in mapping for x in addresses):
+                    line = assignment[1]+', '.join(dict.fromkeys(mapping[x] for x in addresses))+assignment[3]
+                    out.append(line)
+                    continue
         for token,field,value in tokens:
             if not token.search(active):
                 continue
@@ -613,6 +1038,11 @@ def recover_source(s,src,remote,phase):
         containers(call,running,True)
     loaded = [u for u in s['units'] if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
     control(call,loaded,True,s['id'])
+    if 'runtime' in src:
+        try:
+            firewall_restore(ROOT/s['id'])
+        except (OSError,ValueError,subprocess.CalledProcessError) as error:
+            print('Target firewall rollback incomplete:',type(error).__name__,flush=True)
     require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
     control(remote,s['units'],False,s['id'])
     containers(remote,src['docker'],False)
@@ -881,6 +1311,8 @@ def worker(ident,operation):
     issues = set()
     mapping_ipv4 = address_map(src,dst)
     for name in s['paths']:
+        if name in FIREWALL_FILES or name in src.get('awg_tools',[]):
+            continue
         if name.startswith(('/etc/apt/','/usr/share/keyrings/','/usr/src/'))!=prepare:
             continue
         path = Path(name)
@@ -979,6 +1411,24 @@ def migration_lock(root):
     return lock
 
 
+def startup_groups(units):
+    groups = [[],[],[]]
+    for unit in units:
+        index = 0 if 'antiscan' in unit.lower() or unit.startswith('ipset') else (
+            1 if unit.startswith(('docker.','containerd.')) else 2)
+        groups[index].append(unit)
+    return [group for group in groups if group]
+
+
+def successful_oneshot(cmd,unit):
+    if not unit.endswith('.service'):
+        return False
+    data = cmd('systemctl','show','-p','Type,Result,ExecMainStatus,ExecMainStartTimestampMonotonic',unit)
+    values = dict(line.split('=',1) for line in data.splitlines() if '=' in line)
+    return (values.get('Type')=='oneshot' and values.get('Result')=='success' and
+            values.get('ExecMainStatus')=='0' and int(values.get('ExecMainStartTimestampMonotonic','0'))>0)
+
+
 def control(cmd,units,stop,ident):
     if not units:
         return
@@ -992,15 +1442,21 @@ def control(cmd,units,stop,ident):
         else:
             cmd('rm','-f',guard)
     cmd('systemctl','daemon-reload')
-    cmd('systemctl','stop' if stop else 'start',*units)
+    if stop:
+        cmd('systemctl','stop',*units)
+    else:
+        for group in startup_groups(units):
+            cmd('systemctl','start',*group)
     restarts = {}
     for delay in ([0] if stop else [2,5,10]):
         time.sleep(delay)
         for unit in units:
             state = cmd('systemctl','show','--value','-p','ActiveState',unit).strip()
+            if not stop and state=='inactive' and successful_oneshot(cmd,unit):
+                continue
             require(state==('inactive' if stop else 'active'),unit+' '+state)
             if not stop and unit.endswith('.service'):
-                count = cmd('systemctl','show','--value','-p','NRestarts',unit).strip()
+                count = cmd('systemctl','show','--value','-p','NRestarts,MainPID',unit).strip()
                 require(restarts.setdefault(unit,count)==count,unit+' restarting')
 
 
@@ -1076,12 +1532,6 @@ def network(job,src,dst,undo=False):
             call(*args)
             applied.append(args)
             backup.atomic_json(journal,applied)
-    if 'Status: active' in src['ufw'] and 'Status: active' in call('sh','-c','LC_ALL=C ufw status verbose 2>/dev/null || true'):
-        for port in re.findall(r'(?m)^(\d+(?:/(?:tcp|udp))?)\s+ALLOW(?: IN)?\s+Anywhere\s*$',src['ufw']):
-            if not re.search(r'(?m)^'+re.escape(port)+r'\s+',dst['ufw']):
-                add(['ufw','allow',port])
-                require(re.search(r'(?m)^'+re.escape(port)+r'\s+ALLOW',call('env','LC_ALL=C','ufw','status','verbose')),
-                        'UFW rule missing: '+port)
     # Only point-to-point tunnel forwarding. Never replace the host's default policy.
     for line in src.get('forward','').splitlines():
         if not re.fullmatch(r'-A FORWARD -[io] (?:tun|awg|wg)[\w.-]* -j ACCEPT',line):
@@ -1107,6 +1557,64 @@ def network(job,src,dst,undo=False):
                 m = re.fullmatch(r'(\d+):\s+from all fwmark ([\da-fx/]+) lookup '+match[3],rule)
                 if m and rule not in call('ip','rule').splitlines():
                     add(['ip','rule','add','priority',m[1],'fwmark',m[2],'lookup',match[3]])
+
+
+
+
+def new_attempt(previous,ident):
+    # Use a fresh rollback journal, never reuse the original target baseline.
+    return dict(id=ident,host=previous['host'],key=previous['key'],port=previous['port'],
+                previous=previous['id'],machine=previous['machine'],phase='inventory')
+
+
+def reuse_stage(root,state):
+    old = root/state['previous']/'stage'
+    new = root/state['id']/'stage'
+    if old.is_dir() and not old.is_symlink() and not new.exists():
+        old.rename(new)
+
+
+def verify_firewall_stage(job,src,dst):
+    if not ufw_required(src):
+        return
+    stage = job/'stage/etc/ufw'
+    for family,meta in src['runtime']['firewall']['families'].items():
+        if not meta['ufw'] and family=='6':
+            continue
+        suffix = '6.rules' if family=='6' else '.rules'
+        for part in ('before','after','user'):
+            path = stage/(part+suffix)
+            require(path.is_file() and not path.is_symlink(),'Missing UFW rules: '+str(path))
+            if part=='before':
+                ssh_before_rules(path.read_text(),dst['live_ssh'])
+
+
+def prepare_runtime(src,dst,remote,job,units):
+    import backup
+    import shutil
+    src['runtime'] = runtime_snapshot(remote,src)
+    src['awg_tools'] = awg_tools(remote)
+    src['awg_libraries'] = awg_libraries(remote,src['awg_tools'])
+    dst['live_ssh'] = ssh_listeners(call)
+    for data,cmd in ((src,remote),(dst,call)):
+        links = json.loads(cmd('ip','-j','-d','address','show','scope','global'))
+        for family in (4,6):
+            data['public_ipv'+str(family)] = public_addresses(links,family)
+    dst['verified_ssh'] = ssh_reachable(remote,dst['public_ipv4']+dst['public_ipv6'],dst['live_ssh'])
+    for unit in app_units(src['enabled']):
+        if unit.lower().startswith(('antiscan-ipset-restore','mtproxyl.')) and unit not in units and successful_oneshot(remote,unit):
+            units.append(unit)
+    src['apps'] = units
+    if ufw_required(src):
+        require(dst['live_ssh'],'Cannot confirm destination SSH listener')
+        if not shutil.which('ufw'):
+            backup.deploy_command(['apt-get','--no-remove','-y','install','ufw'],timeout=600)
+    # Repair masks introduced by package scripts, preserving pre-existing admin masks.
+    for unit in [*units,'ufw.service']:
+        if unit in dst.get('masked',[]):
+            continue
+        if call('systemctl','show','--value','-p','LoadState',unit).strip()=='masked':
+            call('systemctl','unmask',unit)
 
 
 
@@ -1148,10 +1656,18 @@ def main(lang,automatic=None):
             require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*',host), 'Host')
             s = dict(id=uuid.uuid4().hex,host=host,port=int(prompt('Порт [22] > ','Port [22] > ') or 22),
                      key=prompt('Путь к ключу [пароль или стандартный ключ] > ','Key path [password/default] > '),phase='inventory')
+        if choice=='2' and s and s['phase'] in ('done','cancelled') and s.get('machine'):
+            if prompt('Приложения возвращены на источник? Новый перенос с прежним staging: REPEAT > ',
+                      'Applications back on source? Reuse staged data: REPEAT > ')!='REPEAT':
+                return
+            s = new_attempt(s,uuid.uuid4().hex)
         require(s and s['phase']!='cancelled','No operation')
         if not automatic:
             s['resume_count']=0
         job = backup.private_dir(root / s['id'])
+        if s.get('previous') and s['phase']=='inventory':
+            backup.atomic_json(state,s)
+            reuse_stage(root,s)
         stage = backup.private_dir(job / 'stage')
         print(job)
         if 'names' in s and 'paths' not in s:
@@ -1194,10 +1710,18 @@ def main(lang,automatic=None):
             if not shutil.which('rsync'):
                 backup.env_apt_apply(['rsync'])
             src,dst = inspect_host(remote),inspect_host(call)
+            if s.get('previous'):
+                require(src['machine']==s['machine'],'Repeat source changed')
+                prior = json.loads((root/s['previous']/'target.json').read_text())
+                require(dst['machine']==prior['machine'],'Repeat destination changed')
             require(src['machine'].strip() and src['machine']!=dst['machine'],'Same machine')
+            src['runtime'] = runtime_snapshot(remote,src)
             # Keep shared infrastructure running. Cron must be fenced with application writers.
             src['apps'] = [u for u in src['apps'] if u not in dst['apps'] or u.startswith(
-                ('cron.', 'docker.', 'containerd.', 'mysql.', 'postgresql', 'redis', 'nginx.', 'apache2.', 'fail2ban.'))]
+                ('cron.', 'antiscan', 'ipset', 'docker.', 'containerd.', 'mysql.', 'postgresql', 'redis', 'nginx.', 'apache2.', 'fail2ban.'))]
+            for unit in app_units(src['enabled']):
+                if unit.lower().startswith(('antiscan-ipset-restore','mtproxyl.')) and unit not in src['apps'] and successful_oneshot(remote,unit):
+                    src['apps'].append(unit)
             require(not dst['docker'],'Target already running containers')
             remote('sh','-c','command -v rsync >/dev/null || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get --no-remove -y install rsync)')
             dst['software'] = software_inventory.scan()
@@ -1248,6 +1772,7 @@ def main(lang,automatic=None):
                     backup.atomic_json(state,s)
                 if s.get('undo_stop'):
                     network(job,src,dst,True)
+                    firewall_restore(job)
                     for unit in s.get('enabled',[]):
                         if unit in loaded:
                             call('systemctl','disable',unit)
@@ -1290,12 +1815,17 @@ def main(lang,automatic=None):
         if s['phase'] in ('ready','retry'):
             if automatic:
                 return
+            prepare_runtime(src,dst,remote,job,units)
+            original = sorted(set(dst['apps']) & set(units))
+            backup.atomic_json(job/'target.json',dst)
             def repair(paths):
                 sync(ssh,peer,stage,paths,False,repair=True)
             s['paths'] = refresh_manifest(src,dst,remote,job,repair,backup.atomic_json)
             if s['phase']=='retry' and s['paths']:
-                # Recover missing descendants even when the directory itself survived.
-                sync(ssh,peer,stage,s['paths'],False,repair='missing')
+                # Refresh changed files, not only missing descendants.
+                sync(ssh,peer,stage,s['paths'],False,repair='refresh')
+            prepare_tools(job,src)
+            verify_firewall_stage(job,src,dst)
             backup.atomic_json(state,s)
             (job/'manifest').write_text(''.join(p[1:]+'\n' for p in s['paths']))
             for unit in units:
@@ -1350,10 +1880,18 @@ def main(lang,automatic=None):
                         call('systemctl','enable',unit)
                         s['enabled'].append(unit)
                         backup.atomic_json(state,s)
-                control(call,units,False,s['id'])
+                configure_firewall(job,src,dst)
+                ensure_access(remote,dst)
+                if any('antiscan' in u.lower() for u in units) and Path('/etc/ipset.conf').is_file():
+                    call('ipset','restore','-exist','-f','/etc/ipset.conf')
+                start_applications(job,src,units)
+                if 'runtime' in src:
+                    restore_hooks(job,src['runtime']['firewall'])
                 containers(call,src['docker'],False)
                 verify_store(src)
                 network(job,src,dst)
+                check_runtime(job,src,dst,units)
+                ensure_access(remote,dst)
                 require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
                 if dst.get('ssh_ports'):
                     call('sshd','-t')
@@ -1366,7 +1904,7 @@ def main(lang,automatic=None):
                     print(backup.utc(),s['phase'],detail,file=log)
                 recover_source(s,src,remote,phase)
             raise
-        report = 'DNS A/AAAA, client endpoints: '+s['host']+' -> '+call('hostname','-I')
+        report = dns_report(src,dst)
         review = job/'review.json'
         references = json.loads(review.read_text()) if review.exists() else []
         report += f'\nReview IP/interface references: {len(references)}'

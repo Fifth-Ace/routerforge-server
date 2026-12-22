@@ -58,6 +58,7 @@ class LiveInventory(unittest.TestCase):
             stack.enter_context(patch.object(m,'resume_timer'))
             stack.enter_context(patch.object(m,'sync',side_effect=KeyboardInterrupt))
             host = dict(apps=[],enabled='',docker=[],sources='',legacy='')
+            stack.enter_context(patch.object(m,'runtime_snapshot',return_value={}))
             stack.enter_context(patch.object(m,'inspect_host',side_effect=[
                 dict(host,machine='source'),dict(host,machine='target')]))
             probe = stack.enter_context(patch.object(m.subprocess,'check_output',return_value=b'{}'))
@@ -213,6 +214,7 @@ class Manifest(unittest.TestCase):
             stack.enter_context(patch.dict(sys.modules,backup=fake,software_inventory=SimpleNamespace()))
             stack.enter_context(patch.object(m,'migration_lock',lambda r:contextlib.nullcontext()))
             stack.enter_context(patch.object(m,'resources'))
+            stack.enter_context(patch.object(m,'prepare_runtime'))
             stack.enter_context(patch.object(m,'call',cmd))
             stack.enter_context(patch.object(m,'sync',sync))
             dispatch = stack.enter_context(patch.object(m,'dispatch'))
@@ -235,6 +237,137 @@ class Manifest(unittest.TestCase):
         data = m.probe_paths(lambda _,*args:subprocess.check_output([sys.executable,*args],text=True),paths)
         self.assertEqual(data[paths[0]],['file',3])
         self.assertEqual(data[paths[1]],['missing'])
+
+
+
+
+class RuntimeRecovery(unittest.TestCase):
+    def test_dns_filters(self):
+        def link(name,ip,kind=''):
+            return dict(ifname=name,linkinfo={'info_kind':kind},addr_info=[dict(local=ip)])
+        links = [link('docker0','8.8.8.8'),link('lo','127.0.0.1'),link('awg6','1.1.1.1'),
+                 link('eth1','10.2.3.4'),link('eth2','169.254.5.6'),link('wan','9.9.9.9'),
+                 link('custom','8.8.4.4','tun'),link('eth0','2606:4700:4700::1111')]
+        self.assertEqual(m.public_addresses(links,4),['9.9.9.9'])
+        self.assertEqual(m.public_addresses(links,6),['2606:4700:4700::1111'])
+        self.assertEqual(m.dns_report(dict(public_ipv4=['1.1.1.1','8.8.8.8']),dict(public_ipv4=['9.9.9.9'])),
+                         'DNS A: 1.1.1.1, 8.8.8.8 -> 9.9.9.9')
+
+    def test_mtproxyl_fields(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)/'opt/mtproxyl'
+            folder.mkdir(parents=True)
+            mapping = {'1.1.1.1':'9.9.9.9','8.8.8.8':'9.9.9.9'}
+            for file,raw,expected in [
+                ('.web-public-ip','8.8.8.8\n','9.9.9.9\n'),
+                ('nft-rules.conf','define ZAPRET2_FILTER_IP = { 1.1.1.1, 8.8.8.8 }\n',
+                 'define ZAPRET2_FILTER_IP = { 9.9.9.9 }\n'),
+                ('nft-rules.conf','ZAPRET2_FILTER_IP="1.1.1.1"\npeer=8.8.8.8\n',
+                 'ZAPRET2_FILTER_IP="9.9.9.9"\npeer=8.8.8.8\n'),
+                ('other.conf','ZAPRET2_FILTER_IP=1.1.1.1','ZAPRET2_FILTER_IP=1.1.1.1')]:
+                path = folder/file
+                path.write_bytes(raw.encode())
+                m.adapt(path,'','',mapping=mapping)
+                self.assertEqual(path.read_bytes(),expected.encode())
+
+    def test_ufw_ssh_before_both_families(self):
+        for prefix in ('ufw','ufw6'):
+            text = f'*filter\n:{prefix}-before-input - [0:0]\n-A {prefix}-before-input -j DROP\nCOMMIT\n'
+            output = m.ssh_before_rules(text,[11122,2202])
+            for port in (11122,2202):
+                self.assertLess(output.index(f'--dport {port} -j ACCEPT'),output.index('-j DROP'))
+            self.assertIn(f'-A {prefix}-before-input -j DROP',output)
+
+    def test_masked_firewall_activation(self):
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work)/'ufw.conf'
+            config.write_text('ENABLED=no')
+            commands = []
+            def run(*args):
+                commands.append(args)
+                if args==('ufw','--force','enable'):
+                    config.write_text('ENABLED=yes')
+                return 'Status: active'
+            with patch.object(m,'call',run),patch.object(m,'ssh_listeners',return_value=[11122]):
+                m.enable_ufw([11122],config)
+            self.assertLess(commands.index(('systemctl','unmask','ufw.service')),
+                            commands.index(('systemctl','enable','ufw.service')))
+            self.assertLess(commands.index(('ufw','--force','prepend','allow','11122/tcp')),
+                            commands.index(('ufw','--force','enable')))
+
+    def test_antiscan_hooks_and_policy(self):
+        import copy
+        def cmd(*args):
+            script = args[-1]
+            if 'is-enabled' in script:
+                return 'enabled\n'
+            if 'status verbose' in script:
+                return 'Status: active'
+            return (':INPUT DROP [0:0]\n:ANTISCAN - [0:0]\n-A INPUT -j ufw-before-input\n'
+                    '-A INPUT -j ANTISCAN\n-A ANTISCAN -m set --match-set blocked src -j DROP\n')
+        expected = m.firewall_snapshot(cmd)
+        self.assertEqual(m.check_firewall(expected,expected),[])
+        for family in ('4','6'):
+            bad = copy.deepcopy(expected)
+            bad['families'][family]['rules'].pop(0)
+            bad['families'][family]['drop'] = False
+            bad['state']='masked'
+            errors = m.check_firewall(expected,bad)
+            self.assertEqual(len(errors),3)
+            self.assertIn('IPv'+family+' AntiScan chains/hooks',errors)
+
+    def test_oneshot_and_order(self):
+        result = 'Type=oneshot\nResult=success\nExecMainStatus=0\nExecMainStartTimestampMonotonic=120'
+        self.assertTrue(m.successful_oneshot(lambda *a:result,'mtproxyl.service'))
+        self.assertFalse(m.successful_oneshot(lambda *a:result.replace('success','failure'),'mtproxyl.service'))
+        self.assertEqual(m.startup_groups(['x-ui.service','docker.service','antiscan-ipset-restore.service']),
+            [['antiscan-ipset-restore.service'],['docker.service'],['x-ui.service']])
+
+    def test_awg_and_ufw_manifest(self):
+        tools = m.awg_tools(lambda *a:'/usr/bin/awg\n/usr/bin/awg-quick\n/usr/bin/unrelated\n')
+        paths = m.extra_paths({'awg_tools':tools,'runtime':{'firewall':{'active':True}}})
+        self.assertEqual(paths,['/usr/bin/awg','/usr/bin/awg-quick','/etc/ufw','/etc/default/ufw'])
+        self.assertEqual(m.awg_libraries(lambda *a:'libmnl0:amd64: /usr/lib/libmnl.so\n',tools),['libmnl0:amd64'])
+
+    def test_vpn_runtime(self):
+        runtime = dict(ports=[[4,'udp','0.0.0.0',59095,[]]],vpn=['tun6','awg6'],
+                       tables=[[4,'1006','awg6',True]],firewall={'active':False,'families':{}})
+        def cmd(*args):
+            if 'link' in args:
+                return json.dumps([dict(ifname=n,flags=['UP']) for n in ('tun6','awg6')])
+            return 'default dev awg6 table 1006' if 'route' in args else '100: from all lookup 1006'
+        with patch.object(m,'firewall_snapshot',return_value={}),patch.object(m,'ssh_listeners',return_value=[22]),\
+             patch.object(m,'live_ports',return_value=[('udp','0.0.0.0',59095,[])]) as ports,\
+             patch.object(m,'call',side_effect=cmd) as run:
+            self.assertEqual(m.runtime_errors(dict(runtime=runtime),dict(live_ssh=[22])),[])
+            run.side_effect = lambda *a:'[]' if 'link' in a else ''
+            ports.return_value = []
+            errors = m.runtime_errors(dict(runtime=runtime),dict(live_ssh=[22]))
+            for expected in ('IPv4 udp/59095','VPN awg6','VPN tun6','policy 1006','route 1006/awg6'):
+                self.assertIn(expected,errors)
+
+    def test_repair_affected_controller(self):
+        with patch.object(m,'control',side_effect=[ValueError('failed'),None]) as start, \
+             patch.object(m,'call',return_value='failed'),patch.object(m,'prepare_tools') as fix:
+            m.start_applications(Path('job'),{'awg_tools':['/usr/bin/awg']},['x-ui.service'])
+            fix.assert_called_once()
+            self.assertEqual(start.call_count,2)
+
+    def test_repeat_separates_rollback_journal(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            old = dict(id='a'*32,machine='src',host='source',key='',port=11122,phase='done',fenced=True)
+            new = m.new_attempt(old,'b'*32)
+            stage = root/old['id']/'stage'
+            stage.mkdir(parents=True)
+            (stage/'data').write_text('warm')
+            (stage.parent/'original.json').write_text('saved')
+            (root/new['id']).mkdir()
+            m.reuse_stage(root,new)
+            self.assertEqual((root/new['id']/'stage/data').read_text(),'warm')
+            self.assertEqual((stage.parent/'original.json').read_text(),'saved')
+            self.assertNotIn('fenced',new)
+            self.assertEqual(new['phase'],'inventory')
 
 
 
@@ -386,6 +519,7 @@ class Planner(unittest.TestCase):
             stack.enter_context(patch.object(m,'control',control))
             stack.enter_context(patch.object(m,'network'))
             stack.enter_context(patch.object(m,'resources'))
+            stack.enter_context(patch.object(m,'prepare_runtime'))
             stack.enter_context(patch.object(m,'refresh_manifest',return_value=['/opt/demo']))
             stack.enter_context(patch.object(m,'dispatch',lambda s:phases.append(s['phase'])))
             stack.enter_context(patch.object(m,'sync',side_effect=[None,KeyboardInterrupt,None]))
@@ -457,6 +591,28 @@ class Linux(unittest.TestCase):
             m.copy_tree(source,stage,exact=True)
             self.assertFalse((stage/'stale').exists())
             self.assertEqual((stage/'db').read_bytes(),b'final-write')
+
+    def test_live_tcp_udp(self):
+        import socket
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind(('127.0.0.1',0))
+            tcp.listen()
+            udp.bind(('127.0.0.1',0))
+            endpoints = [(p,a,n) for p,a,n,_ in m.live_ports(m.call,4)]
+            for proto,sock in [('tcp',tcp),('udp',udp)]:
+                self.assertIn((proto,*sock.getsockname()),endpoints)
+
+    def test_restore_both_hook_families(self):
+        commands = []
+        rules = [['-A','ANTISCAN','-j','DROP'],['-A','INPUT','-j','ANTISCAN']]
+        baseline = dict(chains=['ANTISCAN'],rules=rules)
+        with tempfile.TemporaryDirectory() as work, patch.object(m,'rule_dump',return_value=''), \
+             patch.object(m,'call',side_effect=lambda *a:commands.append(a)):
+            m.restore_hooks(Path(work),{'families':{'4':baseline,'6':baseline}})
+            for tool in ('iptables','ip6tables'):
+                actions = [c[3] for c in commands if c[0]==tool]
+                self.assertEqual(actions,['-N','-A','-I'])
+            self.assertEqual(len(json.loads((Path(work)/'hooks.json').read_text())),6)
 
     def test_worker_preserves_manifest_error(self):
         import backup
