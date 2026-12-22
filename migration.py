@@ -1973,7 +1973,11 @@ def sync(ssh,peer,stage,paths,final,repair=False):
             print(f'Staging: {pending//2**20} MiB pending',flush=True)
             require(shutil.disk_usage(stage).free>pending+256*2**20,'Insufficient staging space')
     def transfer():
-        result = subprocess.run([*args,peer+':/',str(stage)+'/'])
+        argv=[*args,peer+':/',str(stage)+'/']
+        if '-F' in ssh and '/dev/null' in ssh:
+            result=api_transfer([arg for arg in argv if arg!='--human-readable'])
+        else:
+            result=subprocess.run(argv)
         if final or result.returncode!=24:
             result.check_returncode()
     retry(transfer,(10,12,30,35,255))
@@ -2121,7 +2125,283 @@ def menu_prompt(lang):
     return '\n'.join([rows[0],*(f' [{i}] {rows[i]}' for i in range(1,6)),f' [0] {rows[6]}',rows[7]])
 
 
-def main(lang,automatic=None,choice=None):
+
+# The management broker authorizes full access before invoking this RPC.
+# Only public keys cross the Server Manager broker in token mode.
+API_RUN=Path('/run/routerforge-migration')
+API_ID=re.compile('[a-f0-9]{32}')
+API_KEY=re.compile(r'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}')
+API_ACTIONS={'prepare':'1','start':'2','resume':'2','retry':'2','cancel':'3','return':'4','source':'5'}
+API_PHASES=('inventory','initial','prepare','ready','final','resume-source','publish','start','done',
+            'recovering','retry','undo','restart-source','returning','returned','cancelled','legacy-source')
+
+
+def api_read(path):
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def api_actions(state):
+    phase=state.get('phase')
+    if phase in (None,'cancelled'):return ['check','prepare']
+    if phase=='done':return ['return','source','retry','cancel']
+    if phase=='returned':return ['retry','cancel']
+    if phase=='ready':return ['start','cancel']
+    if phase=='retry':return ['retry','cancel']
+    if phase in ('undo','restart-source'):return ['cancel']
+    if phase=='returning':return ['return']
+    if phase=='legacy-source':return ['source']
+    return ['resume','cancel']
+
+
+def api_status():
+    state=api_read(ROOT/'current.json')
+    task=api_read(ROOT/'api.json')
+    phase=state.get('phase')
+    active=False
+    try:
+        with migration_lock(ROOT):pass
+    except BlockingIOError:active=True
+    if task.get('running'):
+        live=subprocess.run(['systemctl','is-active','--quiet','rfs-mig-'+task['run']+'.service']).returncode==0
+        active=active or live
+        if not active and time.time()-task['started']>5:task.update(running=False,error='MIGRATION_INTERRUPTED')
+        else:active=True
+    ident=state.get('id')
+    log=[]
+    if ident:
+        path=ROOT/ident/'operation.log'
+        if path.exists():
+            with path.open('rb') as f:
+                f.seek(max(0,path.stat().st_size-16384))
+                for line in f.read().decode(errors='replace').splitlines():
+                    fields=line.split()
+                    if len(fields)==2 and fields[1] in API_PHASES:log.append(line[:100])
+    if task.get('error'):log.append(task['error'])
+    cancellable=active and task.get('running') and phase in ('inventory','initial') and task.get('op') in ('prepare','resume')
+    return dict(id=ident,phase=phase or 'idle',active=active,actions=(['stop'] if cancellable else []) if active else api_actions(state),
+                host=state.get('host',''),user=state.get('user','root'),port=state.get('port',22),
+                source=state.get('api_source',''),mode=state.get('api_mode','ssh'),
+                sourceState='restored' if state.get('source_live') or state.get('source_recovered') else
+                    ('stopped' if state.get('fenced') else 'unknown'),
+                destinationState='verified' if phase=='done' else ('stopped' if phase=='returned' else 'unverified'),
+                reboot=bool(ident and (ROOT/ident/'reboot').exists()),log=log[-60:],
+                elapsed=max(0,int(task.get('ended',time.time())-task.get('started',time.time()))),
+                task=task,transfer=api_read(ROOT/'progress.json') if task else {})
+
+
+def api_issue():
+    import backup
+    ident=uuid.uuid4().hex
+    folder=backup.private_dir(API_RUN/ident)
+    try:
+        call('ssh-keygen','-q','-t','ed25519','-N','','-C','rfs','-f',str(folder/'key'))
+        call('systemd-run','--quiet','--collect','--on-active=5min','--unit=rfs-expire-'+ident,
+             '/usr/bin/python3','-B',str(Path(__file__).resolve()),'--expire',ident)
+        return dict(ticket=ident,public=' '.join((folder/'key.pub').read_text().split()[:2]))
+    except Exception:
+        api_expire(ident)
+        raise
+
+
+def api_expire(ident):
+    require(API_ID.fullmatch(ident),'MIGRATION_TICKET')
+    for name in ('key','key.pub','identity'):
+        (API_RUN/ident/name).unlink(missing_ok=True)
+    try:(API_RUN/ident).rmdir()
+    except OSError:pass
+
+
+def api_grant(key,listen='0.0.0.0'):
+    import backup,socket,shutil
+    require(isinstance(key,str) and API_KEY.fullmatch(key),'MIGRATION_PUBLIC_KEY')
+    ident=uuid.uuid4().hex
+    name='rfs-source-'+ident
+    folder=backup.private_dir(Path('/run')/name)
+    try:
+        (folder/'authorized').write_text('restrict '+key+'\n')
+        call('ssh-keygen','-q','-t','ed25519','-N','','-C','rfs','-f',str(folder/'host'))
+        public=' '.join((folder/'host.pub').read_text().split()[:2])
+        with socket.socket() as sock:
+            sock.bind((listen,0))
+            port=sock.getsockname()[1]
+        # Independent, public-key-only listener. Never modify production sshd,
+        # authorized_keys, firewall, or the user's management credential.
+        call('systemd-run','--quiet','--collect','--unit='+name,'--property=Type=exec',
+             '--property=RuntimeMaxSec=12h','--property=RuntimeDirectory='+name,
+             '--property=RuntimeDirectoryMode=0700','/usr/sbin/sshd','-D','-e','-f','/dev/null',
+             '-h',str(folder/'host'),'-p',str(port),'-o','ListenAddress='+listen,'-o','UsePAM=yes','-o','AllowUsers=root','-o','PermitRootLogin=prohibit-password',
+             '-o','AuthenticationMethods=publickey','-o','PasswordAuthentication=no','-o','KbdInteractiveAuthentication=no',
+             '-o','DisableForwarding=yes','-o','PermitTTY=no','-o','PidFile=none','-o','AuthorizedKeysFile='+str(folder/'authorized'))
+        time.sleep(.25)
+        call('systemctl','is-active',name+'.service')
+        return dict(lease=ident,port=port,hostKey=public)
+    except Exception:
+        subprocess.run(['systemctl','stop',name+'.service'],stderr=subprocess.DEVNULL)
+        shutil.rmtree(folder,ignore_errors=True)
+        raise
+
+
+def api_queue(req,op):
+    import backup,shutil
+    state=api_read(ROOT/'current.json')
+    require(op in api_actions(state) and req.get('id')==state.get('id'),'MIGRATION_STALE')
+    host=req.get('host','')
+    port=req.get('port',22)
+    user=req.get('user','root')
+    require(isinstance(host,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}',host),'MIGRATION_HOST')
+    require(type(port)==int and 0<port<65536 and re.fullmatch('[a-z_][a-z0-9_-]{0,31}',user),'MIGRATION_LOGIN')
+    ticket=req.get('ticket','')
+    source=req.get('source','')
+    if ticket:
+        require(API_ID.fullmatch(ticket) and API_ID.fullmatch(req['lease']) and API_KEY.fullmatch(req['hostKey'])
+                and user=='root' and re.fullmatch('[a-zA-Z0-9_-]{1,128}',source),'MIGRATION_TICKET')
+    else:
+        require(not source and not req.get('lease') and not req.get('hostKey'),'MIGRATION_TICKET')
+    if op not in ('prepare','check'):
+        require(host==state['host'] and user==state.get('user','root') and source==state.get('api_source','') and
+                (ticket or port==state['port']),'MIGRATION_SOURCE_CHANGED')
+    run=uuid.uuid4().hex
+    folder=backup.private_dir(API_RUN/run)
+    try:
+        if ticket:
+            (API_RUN/ticket/'key').rename(folder/'identity')
+            api_expire(ticket)
+            (folder/'known').write_text('rfs-peer '+req['hostKey']+'\n')
+        else:
+            password=req.get('password','')
+            key=req.get('privateKey','')
+            require(isinstance(password,str) and isinstance(key,str) and not (password and key)
+                    and not any(c in password for c in '\r\n\0'),'MIGRATION_CREDENTIAL')
+            if password:(folder/'password').write_text(password)
+            if key:(folder/'identity').write_text(key.strip()+'\n')
+        spec=dict(op=op,run=run,host=host,user=user,port=port,source=source,lease=req.get('lease',''),
+                  id=state.get('id'),mode='token' if ticket else 'ssh')
+        backup.atomic_json(folder/'request.json',spec)
+        task=dict(run=run,op=op,started=time.time(),running=True)
+        backup.atomic_json(ROOT/'api.json',task)
+        backup.atomic_json(ROOT/'progress.json',{})
+        call('systemd-run','--collect','--quiet','--unit=rfs-mig-'+run,'--property=Type=exec',
+             '--property=StandardOutput=null','--property=StandardError=null','--property=UMask=0077',
+             '--property=RuntimeDirectory=routerforge-migration/'+run,'--property=RuntimeDirectoryMode=0700',
+             '/usr/bin/python3','-B',str(Path(__file__).resolve()),'--api-run',run)
+        return task
+    except Exception:
+        shutil.rmtree(folder,ignore_errors=True)
+        raise
+
+
+def api_rpc(req):
+    import backup
+    os.umask(0o077)
+    backup.private_dir(ROOT)
+    backup.private_dir(API_RUN)
+    op=req['action'].removeprefix('migration-')
+    if op=='capabilities':return dict(version=1,ssh=True,token=True,deferred=False,requiresRoot=True)
+    if op in ('status','log'):return api_status()
+    if op=='grant':return api_grant(req['public'])
+    if op=='revoke':
+        require(API_ID.fullmatch(req['lease']),'MIGRATION_TICKET')
+        call('systemctl','stop','rfs-source-'+req['lease']+'.service')
+        return {}
+    if op=='issue':return api_issue()
+    if op=='stop':
+        status=api_status()
+        require('stop' in status['actions'] and req.get('id')==status['id'],'MIGRATION_STALE')
+        (ROOT/status['id']/'cancel-request').touch(mode=0o600)
+        return {'requested':True}
+    require(op in API_ACTIONS or op=='check','MIGRATION_ACTION')
+    with migration_lock(ROOT):
+        require(not api_status_unlocked(),'MIGRATION_BUSY')
+        return api_queue(req,op)
+
+
+def api_status_unlocked():
+    task=api_read(ROOT/'api.json')
+    return task.get('running') and (time.time()-task['started']<5 or
+        subprocess.run(['systemctl','is-active','--quiet','rfs-mig-'+task['run']+'.service']).returncode==0)
+
+
+def api_transport(spec):
+    folder=API_RUN/spec['run']
+    known=folder/'known' if spec['lease'] else ROOT/'known_hosts'
+    ssh=['ssh','-F','/dev/null','-p',str(spec['port']),'-o','ControlMaster=auto','-o','ControlPersist=60',
+         '-S',str(folder/'socket'),'-o','ConnectTimeout=15','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',
+         '-o','UserKnownHostsFile='+str(known),'-o','GlobalKnownHostsFile=/dev/null','-o','NumberOfPasswordPrompts=1']
+    if spec['lease']:ssh.extend(['-o','HostKeyAlias=rfs-peer','-o','StrictHostKeyChecking=yes'])
+    else:ssh.extend(['-o','StrictHostKeyChecking=accept-new'])
+    if (folder/'identity').exists():ssh.extend(['-o','IdentitiesOnly=yes','-i',str(folder/'identity')])
+    if (folder/'password').exists():
+        helper=ROOT/('ask-'+spec['run'])
+        helper.write_text('#!/bin/sh\nexec cat '+shlex.quote(str(folder/'password'))+'\n')
+        helper.chmod(0o700)
+        os.environ.update(SSH_ASKPASS=str(helper),SSH_ASKPASS_REQUIRE='force',DISPLAY='rfs')
+        ssh.extend(['-o','PreferredAuthentications=password'])
+    else:ssh.extend(['-o','BatchMode=yes'])
+    return ssh,spec['user']+'@'+spec['host']
+
+
+def api_run(run):
+    import backup,shutil
+    require(API_ID.fullmatch(run),'MIGRATION_TICKET')
+    folder=API_RUN/run
+    spec=api_read(folder/'request.json')
+    task=api_read(ROOT/'api.json')
+    require(task.get('run')==run and spec.get('run')==run,'MIGRATION_STALE')
+    op=spec['op']
+    ssh=None
+    try:
+        ssh,peer=api_transport(spec)
+        spec['transport']=ssh
+        if op=='check':
+            require(call(*ssh,peer,'id -u').strip()=='0','MIGRATION_ROOT_REQUIRED')
+            task['connected']=True
+        else:
+            main('en',choice=API_ACTIONS[op],api=spec)
+            state=api_read(ROOT/'current.json')
+            task['phase']=state.get('phase')
+            if state.get('phase')=='cancelled' and op in ('prepare','resume'):
+                task['cancelled']=True
+            elif op=='prepare':require(state.get('phase')=='ready','MIGRATION_NOT_READY')
+            elif op=='cancel':
+                require(state.get('phase')=='cancelled','MIGRATION_NOT_CANCELLED')
+                stage=ROOT/state['id']/'stage'
+                if stage.exists():shutil.rmtree(stage)
+            elif op=='return':require(state.get('phase')=='returned','MIGRATION_NOT_RETURNED')
+            else:require(state.get('phase') in ('done','ready'),'MIGRATION_INCOMPLETE')
+    except Exception as exc:
+        if isinstance(exc,subprocess.CalledProcessError):
+            task['error']='MIGRATION_SSH_FAILED' if exc.returncode==255 else 'MIGRATION_COMMAND_RC_'+str(exc.returncode)
+        else:
+            task['error']=str(exc)[:240] if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__
+        raise
+    finally:
+        if ssh:
+            if spec['lease']:
+                try:subprocess.run([*ssh,peer,'systemctl','stop','--no-block','rfs-source-'+spec['lease']+'.service'],timeout=20,check=True)
+                except subprocess.SubprocessError:task['cleanup']='LEASE_EXPIRY_FALLBACK'
+            try:subprocess.run([*ssh,'-O','exit',peer],timeout=5)
+            except subprocess.SubprocessError:pass
+        (ROOT/('ask-'+run)).unlink(missing_ok=True)
+        shutil.rmtree(folder,ignore_errors=True)
+        task.update(running=False,ended=time.time())
+        backup.atomic_json(ROOT/'api.json',task)
+
+
+def api_progress(line):
+    match=re.match(r'^\s*([\d,]+)\s+(\d+)%\s+([\d.]+\w*/s)',line)
+    if not match:return None
+    return dict(bytes=int(match[1].replace(',','')),percent=int(match[2]),speed=match[3])
+
+
+def api_transfer(argv):
+    import backup
+    with subprocess.Popen(argv,stdout=subprocess.PIPE,text=True,errors='replace',env={**os.environ,'LC_ALL':'C'}) as proc:
+        for line in proc.stdout:
+            progress=api_progress(line)
+            if progress:backup.atomic_json(ROOT/'progress.json',progress)
+        return subprocess.CompletedProcess(argv,proc.wait())
+
+def main(lang,automatic=None,choice=None,api=None):
     import backup
     import software_inventory
     os.umask(0o077)
@@ -2136,6 +2416,10 @@ def main(lang,automatic=None,choice=None):
         return os.getenv(color,'')+text+os.getenv('RFS_RESET','')
 
     def prompt(ru,en,token=None):
+        if api:
+            if token:
+                return token if token in {'STOP','ROLLBACK','RETURN','REPEAT'} else ''
+            return api['host'] if 'address' in en else str(api['port']) if 'port' in en else ''
         label = tr(ru,en)
         if token:
             print(styled(label,'RFS_YELLOW'),flush=True)
@@ -2150,6 +2434,10 @@ def main(lang,automatic=None,choice=None):
         return
     with migration_lock(root):
         s = json.loads(state.read_text()) if state.exists() else {}
+        if api:require(s.get('id')==api['id'] and api['op'] in api_actions(s),'MIGRATION_STALE')
+        if automatic and s.get('api_mode'):
+            resume_timer(automatic,False)
+            return
         if automatic:
             if s.get('id')!=automatic or s['phase'] in ('done','cancelled','ready','retry','undo','restart-source','returning','returned'):
                 resume_timer(automatic,False)
@@ -2175,6 +2463,8 @@ def main(lang,automatic=None,choice=None):
             require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*',host), 'Host')
             s = dict(id=uuid.uuid4().hex,host=host,port=int(prompt('Порт SSH [22]','SSH port [22]') or 22),
                      key=prompt('Путь к ключу [Enter — пароль или стандартный ключ]','Key path [Enter for password or default key]'),phase='inventory')
+        if not api and s.get('api_mode')=='token' and choice!='1' and not (choice=='3' and s['phase'] in ('inventory','initial')):
+            raise ValueError('Renew the token transport in Server Manager')
         if choice=='5':
             require(s.get('phase') in ('done','legacy-source'),'No completed migration')
         if choice=='4':
@@ -2187,6 +2477,8 @@ def main(lang,automatic=None,choice=None):
             if not repeat:
                 s = new_attempt(s,uuid.uuid4().hex)
         require(s and s['phase']!='cancelled','No operation')
+        if api:
+            s.update(api_mode=api['mode'],api_source=api['source'],user=api['user'],port=api['port'])
         if not automatic:
             s['resume_count']=0
         job = backup.private_dir(root / s['id'])
@@ -2238,7 +2530,10 @@ def main(lang,automatic=None,choice=None):
             ssh.extend(['-i',s['key']])
         if automatic:
             ssh.extend(['-o','BatchMode=yes'])
-        peer = 'root@'+s['host']
+        peer = s.get('user','root')+'@'+s['host']
+        if api:
+            ssh=api['transport']
+            require(call(*ssh,peer,'id -u').strip()=='0','MIGRATION_ROOT_REQUIRED')
 
         def remote(*args):
             return retry(lambda:call(*ssh,peer,shlex.join(args)))
@@ -2356,7 +2651,13 @@ def main(lang,automatic=None,choice=None):
                      'Cleanup finished. Target package, kernel and system changes may remain.'))
             return
         if s['phase']=='initial':
-            sync(ssh,peer,stage,s['paths'],False)
+            if not (api and (job/'cancel-request').exists()):
+                sync(ssh,peer,stage,s['paths'],False)
+            if api and (job/'cancel-request').exists():
+                import shutil
+                shutil.rmtree(stage)
+                phase('cancelled')
+                return
             phase('prepare')
         if s['phase']=='prepare':
             # Keep newly installed services gated across maintainer scripts and reboots.
@@ -2375,6 +2676,7 @@ def main(lang,automatic=None,choice=None):
                     call('systemctl','reboot')
                 return
             phase('ready')
+            if api and api['op'] in ('prepare','resume'):return
         if s['phase'] in ('ready','retry'):
             if automatic:
                 return
@@ -2512,6 +2814,9 @@ def main(lang,automatic=None,choice=None):
 
 
 if __name__=='__main__':
+    if len(sys.argv)==3 and sys.argv[1] in ('--expire','--api-run'):
+        (api_expire if sys.argv[1]=='--expire' else api_run)(sys.argv[2])
+        sys.exit(0)
     auto = sys.argv[2] if len(sys.argv)==3 and sys.argv[1]=='--resume' else None
     if auto:
         require(re.fullmatch('[a-f0-9]{32}',auto),'Invalid operation')

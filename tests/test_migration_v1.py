@@ -13,6 +13,72 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import migration as m
 
 
+
+class MigrationAPI(unittest.TestCase):
+    def test_access(self):
+        import management as auth
+        request=dict(action='migration-status')
+        with patch.object(auth,'native_full_enabled',return_value=False):
+            self.assertEqual(auth.backup_rpc(request)['error'],'RFS_FULL_ACCESS_DISABLED')
+        with patch.object(auth,'backup_rpc') as rpc:
+            status,_=auth.dispatch(dict(request=request,token='a'*64),auth.digest_token('b'*64),rpc)
+            self.assertEqual(status,401)
+            rpc.assert_not_called()
+
+    def test_phase_actions(self):
+        for phase,action in [('initial','resume'),('prepare','cancel'),('ready','start'),('done','return'),
+                             ('done','source'),('retry','retry'),('resume-source','resume'),('undo','cancel')]:
+            self.assertIn(action,m.api_actions(dict(phase=phase)))
+        self.assertNotIn('start',m.api_actions(dict(phase='inventory')))
+        self.assertEqual(m.api_progress('  1,024  50%  1.75MB/s   0:00:02'),dict(bytes=1024,percent=50,speed='1.75MB/s'))
+        self.assertIsNone(m.api_progress('not progress'))
+
+    def test_status_and_ssh(self):
+        import backup
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory() as tmp,ExitStack() as stack:
+            root=Path(tmp)
+            stack.enter_context(patch.object(m,'ROOT',root))
+            stack.enter_context(patch.object(m,'API_RUN',root/'run'))
+            invoke=stack.enter_context(patch.object(m,'call',return_value=''))
+            result=backup.rpc(None,dict(action='migration-check',host='example.test',password='private-password'))
+            self.assertNotIn('private-password',str(invoke.call_args_list))
+            folder=root/'run'/result['run']
+            self.assertEqual((folder/'password').stat().st_mode&0o077,0)
+            self.assertNotIn('private-password',(root/'api.json').read_text())
+            with patch.object(m.subprocess,'run'),patch.dict(os.environ,{}):
+                with self.assertRaisesRegex(ValueError,'ROOT_REQUIRED'):m.api_run(result['run'])
+            self.assertFalse(folder.exists())
+            self.assertEqual(m.api_rpc(dict(action='migration-status'))['task']['error'],'MIGRATION_ROOT_REQUIRED')
+            with self.assertRaisesRegex(ValueError,'STALE'):m.api_queue(dict(host='x',id='old'),'prepare')
+
+    @unittest.skipUnless(os.geteuid()==0 and Path('/run/systemd/system').exists(),'needs systemd')
+    def test_direct_token_ssh_rsync(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp,patch.object(m,'API_RUN',Path(tmp)/'transport'):
+            issue=m.api_issue()
+            self.addCleanup(m.api_expire,issue['ticket'])
+            self.assertRegex(issue['public'],m.API_KEY)
+            grant=m.api_grant(issue['public'],'127.0.0.1')
+            unit='rfs-source-'+grant['lease']+'.service'
+            try:
+                folder=m.API_RUN/issue['ticket']
+                (folder/'key').rename(folder/'identity')
+                (folder/'known').write_text('rfs-peer '+grant['hostKey']+'\n')
+                spec=dict(grant,run=issue['ticket'],host='127.0.0.1',user='root')
+                ssh,peer=m.api_transport(spec)
+                self.assertEqual(m.call(*ssh,peer,'id -u').strip(),'0')
+                sample=Path(tmp)/'payload';sample.write_bytes(os.urandom(65536))
+                target=Path(tmp)/'restored'
+                m.call('rsync','-a','-e',m.shlex.join(ssh),peer+':'+str(sample),str(target))
+                self.assertEqual(sample.read_bytes(),target.read_bytes())
+                m.call(*ssh,'-O','exit',peer)
+            finally:
+                m.call('systemctl','stop',unit)
+                m.api_expire(issue['ticket'])
+                self.assertFalse((folder/'identity').exists())
+                self.assertFalse((Path('/run')/unit[:-8]/'authorized').exists())
+
 class LiveInventory(unittest.TestCase):
     def test_isolated_stdin(self):
         with tempfile.TemporaryDirectory() as work:

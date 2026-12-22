@@ -1611,6 +1611,12 @@ def shared_storage_export(e,name):
 def rpc(e, req):
     need(isinstance(req,dict) and isinstance(req.get('action'),str),'INVALID_RPC_REQUEST')
     action=req['action']
+    if action.startswith('migration-'):
+        import migration
+        try:return migration.api_rpc(req)
+        except BlockingIOError:raise Failure('MIGRATION_BUSY') from None
+        except ValueError as exc:
+            raise Failure(str(exc) if re.fullmatch('MIGRATION_[A-Z_]+',str(exc)) else 'MIGRATION_INVALID') from None
     if action=='recovery-cleanup-start':
         need(set(req)=={'action','stage'},'DEPLOY_REQUEST_INVALID')
         return start(e,'recovery-cleanup','cleanup',req['stage'])
