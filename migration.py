@@ -2197,7 +2197,7 @@ def api_issue():
         call('ssh-keygen','-q','-t','ed25519','-N','','-C','rfs','-f',str(folder/'key'))
         call('systemd-run','--quiet','--collect','--on-active=5min','--unit=rfs-expire-'+ident,
              '/usr/bin/python3','-B',str(Path(__file__).resolve()),'--expire',ident)
-        return dict(ticket=ident,public=' '.join((folder/'key.pub').read_text().split()[:2]))
+        return dict(scoped=True,ticket=ident,public=' '.join((folder/'key.pub').read_text().split()[:2]))
     except Exception:
         api_expire(ident)
         raise
@@ -2211,35 +2211,210 @@ def api_expire(ident):
     except OSError:pass
 
 
-def api_grant(key,listen='0.0.0.0'):
-    import backup,socket,shutil
-    require(isinstance(key,str) and API_KEY.fullmatch(key),'MIGRATION_PUBLIC_KEY')
-    ident=uuid.uuid4().hex
-    name='rfs-source-'+ident
-    folder=backup.private_dir(Path('/run')/name)
+
+def transport_peer(value):
+    try:addr=ipaddress.IPv4Address(value)
+    except ValueError:raise ValueError('MIGRATION_DESTINATION_IP') from None
+    require(str(addr)==value and not (addr.is_multicast or addr.is_reserved or addr.is_unspecified),'MIGRATION_DESTINATION_IP')
+    return str(addr)
+
+
+def lease_rules(ident,peer,port,opening):
+    """Only session-tagged, in-memory INPUT rules. No UFW reload or persistence."""
+    import shutil
+    require(API_ID.fullmatch(ident) and 1024<=port<=65535,'MIGRATION_TICKET')
+    peer=transport_peer(peer)
+    tag='rfs-source-'+ident
+    ipt=shutil.which('iptables')
+    nft=shutil.which('nft')
+    require(ipt or nft,'MIGRATION_FIREWALL_UNAVAILABLE')
+    compat=ipt and 'nf_tables' in call(ipt,'--version')
+    if nft:
+        rows=json.loads(call(nft,'-a','-j','list','ruleset'))['nftables']
+        batch=[]
+        # With nft alone even an empty ruleset must reject other clients.
+        guard='rfs_lease_'+ident
+        if not ipt and opening:
+            batch.extend([f'create table ip {guard}',
+                          f'add chain ip {guard} scoped {{ type filter hook input priority -1; policy accept; }}',
+                          f'add rule ip {guard} scoped ip saddr != {peer} tcp dport {port} drop'])
+        elif not opening and any(x.get('table',{}).get('name')==guard and x['table']['family']=='ip' for x in rows):
+            batch.append(f'delete table ip {guard}')
+        for entry in rows:
+            obj=entry.get('chain' if opening else 'rule')
+            if not obj or obj['family'] not in ('ip','inet'):continue
+            if opening:
+                if obj.get('hook')!='input' or obj.get('type')!='filter':continue
+                if compat and (obj['family'],obj['table'],obj['name'])==('ip','filter','INPUT'):continue
+                chain=obj['name']
+            else:
+                if obj.get('comment')!=tag+'-nft':continue
+                chain=obj['chain']
+            require(all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*',v) for v in (obj['table'],chain)),'MIGRATION_FIREWALL_UNSUPPORTED')
+            path=' '.join((obj['family'],obj['table'],chain))
+            if opening:
+                for op,verdict in [('!= ','drop'),('','accept')]:
+                    batch.append(f'insert rule {path} ip saddr {op}{peer} tcp dport {port} {verdict} comment "{tag}-nft"')
+            else:batch.append(f'delete rule {path} handle {int(obj["handle"])}')
+        if batch:subprocess.run([nft,'-f','-'],input='\n'.join(batch)+'\n',text=True,check=True)
+    if ipt:
+        rules=[['!','-s',peer,'-j','DROP'],['-s',peer,'-j','ACCEPT']]
+        for tail in (rules if opening else reversed(rules)):
+            args=['-p','tcp','--dport',str(port),'-m','comment','--comment',tag,*tail]
+            def run(*action):
+                return subprocess.run([ipt,'-w','5',*action,*args],stderr=subprocess.DEVNULL).returncode
+            status=run('-C','INPUT')
+            require(status in (0,1),'MIGRATION_FIREWALL_FAILED')
+            if opening and status==1:require(run('-I','INPUT','1')==0,'MIGRATION_FIREWALL_FAILED')
+            if not opening and status==0:
+                require(run('-D','INPUT')==0 and run('-C','INPUT')==1,'MIGRATION_CLEANUP_FAILED')
+
+
+def lease_folder(ident):
+    require(API_ID.fullmatch(ident),'MIGRATION_TICKET')
+    return Path('/run')/('rfs-source-'+ident)
+
+
+def lease_cleanup(ident):
+    folder=lease_folder(ident)
+    data=api_read(folder/'lease.json')
+    if not data:return
+    for name in ('authorized','host','host.pub'):(folder/name).unlink(missing_ok=True)
+    for attempt in range(3):
+        try:
+            lease_rules(ident,data['peer'],data['port'],False)
+            (folder/'lease.json').unlink(missing_ok=True)
+            return
+        except (ValueError,OSError,subprocess.SubprocessError):
+            if attempt==2:raise ValueError('MIGRATION_CLEANUP_FAILED') from None
+            time.sleep(.25)
+
+
+def serve_lease(ident):
+    # The source owns teardown, even if the router is offline or the worker dies.
+    import signal
+    folder=lease_folder(ident)
+    data=api_read(folder/'lease.json')
+    stop=False
+    def stopping(*_):
+        nonlocal stop
+        stop=True
+    signal.signal(signal.SIGTERM,stopping)
+    daemon=None
     try:
-        (folder/'authorized').write_text('restrict '+key+'\n')
+        lease_rules(ident,data['peer'],data['port'],True)
+        daemon=subprocess.Popen(['/usr/sbin/sshd','-D','-e','-f','/dev/null','-h',str(folder/'host'),
+            '-p',str(data['port']),'-o','ListenAddress='+data['listen'],'-o','UsePAM=yes','-o','AllowUsers=root',
+            '-o','PermitRootLogin=prohibit-password','-o','AuthenticationMethods=publickey','-o','PasswordAuthentication=no',
+            '-o','KbdInteractiveAuthentication=no','-o','DisableForwarding=yes','-o','PermitTTY=no','-o','PidFile=none',
+            '-o','ClientAliveInterval=10','-o','ClientAliveCountMax=2','-o','AuthorizedKeysFile='+str(folder/'authorized')])
+        time.sleep(.25)
+        require(daemon.poll() is None,'MIGRATION_LISTENER_FAILED')
+        (folder/'ready').touch()
+        deadline=time.monotonic()+90
+        while not stop and daemon.poll() is None:
+            if (folder/'closing').exists():break
+            owner=folder/'owner'
+            if owner.exists():
+                pid=owner.read_text().strip()
+                if pid and (not pid.isdigit() or not Path('/proc',pid).exists()):break
+            elif time.monotonic()>=deadline:break
+            time.sleep(.25)
+    finally:
+        if daemon and daemon.poll() is None:
+            daemon.terminate()
+            try:daemon.wait(timeout=4)
+            except subprocess.TimeoutExpired:daemon.kill();daemon.wait()
+        lease_cleanup(ident)
+        if (folder/'closing').exists() and not stop:
+            (folder/'closed').touch()
+            time.sleep(1)
+
+
+def api_revoke(ident):
+    import shutil
+    folder=lease_folder(ident)
+    unit=folder.name+'.service'
+    subprocess.run(['systemctl','stop',unit],stderr=subprocess.DEVNULL,timeout=45)
+    status=call('systemctl','show','--property=ActiveState','--value',unit).strip()
+    require(status in ('inactive','failed'),'MIGRATION_CLEANUP_FAILED')
+    if folder.exists():
+        lease_cleanup(ident)
+        shutil.rmtree(folder)
+    return {'revoked':True}
+
+
+def api_grant(key,peer,listen='0.0.0.0',ttl=43200,namespace=None):
+    import backup,socket
+    require(isinstance(key,str) and API_KEY.fullmatch(key),'MIGRATION_PUBLIC_KEY')
+    peer=transport_peer(peer)
+    ident=uuid.uuid4().hex
+    folder=backup.private_dir(lease_folder(ident))
+    script=str(Path(__file__).resolve())
+    try:
+        (folder/'authorized').write_text('from="'+peer+'",restrict '+key+'\n')
         call('ssh-keygen','-q','-t','ed25519','-N','','-C','rfs','-f',str(folder/'host'))
         public=' '.join((folder/'host.pub').read_text().split()[:2])
         with socket.socket() as sock:
             sock.bind((listen,0))
             port=sock.getsockname()[1]
-        # Independent, public-key-only listener. Never modify production sshd,
-        # authorized_keys, firewall, or the user's management credential.
-        call('systemd-run','--quiet','--collect','--unit='+name,'--property=Type=exec',
-             '--property=RuntimeMaxSec=12h','--property=RuntimeDirectory='+name,
-             '--property=RuntimeDirectoryMode=0700','/usr/sbin/sshd','-D','-e','-f','/dev/null',
-             '-h',str(folder/'host'),'-p',str(port),'-o','ListenAddress='+listen,'-o','UsePAM=yes','-o','AllowUsers=root','-o','PermitRootLogin=prohibit-password',
-             '-o','AuthenticationMethods=publickey','-o','PasswordAuthentication=no','-o','KbdInteractiveAuthentication=no',
-             '-o','DisableForwarding=yes','-o','PermitTTY=no','-o','PidFile=none','-o','AuthorizedKeysFile='+str(folder/'authorized'))
-        time.sleep(.25)
-        call('systemctl','is-active',name+'.service')
-        return dict(lease=ident,port=port,hostKey=public)
+        backup.atomic_json(folder/'lease.json',dict(peer=peer,listen=listen,port=port))
+        # Keep the journal outside systemd RuntimeDirectory so failed cleanup is retryable.
+        options=['--property=NetworkNamespacePath='+namespace] if namespace else []
+        call('systemd-run','--quiet','--collect','--unit='+folder.name,'--property=Type=exec',*options,
+             '--property=RuntimeMaxSec='+str(ttl),'--property=KillMode=mixed','--property=UMask=0077',
+             '--property=ExecStopPost=/usr/bin/python3 -B '+script+' --lease-clean '+ident,
+             '/usr/bin/python3','-B',script,'--lease-serve',ident)
+        for _ in range(80):
+            if (folder/'ready').exists():return dict(lease=ident,port=port,hostKey=public,scoped=True)
+            if not folder.exists():break
+            time.sleep(.1)
+        raise ValueError('MIGRATION_LISTENER_FAILED')
     except Exception:
-        subprocess.run(['systemctl','stop',name+'.service'],stderr=subprocess.DEVNULL)
-        shutil.rmtree(folder,ignore_errors=True)
+        api_revoke(ident)
         raise
 
+
+def ssh_failure(stderr):
+    text=stderr.lower()
+    for words,code in [(('timed out','timeout'),'TIMEOUT'),(('connection refused',),'REFUSED'),
+                       (('host key verification failed','host identification has changed','no matching host key'),'HOST_KEY_MISMATCH'),
+                       (('permission denied','authentication failed','too many authentication failures'),'AUTH_FAILED'),
+                       (('no route to host','network is unreachable'),'UNREACHABLE')]:
+        if any(word in text for word in words):return 'MIGRATION_SSH_'+code
+    return 'MIGRATION_SSH_FAILED'
+
+
+def transport_probe(ssh,peer):
+    try:
+        probe=list(ssh)
+        if '-S' in probe:probe[probe.index('-S')+1]='none'
+        result=subprocess.run([*probe,peer,'id -u'],stdin=subprocess.DEVNULL,capture_output=True,text=True,
+                              timeout=20,env={**os.environ,'LC_ALL':'C'})
+    except subprocess.TimeoutExpired:raise ValueError('MIGRATION_SSH_TIMEOUT') from None
+    require(result.returncode==0,ssh_failure(result.stderr))
+    require(result.stdout.strip()=='0','MIGRATION_ROOT_REQUIRED')
+
+
+def hold_lease(ssh,peer,ident):
+    import select
+    folder=lease_folder(ident)
+    # A channel on the pinned SSH connection tracks the worker's lifetime.
+    command=(f'cd {folder} && echo $$ >owner && echo ready && cat >/dev/null; '
+             'touch closing; for i in $(seq 1 100); do if test -f closed; then echo closed; exit 0; fi; sleep .1; done; exit 1')
+    child=subprocess.Popen([*ssh,peer,command],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    if select.select([child.stdout],[],[],20)[0] and child.stdout.readline().strip()=='ready':return child
+    child.kill();child.wait()
+    raise ValueError('MIGRATION_SSH_FAILED')
+
+
+def release_lease(child):
+    try:
+        out,_=child.communicate(timeout=18)
+        return child.returncode==0 and out.strip()=='closed'
+    except subprocess.TimeoutExpired:
+        child.kill();child.wait()
+        return False
 
 def api_queue(req,op):
     import backup,shutil
@@ -2276,6 +2451,16 @@ def api_queue(req,op):
             if key:(folder/'identity').write_text(key.strip()+'\n')
         spec=dict(op=op,run=run,host=host,user=user,port=port,source=source,lease=req.get('lease',''),
                   id=state.get('id'),mode='token' if ticket else 'ssh')
+        if ticket:
+            # Synchronous probe from the destination. A rejected request is
+            # still owned by the management broker, which can revoke via HTTPS.
+            ssh,peer=api_transport(spec)
+            try:transport_probe(ssh,peer)
+            except ValueError as exc:
+                now=time.time()
+                backup.atomic_json(ROOT/'api.json',dict(run=run,op=op,started=now,ended=now,running=False,error=str(exc)))
+                backup.atomic_json(ROOT/'progress.json',{})
+                raise
         backup.atomic_json(folder/'request.json',spec)
         task=dict(run=run,op=op,started=time.time(),running=True)
         backup.atomic_json(ROOT/'api.json',task)
@@ -2296,14 +2481,19 @@ def api_rpc(req):
     backup.private_dir(ROOT)
     backup.private_dir(API_RUN)
     op=req['action'].removeprefix('migration-')
-    if op=='capabilities':return dict(version=1,ssh=True,token=True,deferred=False,requiresRoot=True)
+    if op=='capabilities':return dict(scopedTransport=True,version=1,ssh=True,token=True,deferred=False,requiresRoot=True)
     if op in ('status','log'):return api_status()
-    if op=='grant':return api_grant(req['public'])
+    if op=='grant':return api_grant(req['public'],req.get('destination'))
     if op=='revoke':
         require(API_ID.fullmatch(req['lease']),'MIGRATION_TICKET')
-        call('systemctl','stop','rfs-source-'+req['lease']+'.service')
-        return {}
+        try:return api_revoke(req['lease'])
+        except (OSError,ValueError,subprocess.SubprocessError):raise ValueError('MIGRATION_CLEANUP_FAILED') from None
     if op=='issue':return api_issue()
+    if op=='discard':
+        ticket=req.get('ticket')
+        require(isinstance(ticket,str) and API_ID.fullmatch(ticket),'MIGRATION_TICKET')
+        if (API_RUN/ticket/'key').is_file():api_expire(ticket)
+        return {'discarded':True}
     if op=='stop':
         status=api_status()
         require('stop' in status['actions'] and req.get('id')==status['id'],'MIGRATION_STALE')
@@ -2327,7 +2517,7 @@ def api_transport(spec):
     ssh=['ssh','-F','/dev/null','-p',str(spec['port']),'-o','ControlMaster=auto','-o','ControlPersist=60',
          '-S',str(folder/'socket'),'-o','ConnectTimeout=15','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',
          '-o','UserKnownHostsFile='+str(known),'-o','GlobalKnownHostsFile=/dev/null','-o','NumberOfPasswordPrompts=1']
-    if spec['lease']:ssh.extend(['-o','HostKeyAlias=rfs-peer','-o','StrictHostKeyChecking=yes'])
+    if spec['lease']:ssh.extend(['-4','-o','HostKeyAlias=rfs-peer','-o','StrictHostKeyChecking=yes'])
     else:ssh.extend(['-o','StrictHostKeyChecking=accept-new'])
     if (folder/'identity').exists():ssh.extend(['-o','IdentitiesOnly=yes','-i',str(folder/'identity')])
     if (folder/'password').exists():
@@ -2348,12 +2538,13 @@ def api_run(run):
     task=api_read(ROOT/'api.json')
     require(task.get('run')==run and spec.get('run')==run,'MIGRATION_STALE')
     op=spec['op']
-    ssh=None
+    ssh=None;owner=None
     try:
         ssh,peer=api_transport(spec)
+        if spec['lease']:owner=hold_lease(ssh,peer,spec['lease'])
         spec['transport']=ssh
         if op=='check':
-            require(call(*ssh,peer,'id -u').strip()=='0','MIGRATION_ROOT_REQUIRED')
+            transport_probe(ssh,peer)
             task['connected']=True
         else:
             main('en',choice=API_ACTIONS[op],api=spec)
@@ -2376,9 +2567,8 @@ def api_run(run):
         raise
     finally:
         if ssh:
-            if spec['lease']:
-                try:subprocess.run([*ssh,peer,'systemctl','stop','--no-block','rfs-source-'+spec['lease']+'.service'],timeout=20,check=True)
-                except subprocess.SubprocessError:task['cleanup']='LEASE_EXPIRY_FALLBACK'
+            if spec['lease'] and (owner is None or not release_lease(owner)):
+                task['cleanup']='MIGRATION_CLEANUP_FAILED'
             try:subprocess.run([*ssh,'-O','exit',peer],timeout=5)
             except subprocess.SubprocessError:pass
         (ROOT/('ask-'+run)).unlink(missing_ok=True)
@@ -2533,7 +2723,7 @@ def main(lang,automatic=None,choice=None,api=None):
         peer = s.get('user','root')+'@'+s['host']
         if api:
             ssh=api['transport']
-            require(call(*ssh,peer,'id -u').strip()=='0','MIGRATION_ROOT_REQUIRED')
+            transport_probe(ssh,peer)
 
         def remote(*args):
             return retry(lambda:call(*ssh,peer,shlex.join(args)))
@@ -2814,6 +3004,14 @@ def main(lang,automatic=None,choice=None,api=None):
 
 
 if __name__=='__main__':
+    if len(sys.argv)==3 and sys.argv[1] in ('--lease-serve','--lease-clean'):
+        import shutil
+        ident=sys.argv[2]
+        if sys.argv[1]=='--lease-serve':serve_lease(ident)
+        else:
+            lease_cleanup(ident)
+            if lease_folder(ident).exists():shutil.rmtree(lease_folder(ident))
+        sys.exit(0)
     if len(sys.argv)==3 and sys.argv[1] in ('--expire','--api-run'):
         (api_expire if sys.argv[1]=='--expire' else api_run)(sys.argv[2])
         sys.exit(0)

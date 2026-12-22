@@ -25,6 +25,11 @@ class MigrationAPI(unittest.TestCase):
             self.assertEqual(status,401)
             rpc.assert_not_called()
 
+    def test_transport_errors(self):
+        self.assertEqual(m.ssh_failure('connect: Connection refused'),'MIGRATION_SSH_REFUSED')
+        self.assertEqual(m.ssh_failure('Connection timed out'),'MIGRATION_SSH_TIMEOUT')
+        with self.assertRaisesRegex(ValueError,'DESTINATION_IP'):m.transport_peer('192.0.2.0/24')
+
     def test_phase_actions(self):
         for phase,action in [('initial','resume'),('prepare','cancel'),('ready','start'),('done','return'),
                              ('done','source'),('retry','retry'),('resume-source','resume'),('undo','cancel')]:
@@ -46,7 +51,7 @@ class MigrationAPI(unittest.TestCase):
             folder=root/'run'/result['run']
             self.assertEqual((folder/'password').stat().st_mode&0o077,0)
             self.assertNotIn('private-password',(root/'api.json').read_text())
-            with patch.object(m.subprocess,'run'),patch.dict(os.environ,{}):
+            with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')),patch.dict(os.environ,{}):
                 with self.assertRaisesRegex(ValueError,'ROOT_REQUIRED'):m.api_run(result['run'])
             self.assertFalse(folder.exists())
             self.assertEqual(m.api_rpc(dict(action='migration-status'))['task']['error'],'MIGRATION_ROOT_REQUIRED')
@@ -59,7 +64,7 @@ class MigrationAPI(unittest.TestCase):
             issue=m.api_issue()
             self.addCleanup(m.api_expire,issue['ticket'])
             self.assertRegex(issue['public'],m.API_KEY)
-            grant=m.api_grant(issue['public'],'127.0.0.1')
+            grant=m.api_grant(issue['public'],'127.0.0.1',listen='127.0.0.1')
             unit='rfs-source-'+grant['lease']+'.service'
             try:
                 folder=m.API_RUN/issue['ticket']

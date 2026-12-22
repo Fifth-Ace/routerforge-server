@@ -15,13 +15,15 @@ jobs:
       - name: Backup engine prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends restic zstd python3-cryptography openssh-server openssh-sftp-server nginx openssl rsync acl
+          sudo apt-get install -y --no-install-recommends restic zstd python3-cryptography openssh-server openssh-sftp-server nginx openssl rsync acl ufw nftables iproute2 iptables
           command -v restic
       - name: VPS migration, ACL, Worker and rollback
         run: |
           bash -n tests/migration_pair.sh
           python3 -B tests/test_migration.py -v
           sudo /usr/bin/python3 -B tests/test_migration_v1.py -v
+      - name: Restricted token SSH and rsync with UFW, AntiScan and nftables
+        run: sudo /usr/bin/python3 -B tests/test_migration_firewall.py -v
       - name: Native management API round trip
         run: sudo env RFS_REQUIRE_SYSTEMD=1 /usr/bin/python3 -B tests/test_management.py -v
       - name: Shared storage / dependency contract
