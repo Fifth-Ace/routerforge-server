@@ -2144,19 +2144,43 @@ def resume_source(s,src,remote,phase,next_phase):
     phase(next_phase)
 
 
-def main(lang,automatic=None):
+def menu_prompt(lang):
+    # Plain, single-action entry for scripts using migration.py directly.
+    rows = (('Server migration','Start migration','Resume or repeat migration',
+             'Cancel migration and clean up','Return workloads to the source server (stop the destination)',
+             'Start source and keep destination running','Back','Choice [0 / Enter - back]: ')
+            if lang=='en' else
+            ('Миграция сервера','Начать миграцию','Продолжить или повторить миграцию',
+             'Отменить миграцию с очисткой','Вернуть работу на исходный сервер (остановить назначение)',
+             'Запустить источник без остановки назначения','Назад','Выбор [0 / Enter — назад]: '))
+    return '\n'.join([rows[0],*(f' [{i}] {rows[i]}' for i in range(1,6)),f' [0] {rows[6]}',rows[7]])
+
+
+def main(lang,automatic=None,choice=None):
     import backup
     import software_inventory
     os.umask(0o077)
     root = backup.private_dir(Path('/var/lib/routerforge-server/migration'))
     state = root / 'current.json'
-    choice = '2' if automatic else input(
-        '1 Start migration / 2 Resume or repeat / 3 Cancel and clean up / 4 Return to source server / 5 Start source and keep destination running / 0 Back > '
-        if lang=='en' else
-        '1 Начать миграцию / 2 Продолжить или повторить / 3 Отменить с очисткой / '
-        '4 Вернуть работу на исходный сервер / 5 Запустить источник без остановки назначения / 0 Назад > ')
-    def prompt(ru,en):
-        return input(en if lang=='en' else ru)
+    def tr(ru,en):
+        return en if lang=='en' else ru
+
+    def styled(text,color='RFS_BLUE'):
+        if automatic or not sys.stdout.isatty() or os.getenv('NO_COLOR'):
+            return text
+        return os.getenv(color,'')+text+os.getenv('RFS_RESET','')
+
+    def prompt(ru,en,token=None):
+        label = tr(ru,en)
+        if token:
+            print(styled(label,'RFS_YELLOW'),flush=True)
+            label = tr('Для подтверждения введите '+token,'Type '+token+' to confirm')
+        return input(label+': ')
+
+    if automatic:
+        choice = '2'
+    elif choice is None:
+        choice = input(menu_prompt(lang))
     if choice not in ('1','2','3','4','5'):
         return
     with migration_lock(root):
@@ -2181,18 +2205,19 @@ def main(lang,automatic=None):
         s = json.loads(state.read_text()) if state.exists() else {}
         if choice == '1':
             require(not s or s['phase']=='cancelled', 'Existing operation')
-            host = prompt('Адрес исходного сервера (root SSH) > ','Trusted root SSH host > ')
+            print(styled(tr('Подключение к источнику','Source connection')))
+            host = prompt('Адрес исходного сервера (SSH, root)','Source server address (SSH, root)')
             require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*',host), 'Host')
-            s = dict(id=uuid.uuid4().hex,host=host,port=int(prompt('Порт [22] > ','Port [22] > ') or 22),
-                     key=prompt('Путь к ключу [пароль или стандартный ключ] > ','Key path [password/default] > '),phase='inventory')
+            s = dict(id=uuid.uuid4().hex,host=host,port=int(prompt('Порт SSH [22]','SSH port [22]') or 22),
+                     key=prompt('Путь к ключу [Enter — пароль или стандартный ключ]','Key path [Enter for password or default key]'),phase='inventory')
         if choice=='5':
             require(s.get('phase') in ('done','legacy-source'),'No completed migration')
         if choice=='4':
             require(s.get('phase') in ('done','returning'),'No completed migration to return')
         repeat = choice=='2' and s.get('phase') in ('done','returned')
         if choice=='2' and s and s['phase'] in ('done','returned','cancelled') and s.get('machine'):
-            if prompt('Приложения возвращены на источник? Новый перенос с прежним staging: REPEAT > ',
-                      'Applications back on source? Reuse staged data: REPEAT > ')!='REPEAT':
+            if prompt('Приложения возвращены на источник? Новый перенос с прежними данными staging.',
+                      'Applications back on source? Reuse staged data.','REPEAT')!='REPEAT':
                 return
             if not repeat:
                 s = new_attempt(s,uuid.uuid4().hex)
@@ -2204,7 +2229,7 @@ def main(lang,automatic=None):
             backup.atomic_json(state,s)
             reuse_stage(root,s)
         stage = backup.private_dir(job / 'stage')
-        print(job)
+        print(tr('Каталог операции','Operation directory'),job)
         if 'names' in s and 'paths' not in s:
             raise ValueError('Legacy operation state requires the matching migration version')
 
@@ -2213,14 +2238,25 @@ def main(lang,automatic=None):
                 s['resume_count']=0
             s['phase'] = value
             backup.atomic_json(state,s)
-            labels = {'initial':'Первичная синхронизация','prepare':'Подготовка пакетов и ядра',
-                      'ready':'Проверка готовности цели','final':'Остановка и финальная синхронизация',
-                      'resume-source':'Запуск и проверка источника','legacy-source':'Запуск источника без остановки назначения',
-                      'publish':'Восстановление приложений','start':'Запуск и проверка служб',
-                      'recovering':'Возврат служб на источник','retry':'Источник восстановлен, повтор доступен',
-                      'returning':'Возврат работы на источник','returned':'Работа возвращена на источник',
-                      'undo':'Откат изменений','done':'Миграция завершена','inventory':'Инвентаризация'}
-            print(labels.get(value,value) if lang=='ru' else value,flush=True)
+            labels = {
+                'inventory':tr('Инвентаризация','Inventory'),
+                'initial':tr('Первичная синхронизация','Initial synchronization'),
+                'prepare':tr('Подготовка пакетов и ядра','Preparing packages and kernel'),
+                'ready':tr('Проверка готовности назначения','Checking destination readiness'),
+                'final':tr('Остановка и финальная синхронизация','Stopping services and completing final sync'),
+                'resume-source':tr('Запуск и проверка источника','Starting and verifying the source'),
+                'legacy-source':tr('Запуск источника без остановки назначения','Starting source while keeping destination running'),
+                'publish':tr('Восстановление приложений','Restoring applications'),
+                'start':tr('Запуск и проверка служб','Starting and verifying services'),
+                'recovering':tr('Возврат служб на источник','Restoring source services'),
+                'retry':tr('Источник восстановлен, повтор доступен','Source restored, ready to retry'),
+                'returning':tr('Возврат работы на источник','Returning workloads to the source'),
+                'returned':tr('Работа возвращена на источник','Workloads returned to the source'),
+                'undo':tr('Откат изменений','Rolling back changes'),
+                'restart-source':tr('Возобновление работы источника','Resuming source services'),
+                'cancelled':tr('Миграция отменена','Migration cancelled'),
+                'done':tr('Миграция завершена','Migration complete')}
+            print(value if automatic else styled(labels.get(value,value)),flush=True)
             with (job / 'operation.log').open('a') as log:
                 print(backup.utc(),value,file=log)
             if value in ('done','cancelled','retry','returned'):
@@ -2276,8 +2312,8 @@ def main(lang,automatic=None):
             backup.atomic_json(job/'target.json',dst)
             paths = discover(src,dst,remote)
             s.update(machine=src['machine'],units=src['apps'],paths=paths)
-            print('Source units:',*s['units'])
-            print('Paths:',len(paths))
+            print(tr('Службы источника:','Source units:'),*s['units'])
+            print(tr('Путей:','Paths:'),len(paths))
             resume_timer(s['id'],True)
             phase('initial')
 
@@ -2304,22 +2340,23 @@ def main(lang,automatic=None):
             phase('retry')
         if choice=='4' or s['phase']=='returning':
             if s['phase']=='done':
-                if prompt('Остановить назначение и запустить источник? Новые данные не копируются обратно. RETURN > ',
-                          'Stop destination and start source? New writes will not be copied back. RETURN > ')!='RETURN':
+                if prompt('Остановить назначение и запустить источник? Новые данные не копируются обратно.',
+                          'Stop destination and start source? New writes will not be copied back.','RETURN')!='RETURN':
                     return
                 phase('returning')
             stop_destination(s,src)
             restore_source(s,src,remote)
             s.update(fenced=False,docker_frozen=False,source_recovered=True)
             phase('returned')
-            print('Source verified. Destination stopped. Staging and packages retained.')
+            print(tr('Источник проверен. Назначение остановлено. Данные staging и пакеты сохранены.',
+                     'Source verified. Destination stopped. Staging and packages retained.'))
             return
         if s['phase']=='recovering':
             recover_source(s,src,remote,phase)
             if automatic or choice!='2':
                 return
         if choice=='3' or s['phase'] in ('undo','restart-source'):
-            if prompt('Отбросить изменения на цели и вернуть службы на источник? ROLLBACK > ','Discard target writes and restart source? ROLLBACK > ')!='ROLLBACK':
+            if prompt('Отбросить изменения на цели и вернуть службы на источник?','Discard target writes and restart source?','ROLLBACK')!='ROLLBACK':
                 return
             if s['phase']!='restart-source':
                 if s['phase']!='undo':
@@ -2350,7 +2387,8 @@ def main(lang,automatic=None):
             if original and (s.get('fenced') or s.get('source_recovered')):
                 call('systemctl','start',*original)
             phase('cancelled')
-            print('Cleanup finished. Target package, kernel and system changes may remain.')
+            print(tr('Очистка завершена. На целевом сервере могли сохраниться изменения пакетов, ядра и системы.',
+                     'Cleanup finished. Target package, kernel and system changes may remain.'))
             return
         if s['phase']=='initial':
             sync(ssh,peer,stage,s['paths'],False)
@@ -2368,7 +2406,7 @@ def main(lang,automatic=None):
             if not reboot.exists():
                 dispatch(s)
             if reboot.exists():
-                if not automatic and prompt('Перезагрузить цель и затем продолжить миграцию? REBOOT > ','Reboot target, then resume migration? REBOOT > ')=='REBOOT':
+                if not automatic and prompt('Перезагрузить цель и затем продолжить миграцию?','Reboot target, then resume migration?','REBOOT')=='REBOOT':
                     call('systemctl','reboot')
                 return
             phase('ready')
@@ -2402,8 +2440,8 @@ def main(lang,automatic=None):
                 require(call('sh','-c',"sshd -T | sed -n 's/^port //p'")==dst['ssh_ports'],'SSH ports changed')
             require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
             print(parallel_notice(s,lang),flush=True)
-            print('Stop:',*units)
-            if prompt('Остановить прикладные службы на источнике? STOP > ','Stop application services on source? STOP > ')!='STOP':
+            print(tr('Будут остановлены:','Stop:'),*units)
+            if prompt('Остановить прикладные службы на источнике?','Stop application services on source?','STOP')!='STOP':
                 return
             resume_timer(s['id'],True)
             s.update(fenced=True,source_live=False)
@@ -2513,9 +2551,23 @@ if __name__=='__main__':
     if auto:
         require(re.fullmatch('[a-f0-9]{32}',auto),'Invalid operation')
     try:
-        main(sys.argv[1],auto)
+        action = sys.argv[3] if len(sys.argv)==4 and sys.argv[2]=='--action' else None
+        main(sys.argv[1],auto,action)
     except BlockingIOError:
         if not auto:
-            raise SystemExit('Migration already running')
+            raise SystemExit('Миграция уже выполняется' if sys.argv[1]=='ru' else 'Migration already running')
+    except ValueError as exc:
+        # Only translate menu selection errors. Keep engine diagnostics intact.
+        messages = {
+            'Existing operation':('Миграция уже существует. Выберите пункт 2 для продолжения.',
+                                  'A migration already exists. Choose 2 to resume.'),
+            'No operation':('Нет миграции для продолжения или отмены.','No migration to resume or cancel.'),
+            'No completed migration':('Нет завершённой миграции.','No completed migration.'),
+            'No completed migration to return':('Нет завершённой миграции для возврата.',
+                                                'No completed migration to return.'),
+            'Host':('Некорректный адрес исходного сервера.','Invalid source server address.')}
+        if auto or str(exc) not in messages:
+            raise
+        raise SystemExit(messages[str(exc)][0 if sys.argv[1]=='ru' else 1]) from None
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f'Command failed (rc={exc.returncode})') from None

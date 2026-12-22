@@ -59,6 +59,11 @@ https_api(){
 }
 backup(){ printf 'MOCK_BACKUP %s\n' "$*"; }
 proxy(){ printf 'MOCK_PROXY %s\n' "$*"; }
+python3(){
+ if [[ "$1" == -B && "$2" == "$APP_DIR/migration.py" ]]; then
+   printf 'MOCK_MIGRATION %s %s %s\n' "$3" "$4" "$5"
+ else command python3 "$@"; fi
+}
 rfs_update_probe(){ RFS_UPDATE_STATE=current; RFS_UPDATE_REMOTE_SHA=1234567890abcdef1234567890abcdef12345678; RFS_UPDATE_REMOTE_VERSION=1.1.0; }
 rfs_update_status_text(){ printf 'Версия актуальна'; }
 rfs_menu
@@ -125,6 +130,29 @@ class TUI(unittest.TestCase):
         state='Включено' if enabled else 'Выключено'
         color=b'\x1b[32m' if enabled else b'\x1b[90m'
         self.assertIn(color+f' [{number}] {label} — {state}'.encode()+b'\x1b[0m',data)
+    def test_operational_migration_submenu(self):
+        import re
+        self.send('8\n')
+        data=self.submenu()
+        self.assertIn(b'\x1b[36m'+'Миграция сервера'.encode()+b'\x1b[0m',data)
+        rows=[line for line in data.splitlines() if line.startswith(b'\x1b[32m [')]
+        self.assertEqual(len(rows),6)
+        for key,row in zip('123450',rows):
+            self.assertEqual(re.findall(rb'\[(\d)\]',row),[key.encode()])
+        self.assertIn('без остановки назначения'.encode(),rows[4])
+        for number in range(1,6):
+            self.action(number,f'MOCK_MIGRATION ru --action {number}')
+        self.send('\n');self.frame(ROOT_PROMPT)
+        self.resize(20,40)
+        self.wait_for('RFS> ')
+        self.send('8\n')
+        data=self.submenu()
+        narrow=[line for line in data.splitlines() if line.startswith(b'\x1b[32m [')]
+        self.assertEqual(len(narrow),6)
+        for line in narrow:
+            self.assertLess(len(re.sub(r'\x1b\[\d+m','',line.decode())),40)
+        self.send('0\n');self.frame('RFS> ');self.send('0\n');self.wait_for('CLEAN_EXIT')
+
     def test_operational_api_toggles_and_token_pause(self):
         self.send('1\n');self.frame();self.send('4\n');data=self.submenu()
         for number,label in [(1,'Мониторинг'),(3,'Управление через API'),(5,'Полный доступ'),(6,'Внешний HTTPS API')]:self.assert_toggle(data,number,label,False)

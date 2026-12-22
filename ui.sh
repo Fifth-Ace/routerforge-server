@@ -283,6 +283,30 @@ rfs_update_display(){
  fi
  printf ' %s%s%s\n' "$state_color" "$line" "$RFS_RESET"
 }
+rfs_migration_menu(){
+ local choice
+ while :; do
+  rfs_submenu_start 'Миграция сервера'
+  rfs_submenu_option '1|Начать миграцию'
+  rfs_submenu_option '2|Продолжить или повторить миграцию'
+  rfs_submenu_option '3|Отменить миграцию с очисткой'
+  rfs_submenu_option '4|Вернуть работу на исходный сервер|остановить назначение'
+  rfs_submenu_option '5|Запустить источник без остановки назначения'
+  rfs_submenu_option '0|Назад'
+  rfs_submenu_read || return 0; choice=$RFS_SUBMENU_CHOICE
+  case "$choice" in
+   [1-5]) rfs_submenu_action rfs_migration_dialog "$choice";;
+   0|'') return 0;;
+   *) rfs_submenu_action info 'Неизвестный пункт';;
+  esac
+ done
+}
+rfs_migration_dialog(){
+ rfs_line
+ RFS_BLUE="$RFS_BLUE" RFS_YELLOW="$RFS_YELLOW" RFS_RESET="$RFS_RESET" \
+  python3 -B "$APP_DIR/migration.py" "$RFS_LANG" --action "$1"
+}
+
 rfs_menu(){
  # Read-only check on entry and every five minutes while waiting for input.
  # No background worker, no automatic installation or service changes.
@@ -345,7 +369,7 @@ rfs_menu(){
     18) monitor_menu || info "STATE: FAIL / RC=$?";;
     19) proxy_menu || info "STATE: FAIL / RC=$?";;
     20) backup_menu || info "STATE: FAIL / RC=$?";;
-    22) python3 -B "$APP_DIR/migration.py" "$RFS_LANG" || info "STATE: FAIL / RC=$?";;
+    22) rfs_migration_menu || info "STATE: FAIL / RC=$?";;
     21) rfs_action apt_refresh;;
     11) rfs_action rfs_install_third_party 3x-ui;;
     12) rfs_action rfs_install_third_party lucx-ui;;
@@ -353,7 +377,7 @@ rfs_menu(){
     14) rfs_action rfs_install_third_party mtproxyl;;
     *) info 'Неизвестный пункт';;
    esac
-   case "$choice" in 9|17|18|19|20) ;; *) rfs_pause;; esac
+   case "$choice" in 9|17|18|19|20|22) ;; *) rfs_pause;; esac
   done
   # Return a distinct status after alternate-screen EXIT cleanup.
   # Parent shell execs fresh code instead of reusing previously sourced functions.

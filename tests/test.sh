@@ -105,6 +105,19 @@ grep -q 'Проверка обновлений недоступна' <<< "$resul
 grep -q 'STATE=unavailable' <<< "$result"
 grep -q 'rfs_update_refresh' ui.sh
 grep -q 'read -r -s -n 1 -t 1' ui.sh
+# Real submenu, no installed server or migration state required.
+(
+ export RFS_LANG=en NO_COLOR=1 APP_DIR=/nonexistent
+ source ./locale.sh
+ source ./ui.sh
+ python3(){ printf 'ACTION %s\n' "$*"; }
+ rfs_migration_menu <<< $'5\n0' >"$D/migration-menu"
+ grep -Fq 'ACTION -B /nonexistent/migration.py en --action 5' "$D/migration-menu"
+ grep -Fq 'Choice [0 / Enter - back]: ' "$D/migration-menu"
+ grep -Fxq ' [0] Back' "$D/migration-menu"
+ grep -Fxq ' [5] Start source and keep destination running' "$D/migration-menu"
+ ! grep -q $'\033' "$D/migration-menu"
+)
 python3 -B tests/test_tui_pty.py -v
 ! grep -q 'read -r -t 30 ' ui.sh
 printf 'P7_VERSION_COMPARE: PASS\n'
