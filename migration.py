@@ -642,7 +642,7 @@ def firewall_restore(job):
     marker.unlink()
 
 
-def configure_firewall(job,src,dst):
+def configure_firewall(job,src,dst,rules_only=False):
     import backup
     if not ufw_required(src):
         return
@@ -655,8 +655,14 @@ def configure_firewall(job,src,dst):
         for name in FIREWALL_FILES:
             copy_tree(Path(name),job/'ufw-original'/name[1:])
         backup.atomic_json(marker,previous)
-    for name in FIREWALL_FILES:
-        copy_tree(job/'stage'/name[1:],Path(name))
+    if rules_only:
+        for part in ('before','after','user'):
+            for suffix in ('.rules','6.rules'):
+                name=part+suffix
+                copy_tree(job/'stage/etc/ufw'/name,Path('/etc/ufw')/name)
+    else:
+        for name in FIREWALL_FILES:
+            copy_tree(job/'stage'/name[1:],Path(name))
     for file in ('before.rules','before6.rules'):
         rules = Path('/etc/ufw')/file
         if rules.is_file() and not rules.is_symlink():

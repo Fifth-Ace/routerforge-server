@@ -573,6 +573,13 @@ def system_inventory():
     except OSError:result['linger']=None
     result['kernel']=os.uname().release
     result['machine']=os.uname().machine
+    try:
+        runtime=archive_runtime(recovery_probe)
+        if len(json.dumps(runtime))<=2*1024*1024:result['recovery_runtime']=runtime
+    except (Failure,OSError,ValueError,ImportError,subprocess.SubprocessError):
+        result['recovery_runtime']=None
+    result['python_abi']=sys.implementation.cache_tag
+    result['libc']=os.confstr('CS_GNU_LIBC_VERSION')
     result['docker']=docker_inventory()
     return result
 
@@ -2614,6 +2621,7 @@ def deploy_stage(e, ident):
     inventory=json.loads(deploy_read(root,'/'+manifest.rsplit('/',1)[0]+'/system-inventory.json'))
     capture=json.loads(deploy_read(root,'/'+manifest))
     need(isinstance(inventory,dict) and isinstance(capture,dict) and isinstance(capture.get('databases',[]),list),'DEPLOY_INVENTORY_INVALID')
+    for key in ('_destination','_ip_review'):inventory.pop(key,None)
     inventory['_deploy_capture']={'base':'/'+manifest.rsplit('/',1)[0],'databases':capture.get('databases',[])}
     inventory['_capture_warnings']=meta.get('integrity_notes',[])+capture.get('capture_warnings',[])
     return root,meta,inventory
@@ -2651,13 +2659,13 @@ def deploy_item_id(kind,name):return hashlib.sha256((kind+'\0'+name).encode()).h
 
 
 def deploy_completed(e,stage):
-    result=set();seen_timers=set()
+    result=set();seen=set()
     for row in runs(e):
         if row.get('operation')=='recovery-deploy' and row.get('snapshot')==stage and row.get('state') in TERMINAL:
             for item in row.get('deployment',{}).get('items',[]):
-                if item.get("timer"):
-                    if item.get("id") in seen_timers:continue
-                    seen_timers.add(item.get("id"))
+                # Runs are newest first. A failed retry supersedes older successes.
+                if item.get('id') in seen:continue
+                seen.add(item.get('id'))
                 if item.get('state')=='success':result.add(item.get('id'))
     return result
 
@@ -2839,6 +2847,7 @@ def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_sta
                 except (Failure,OSError,UnicodeError):pass
         except (Failure,OSError,UnicodeError):pass
         service['depends']=sorted(set(service.get('depends',[]))|{f['id'] for f in items if (f.get('standalone_file') or f.get('cli_source')) and (f['name'] in refs or f['name']=='/etc/'+stem+'.conf')})
+    recovery_options(root,inventory,items,completed,omitted)
     need(len(items)<=DEPLOY_PATH_LIMIT,'DEPLOY_TOO_MANY_ITEMS')
     # A data migration never silently claims the old system or native services
     # have been restored. Do not expose package environment or Docker secrets.
@@ -2915,8 +2924,254 @@ def deploy_command(argv, capture=False, cwd=None, timeout=None, progress=None, s
     return p.stdout if capture else None
 
 
+
+def recovery_probe(*args):
+    return deploy_command(list(args),capture=True,timeout=20)
+
+
+def recovery_host(cmd):
+    links=json.loads(cmd('ip','-j','-d','address','show'))
+    host={'public_ipv4':public_addresses(links,4),'public_ipv6':public_addresses(links,6)}
+    host['route']=cmd('sh','-c','ip -4 route get 1.1.1.1 || true').strip()
+    return host
+
+
+def archive_runtime(cmd):
+    import migration as m
+    host=recovery_host(cmd)
+    host['runtime']=m.runtime_snapshot(cmd,host)
+    for key,args in [('routes',('ip','route','show','table','all')),('rules',('ip','rule')),
+                     ('nat',('iptables-save','-t','nat')),('forward',('iptables','-S','FORWARD'))]:
+        try:host[key]=cmd(*args)
+        except Failure:
+            if key in ('nat','forward') and not shutil.which(args[0]):host[key]=''
+            else:raise
+    host['schema']=1
+    return host
+
+
+def runtime_source(inventory):
+    host=inventory.get('recovery_runtime')
+    if not isinstance(host,dict) or host.get('schema')!=1:return None
+    runtime=host.get('runtime')
+    if not isinstance(runtime,dict) or runtime.get('fixed_bindings') is not True:return None
+    if not all(isinstance(host.get(k),list) for k in ('public_ipv4','public_ipv6')):return None
+    if not all(isinstance(host.get(k),str) for k in ('route','routes','rules','nat','forward')):return None
+    if not all(isinstance(runtime.get(k),list) for k in ('vpn','ports','tables')):return None
+    fw=runtime.get('firewall')
+    if not isinstance(fw,dict) or not isinstance(fw.get('active'),bool) or not isinstance(fw.get('families'),dict) or set(fw['families'])!={'4','6'}:return None
+    for family in fw['families'].values():
+        if not isinstance(family,dict) or not all(isinstance(family.get(k),list) for k in ('rules','chains')):return None
+        if not all(isinstance(family.get(k),bool) for k in ('ufw','drop')):return None
+    return host
+
+
+def recovery_mapping(inventory,dst):
+    import migration as m
+    import ipaddress
+    src=runtime_source(inventory) or {}
+    old={'route':src.get('route','')}
+    for family in (4,6):
+        key='public_ipv'+str(family)
+        values=src.get(key,(inventory.get('public_addresses') or {}).get(str(family),[]))
+        need(isinstance(values,list),'DEPLOY_ADDRESS_INVALID')
+        old[key]=[]
+        for value in values:
+            try:addr=ipaddress.ip_address(value)
+            except ValueError:raise Failure('DEPLOY_ADDRESS_INVALID') from None
+            need(isinstance(value,str) and addr.version==family and addr.is_global and not addr.is_multicast,'DEPLOY_ADDRESS_INVALID')
+            old[key].append(str(addr))
+    for host in (old,dst):
+        for addr in re.findall(r'\bsrc (\S+)',host['route']):
+            try:ipaddress.IPv4Address(addr)
+            except ValueError:raise Failure('DEPLOY_ROUTE_INVALID') from None
+    mapping=m.address_map(old,dst)
+    if len(dst['public_ipv6'])==1:mapping.update(dict.fromkeys(old['public_ipv6'],dst['public_ipv6'][0]))
+    return old['route'],dst['route'],{a:b for a,b in mapping.items() if a!=b}
+
+
+def prepare_application(tree,inventory):
+    # Work on the private rsync copy before rename. Never edit the archive.
+    import migration as m
+    context=inventory.get('_destination')
+    if context is None:return
+    old,new,mapping=recovery_mapping(inventory,context)
+    issues=set()
+    for base,dirs,files in os.walk(tree,followlinks=False):
+        folder=Path(base)
+        if 'pyvenv.cfg' in files:
+            cfg=folder/'pyvenv.cfg'
+            need(not cfg.is_symlink() and cfg.is_file() and cfg.stat().st_size<=65536,'DEPLOY_VENV_CONFIG_INVALID')
+            version=re.search(r'(?m)^version\s*=\s*(\d+\.\d+)',cfg.read_text())
+            interpreter=folder/'bin/python'
+            compatible=version and version[1]=='.'.join(map(str,sys.version_info[:2])) and inventory.get('machine')==os.uname().machine
+            compatible=compatible and inventory.get('python_abi',sys.implementation.cache_tag)==sys.implementation.cache_tag
+            if compatible and inventory.get('libc')!=os.confstr('CS_GNU_LIBC_VERSION'):
+                compatible=not any(p.name.endswith('.so') or '.so.' in p.name for p in folder.rglob('*'))
+            need(compatible and interpreter.is_file() and interpreter.resolve()==Path(sys.executable).resolve(),
+                 'DEPLOY_VENV_REBUILD_REQUIRED / '+str(folder.relative_to(tree)))
+            dirs.clear()
+            continue
+        dirs[:]=[d for d in dirs if d not in ('.git','.ssh','.gnupg','node_modules','__pycache__')]
+        for name in files:
+            path=folder/name
+            if path.suffix not in ('.conf','.cfg','.ini','.json','.yaml','.yml','.env','.toml','.service','.socket') and name not in ('.env','.web-public-ip'):continue
+            if path.is_symlink() or not path.is_file() or path.stat().st_nlink!=1:continue
+            m.adapt(path,old,new,issues,mapping)
+    if issues:
+        inventory.setdefault('_ip_review',[]).extend([str(Path(p).relative_to(tree))+':'+str(n) for p,n in sorted(issues)[:20]])
+
+
+def recovery_options(root,inventory,items,completed,omitted):
+    src=runtime_source(inventory)
+    if src:
+        for unit in list(items):
+            if unit['kind']!='unit' or not unit.get('enabled') or unit['state'] not in ('ready','restored'):continue
+            unit['enabled']=False
+            ident=deploy_item_id('service-start',unit['name'])
+            items.append(dict(kind='service-start',id=ident,name=unit['name'],state='restored' if ident in completed else 'ready',
+                              depends=[unit['id']],default_select=True))
+        items.append(dict(kind='network',id=deploy_item_id('network','vpn'),name='VPN / UFW / AntiScan / NAT',state='ready',default_select=False,network_review=True))
+        items.append(dict(kind='runtime',id=deploy_item_id('runtime','server'),name='Verify server runtime / SSH',state='ready',default_select=False))
+    else:omitted.append('Network: full runtime unavailable in archive')
+    for data in list(items):
+        account=data.get('account')
+        if not account or data['state'] not in ('ready','restored'):continue
+        user=account['name']
+        if not isinstance(inventory.get('linger'),list) or user not in inventory['linger']:continue
+        try:base=deploy_inside(root,account['home']+'/.config/systemd/user')
+        except Failure:continue
+        wants=base/'default.target.wants'
+        if not wants.is_dir() or wants.is_symlink():continue
+        units=[]
+        for link in sorted(wants.iterdir()):
+            if ENV_UNIT.fullmatch(link.name) and link.is_symlink() and os.readlink(link) in ('../'+link.name,account['home']+'/.config/systemd/user/'+link.name):
+                unit=base/link.name
+                if unit.is_file() and not unit.is_symlink():units.append(link.name)
+        if units:
+            items.append(dict(kind='user-services',name=user,id=deploy_item_id('user-services',user),account=account,
+                              state='ready',depends=[data['id']],units=units,default_select=False))
+
+
+def activate_user(item,call):
+    account=item['account']
+    need(deploy_account_state(account)=='ready','DEPLOY_ACCOUNT_CHANGED')
+    user=account['name'];uid=str(account['uid'])
+    prefix=['runuser','-u',user,'--','env','XDG_RUNTIME_DIR=/run/user/'+uid,
+            'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/'+uid+'/bus','systemctl','--user']
+    call(['loginctl','enable-linger',user],timeout=30)
+    call(['systemctl','start','user@'+uid+'.service'],timeout=60)
+    call(prefix+['daemon-reload'],timeout=30)
+    call(prefix+['start',*item['units']],timeout=120)
+    for name in item['units']:
+        need(call(prefix+['is-active',name],capture=True,timeout=20).strip()=='active','DEPLOY_USER_SERVICE_FAILED / '+name)
+    return dict(linger=True,units=item['units'])
+
+
+
+def recover_network(root,src,dst,job):
+    import migration as m
+    import shlex
+    # Journal outside the extracted tree. Revert an interrupted attempt first.
+    def undo():
+        try:m.network(job,src,dst,undo=True)
+        finally:
+            m.firewall_restore(job)
+            saved=job/'sets.json'
+            if saved.exists():
+                existing=set(recovery_probe('ipset','list','-name').splitlines())
+                for name in json.loads(saved.read_text()):
+                    if name in existing:recovery_probe('ipset','destroy',name)
+                saved.unlink()
+    if (job/'committed.json').exists():
+        verify_destination(dst)
+        errors=m.check_firewall(src['runtime']['firewall'],m.firewall_snapshot(recovery_probe))
+        need(not errors,'DEPLOY_FIREWALL_DRIFT')
+        return dict(firewall_verified=True,resumed=True)
+    if any((job/f).exists() for f in ('network.json','hooks.json','ufw-previous.json','sets.json')):undo()
+    fw=src['runtime']['firewall']
+    for family,entry in fw['families'].items():
+        text='\n'.join('-N '+name for name in entry['chains'])+'\n'+'\n'.join(shlex.join(r) for r in entry['rules'])
+        need(m.anti_rules(text)==(entry['chains'],entry['rules']),'DEPLOY_ANTISCAN_INVALID')
+        for rule in entry['rules']:
+            need(all(isinstance(token,str) and not re.search(r'[\r\n\x00]',token) and not token.startswith(('-M','--modprobe')) for token in rule),'DEPLOY_ANTISCAN_INVALID')
+            need(rule[0]=='-A' and rule[1] in [*entry['chains'],'INPUT','ufw-before-input','ufw6-before-input']
+                 and not set(rule).intersection(('-M','--modprobe','-t','--table')),'DEPLOY_ANTISCAN_INVALID')
+    if fw['active']:
+        # Never copy archived UFW shell hooks, executable files or defaults.
+        stage=job/'stage/etc/ufw'
+        stage.mkdir(parents=True,exist_ok=True)
+        for part in ('before','after','user'):
+            for suffix in ('.rules','6.rules'):
+                name=part+suffix
+                text=deploy_read(root,'/etc/ufw/'+name,4*1024*1024)
+                need('\0' not in text and '*filter' in text,'DEPLOY_UFW_INVALID')
+                (stage/name).write_text(text)
+                (stage/name).chmod(0o600)
+        m.verify_firewall_stage(job,src,dst)
+    sets=[];created=set()
+    if any(x['rules'] for x in fw['families'].values()):
+        config=deploy_inside(root,'/etc/ipset.conf')
+        if config.is_file():
+            for line in deploy_read(root,'/etc/ipset.conf',16*1024*1024).splitlines():
+                if not line.strip() or line.lstrip().startswith('#'):continue
+                args=shlex.split(line)
+                need(len(args)>=3 and args[0] in ('create','add') and re.fullmatch(r'[A-Za-z0-9_.][\w.-]{0,30}',args[1])
+                     and not any(a.startswith('-') for a in args[2:]),'DEPLOY_IPSET_INVALID')
+                if args[0]=='create':created.add(args[1])
+                need(args[1] in created,'DEPLOY_IPSET_UNDECLARED')
+                sets.append(line)
+    try:
+        if sets:
+            existing=set(recovery_probe('ipset','list','-name').splitlines())
+            need(not created.intersection(existing),'DEPLOY_IPSET_CONFLICT')
+            atomic_json(job/'sets.json',sorted(created))
+            with tempfile.TemporaryFile() as stream:
+                stream.write(('\n'.join(sets)+'\n').encode());stream.seek(0)
+                deploy_command(['ipset','restore','-exist'],stdin=stream,timeout=120)
+        m.configure_firewall(job,src,dst,rules_only=True)
+        m.restore_hooks(job,fw)
+        m.network(job,src,dst)
+        errors=m.check_firewall(fw,m.firewall_snapshot(recovery_probe))
+        need(not errors,'DEPLOY_FIREWALL_FAILED / '+', '.join(errors))
+        verify_destination(dst)
+        atomic_json(job/'committed.json',{'verified':True})
+    except Exception:
+        undo()
+        raise
+    return dict(firewall_verified=True,ipset_records=len(sets))
+
+
+def verify_destination(dst,cmd=recovery_probe):
+    import migration as m
+    need(dst['live_ssh'] and set(dst['live_ssh'])<=set(m.ssh_listeners(cmd)),'DEPLOY_SSH_LOST')
+    m.ensure_access(cmd,dst)
+    current=recovery_host(cmd)
+    for key in ('public_ipv4','public_ipv6'):
+        need(set(dst[key])<=set(current[key]),'DEPLOY_TARGET_ADDRESS_LOST')
+    def route(text):return re.findall(r'\b(?:via|dev|src) (\S+)',text)
+    need(route(dst['route'])==route(current['route']),'DEPLOY_TARGET_ROUTE_CHANGED')
+
+
+def verify_archive_runtime(src,dst,cmd=recovery_probe):
+    import migration as m
+    verify_destination(dst,cmd)
+    errors=m.runtime_errors(src,dst,cmd)
+    need(not errors,'DEPLOY_RUNTIME_INCOMPLETE / '+', '.join(errors[:16]))
+    return dict(runtime_verified=True,ssh_listeners=dst['live_ssh'],endpoints=len(src['runtime']['ports']))
+
+
 def deploy_dependencies(items, call=deploy_command):
     packages=[]
+    required=[]
+    if any(x['kind']=='network' for x in items):
+        required.extend(pkg for pkg in ('ufw','ipset','iptables','rsync') if not shutil.which(pkg))
+    if any(x['kind']=='user-services' for x in items) and not Path('/usr/lib/systemd/user/dbus.socket').exists():
+        required.append('dbus-user-session')
+    if required:
+        call(['apt-get','update'],timeout=600)
+        apt_preview(required,call,required)
+        call([*APT_RECOVERY_FLAGS,'-y','install',*required],timeout=600)
     if any(x['kind'] in ('data','merge','certificates','container','compose','nginx') for x in items) and not shutil.which('rsync'):packages.append('rsync')
     docker_needed=any(x['kind'] in ('compose','container') for x in items)
     compose_needed=any(x['kind']=='compose' for x in items)
@@ -3153,6 +3408,7 @@ def deploy_copy_item(root,item,target=Path('/'),call=deploy_command,account_crea
         staging=Path(tmp)/'data';staging.mkdir(mode=0o700)
         deploy_rsync(source,staging,call,home=item['name'].startswith('/home/'))
         count=deploy_sqlite(root,inventory or {},item['name'],staging)
+        prepare_application(staging,inventory or {})
         deploy_rename_new(staging,dest)
     need(dest.is_dir() and not dest.is_symlink(),'DEPLOY_COPY_VERIFY_FAILED')
     return count
@@ -3418,7 +3674,7 @@ def restart_sample(item,row,call):
     if row.get('state')!='success':return None
     if item['kind']=='container' and item.get('start'):
         argv=['docker','--host','unix:///var/run/docker.sock','inspect','--format','{{.RestartCount}}',item['name']]
-    elif item['kind'] in ('unit','unit-activate') and row.get('active'):
+    elif item['kind'] in ('unit','unit-activate','service-start') and row.get('active'):
         argv=['systemctl','show','--value','-p','NRestarts',Path(item['name']).name]
     else:return None
     value=call(argv,capture=True,timeout=20).strip()
@@ -3453,7 +3709,7 @@ def final_health(chosen,report,incomplete,call,observe=False):
                 if row.get('awg_interface')=='unverified':
                     print('WARNING /',name,'DEPLOY_AWG_INTERFACE_UNVERIFIED',flush=True)
                     continue
-            elif (item['kind'] in ('unit','unit-activate') and row.get('active')) or (item.get('timer') and row.get('enabled')):
+            elif (item['kind'] in ('unit','unit-activate','service-start') and row.get('active')) or (item.get('timer') and row.get('enabled')):
                 unit=Path(name).name
                 state=call(['systemctl','show','--property=ActiveState,Result,Type','--value',unit],capture=True,timeout=20).splitlines()
                 need('active' in state or 'oneshot' in state and 'success' in state and 'inactive' in state,'DEPLOY_SERVICE_HEALTH_FAILED')
@@ -3486,6 +3742,23 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     report['unavailable_count']=len(unavailable)
     data['deployment']=report
     native_runtime=call is deploy_command
+    src=runtime_source(inventory)
+    if native_runtime and target==Path('/'):
+        prior=root.parent/'ip-review.json'
+        if prior.exists():inventory['_ip_review']=read_json(prior,limit=262144,private=True)['files']
+    report['runtime_acceptance']='not-selected' if src else 'unavailable'
+    if native_runtime and target==Path('/') and (src or inventory.get('public_addresses')):
+        import migration as m
+        dst=recovery_host(recovery_probe)
+        inventory['_destination']=dst
+        if src:
+            dst['live_ssh']=m.ssh_listeners(recovery_probe)
+            if any(x['kind'] in ('network','runtime') for x in chosen):
+                need(dst['live_ssh'],'DEPLOY_SSH_UNKNOWN')
+                addresses=dst['public_ipv4']+dst['public_ipv6']
+                if not addresses:addresses=re.findall(r'\bsrc (\S+)',dst['route'])
+                dst['verified_ssh']=m.ssh_reachable(recovery_probe,addresses,dst['live_ssh'])
+                need({p for _,p in dst['verified_ssh']}==set(dst['live_ssh']),'DEPLOY_SSH_BANNER_UNVERIFIED')
     if native_runtime:
         def call(argv,**options):return deploy_command(argv,progress=progress,**options)
     control=deploy_control_state(call)
@@ -3513,7 +3786,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
         persist();raise
     persist()
     incomplete={}
-    for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('certificates','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services')):
+    for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('certificates','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services'),('service-start','deploy-services'),('user-services','deploy-services'),('network','deploy-services'),('runtime','deploy-services')):
         if progress.phase!=phase:progress.begin(phase,entries=len(report['items']),items_total=len(chosen))
         for item in (x for x in chosen if x['kind']==kind):
             row={'id':item['id'],'kind':kind,'name':item['name'],'state':'running'};report['items'].append(row);persist()
@@ -3524,7 +3797,28 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 if blocked:raise Failure('DEPLOY_DEPENDENCY_INCOMPLETE / '+incomplete[blocked])
                 if kind=='data':
                     row['sqlite_restored']=deploy_copy_item(root,item,target,call,account_create,inventory)
+                    if native_runtime and target==Path('/') and inventory.get('_ip_review'):
+                        atomic_json(prior,{'files':inventory['_ip_review'][:40]})
                     if not item.get('cli_source'):roots.append(deploy_inside(target,item['name']))
+                elif kind=='service-start':
+                    path='/etc/systemd/system/'+item['name']
+                    need(env_config_same(deploy_inside(root,path),deploy_inside(target,path)),'DEPLOY_UNIT_DEFINITION_CHANGED')
+                    call(['systemctl','daemon-reload'],timeout=30)
+                    call(['systemctl','start',item['name']],timeout=120)
+                    need(call(['systemctl','is-active',item['name']],capture=True,timeout=20).strip()=='active','DEPLOY_UNIT_NOT_ACTIVE')
+                    call(['systemctl','enable',item['name']],timeout=60)
+                    row.update(active=True,enabled=True)
+                elif kind=='user-services':
+                    need(target==Path('/'),'DEPLOY_LIVE_TARGET_REQUIRED')
+                    row.update(activate_user(item,call))
+                elif kind in ('network','runtime'):
+                    need(native_runtime and target==Path('/') and src and not incomplete,'DEPLOY_RUNTIME_PREREQUISITES')
+                    if kind=='network':
+                        row.update(recover_network(root,src,dst,private_dir(root.parent/'network-journal')))
+                    else:
+                        need(not inventory.get('_ip_review'),'DEPLOY_IP_REVIEW_REQUIRED')
+                        row.update(verify_archive_runtime(src,dst))
+                        report['runtime_acceptance']='verified'
                 elif kind=='merge':row.update(env_merge_restore(root,item,target,inventory,call));merged.append(deploy_inside(target,item['name']))
                 elif kind=='compose':row.update(deploy_compose(root,item,inventory,roots,target,call))
                 elif kind=='container':row.update(env_container_restore(root,item,inventory,roots+merged,target,call))
@@ -3554,6 +3848,8 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
                 incomplete[item['id']]=item['name']
                 print('INCOMPLETE /',item['name'],row['error'],flush=True)
+    report['ip_review']=inventory.get('_ip_review',[])[:40]
+    if report['ip_review']:print('WARNING / DEPLOY_IP_REVIEW_REQUIRED',flush=True)
     progress.begin('deploy-verify')
     need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
     final_health(chosen,report,incomplete,call,observe=target==Path('/') and native_runtime)
@@ -3867,7 +4163,7 @@ APT_OPTIONAL_TOOLS={'mtr','iftop','iotop-c','iptraf-ng','ncdu','speedtest-cli','
 APT_PYTHON_DEPS={'python3-setuptools','python3-pkg-resources'}
 
 
-def apt_preview(names,call):
+def apt_preview(names,call,required=()):
     common=APT_RECOVERY_FLAGS
     preview=call([*common,'-s','install',*names],capture=True,timeout=180)
     # Allow only the paired packaging dependencies selected by the resolver.
@@ -3875,7 +4171,7 @@ def apt_preview(names,call):
         if re.match(r'^Inst \S+ \[',line) and line.split()[1].split(':')[0] in APT_PYTHON_DEPS:continue
         if line.startswith('Remv ') or re.match(r'^Inst \S+ \[',line):raise Failure('DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+line[:240])
         match=re.match(r'^Inst (\S+)',line)
-        if match and protected_package(match[1]):raise Failure('DEPLOY_APT_WOULD_INSTALL_SYSTEM_PACKAGE / '+match[1])
+        if match and protected_package(match[1]) and match[1] not in required:raise Failure('DEPLOY_APT_WOULD_INSTALL_SYSTEM_PACKAGE / '+match[1])
 
 
 def apt_filter_tools(rows,notes,call):

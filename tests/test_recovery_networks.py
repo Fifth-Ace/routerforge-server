@@ -15,6 +15,93 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
     return {'NetworkSettings':{'Networks':{name:{'NetworkID':'f'*64,'IPAddress':address,'IPPrefixLen':prefix,'Gateway':gateway,'Aliases':['app','db']}}}}
 
 
+
+class AutonomousRecovery(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.src=b.archive_runtime(self.probe)
+        self.dst=b.recovery_host(self.probe)
+        self.dst.update(live_ssh=[2222],public_ipv4=['1.1.1.1'],route='default dev ens3 src 1.1.1.1')
+        self.inv=dict(recovery_runtime=json.loads(json.dumps(self.src)),_destination=self.dst,machine=os.uname().machine)
+
+    def probe(self,*args):
+        if args[0]=='ip' and 'address' in args:return json.dumps([dict(ifname='eth0',addr_info=[dict(local='8.8.8.8')])])
+        if args[0]=='ip' and 'link' in args:return json.dumps([dict(ifname='wg0',flags=['UP'])])
+        if args[0]=='sh' and 'route get' in args[-1]:return 'default dev eth0 src 8.8.8.8'
+        if args[0]=='sh' and 'sshd -T' in args[-1]:return '2222'
+        if args[0]=='ss' and '-4' in args:
+            auto='udp UNCONN 0 0 0.0.0.0:41234 *:* users:(("bot",pid=10,fd=7))'
+            if 'autobound' in args:return auto
+            return auto+'\ntcp LISTEN 0 1 0.0.0.0:2222 *:* users:(("sshd",pid=22,fd=3))\ntcp LISTEN 0 1 0.0.0.0:8443 *:* users:(("bot",pid=2,fd=9))'
+        if args[:3]==('ip','-4','route'):return 'default dev wg0 table 111'
+        if args[:3]==('ip','-4','rule'):return '1: from all fwmark 0x1 lookup 111'
+        return ''
+
+    def test_offline_endpoints_and_ssh(self):
+        src=b.runtime_source(self.inv)
+        self.assertEqual(len(src['runtime']['ports']),1)
+        self.assertEqual(src['runtime']['tables'],[[4,'111','wg0',True]])
+        def target(*args):
+            return self.probe(*args).replace('eth0','ens3').replace('8.8.8.8','1.1.1.1').replace('pid=2','pid=99')
+        self.assertTrue(b.verify_archive_runtime(src,self.dst,target)['runtime_verified'])
+        for before,after in [('2222','2223'),('8443','8442'),('lookup 111','lookup 112'),('wg0','wg1')]:
+            with self.assertRaises(b.Failure):
+                b.verify_archive_runtime(src,self.dst,lambda *a:target(*a).replace(before,after))
+
+    def test_adapt_private_copy(self):
+        cfg=self.root/'app.conf'
+        cfg.write_text('bind=8.8.8.8\ninterface=eth0\npeer=8.8.8.8\n')
+        external=self.root/'external.txt';external.write_text('bind=8.8.8.8')
+        (self.root/'link.conf').symlink_to(external)
+        b.prepare_application(self.root,self.inv)
+        self.assertEqual(cfg.read_text(),'bind=1.1.1.1\ninterface=ens3\npeer=8.8.8.8\n')
+        self.assertEqual(external.read_text(),'bind=8.8.8.8')
+        self.assertTrue(self.inv['_ip_review'])
+
+    def test_venv_abi(self):
+        (self.root/'bin').mkdir()
+        (self.root/'bin/python').symlink_to(sys.executable)
+        cfg=self.root/'pyvenv.cfg'
+        cfg.write_text('version = '+sys.version.split()[0])
+        b.prepare_application(self.root,self.inv)
+        cfg.write_text('version = 2.7.18')
+        with self.assertRaisesRegex(b.Failure,'VENV_REBUILD_REQUIRED'):b.prepare_application(self.root,self.inv)
+
+    def test_deferred_and_legacy(self):
+        user=dict(name='bot',home='/home/bot',uid=1100)
+        base=self.root/'home/bot/.config/systemd/user'
+        wants=base/'default.target.wants';wants.mkdir(parents=True)
+        (base/'bot.service').write_text('[Service]\nExecStart=/bin/true\n')
+        (wants/'bot.service').symlink_to('../bot.service')
+        rows=[dict(kind='data',id='a'*24,account=user,state='ready'),dict(kind='unit',id='b'*24,name='app.service',state='ready',enabled=True)]
+        self.inv['linger']=['bot']
+        b.recovery_options(self.root,self.inv,rows,set(),[])
+        self.assertFalse(rows[1]['enabled'])
+        self.assertEqual(next(x for x in rows if x['kind']=='service-start')['depends'],['b'*24])
+        user_item=next(x for x in rows if x['kind']=='user-services')
+        self.assertFalse(user_item['default_select'])
+        self.assertEqual(user_item['units'],['bot.service'])
+        notes=[];legacy=[]
+        b.recovery_options(self.root,{},legacy,set(),notes)
+        self.assertFalse(legacy);self.assertIn('unavailable',notes[0])
+
+    def test_network_rollback(self):
+        from unittest.mock import patch
+        import migration as m
+        with patch.object(m,'network') as network,patch.object(m,'firewall_restore') as undo,patch.object(m,'firewall_snapshot',return_value=self.src['runtime']['firewall']),patch.object(b,'verify_destination',side_effect=b.Failure('SSH')):
+            with self.assertRaisesRegex(b.Failure,'SSH'):b.recover_network(self.root,self.src,self.dst,self.root)
+            undo.assert_called_once_with(self.root)
+            self.assertTrue(network.call_args.kwargs['undo'])
+
+    def test_resume_failed_retry(self):
+        from unittest.mock import patch
+        def row(state):return dict(operation='recovery-deploy',snapshot='x',state='success',deployment=dict(items=[dict(id='n',state=state)]))
+        with patch.object(b,'runs',return_value=[row('failed'),row('success')]):
+            self.assertFalse(b.deploy_completed(None,'x'))
+
 class Networks(unittest.TestCase):
     def test_restart_after_activation_is_incomplete(self):
         from unittest.mock import patch
