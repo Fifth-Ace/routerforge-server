@@ -243,6 +243,66 @@ class Manifest(unittest.TestCase):
 
 
 class RuntimeRecovery(unittest.TestCase):
+    def test_mixed_iproute_json_prepare(self):
+        import types
+        links = [None,{},dict(ifname='empty',addr_info=[]),dict(ifname='down',addr_info=None),
+                 dict(ifname='wan',flags=None,linkinfo=None,address='aa:bb:cc:dd:ee:ff',
+                      addr_info=[{},None,dict(peer='1.1.1.1'),dict(local=123),dict(local='bad'),
+                                 dict(family='inet6',local='8.8.8.8'),dict(scope='link',local='8.8.4.4'),
+                                 dict(family='inet',local='78.17.56.85',scope='global',prefixlen=24),
+                                 dict(family='inet',local='89.125.19.191',secondary=True),
+                                 dict(family='inet6',local='2606:4700:4700::1111',scope='global'),
+                                 dict(family='inet6',local='2606:4700:4700::1001',tentative=True)]),
+                 dict(ifname='awg6',flags=['UP'],addr_info=[dict(local='1.1.1.1')])]
+        def remote(*args):
+            if args[0]=='ip' and '-j' in args:
+                return json.dumps(links)
+            if args[0]=='ss' and '-4' in args:
+                return 'udp UNCONN 0 0 89.125.19.191:59095 0.0.0.0:*'
+            return ''
+        def local(*args):
+            if args[0]=='ip':
+                return json.dumps([{},dict(ifname='ens3',addr_info=[{},dict(local='9.247.157.229')])])
+            return ''
+        src,dst = dict(enabled=''),{}
+        with patch.dict(sys.modules,backup=types.SimpleNamespace()),patch.object(m,'call',local), \
+             patch.object(m,'awg_libraries',return_value=[]):
+            m.prepare_runtime(src,dst,remote,None,[])
+        self.assertEqual(m.ipv4_addresses(remote),['78.17.56.85','89.125.19.191'])
+        self.assertEqual(src['public_ipv6'],['2606:4700:4700::1111'])
+        self.assertEqual(m.address_map(src,dst),dict.fromkeys(m.ipv4_addresses(remote),'9.247.157.229'))
+        self.assertEqual(src['runtime']['vpn'],['awg6'])
+        self.assertEqual(src['runtime']['ports'][0][3],59095)
+        self.assertEqual(m.up_interfaces(remote),{'awg6'})
+
+    def test_live_ufw_alias_and_hook_discovery(self):
+        def cmd(*args):
+            script=args[-1]
+            if 'is-enabled' in script:
+                return 'enabled'
+            if 'status verbose' in script:
+                return 'Status: active'
+            if 'ip6tables-save' in script:
+                return '*filter\n:INPUT DROP [0:0]\nCOMMIT\n'
+            if 'ip6tables' in script:
+                return ('-P INPUT DROP\n-N guard6\n-A INPUT -j ufw6-before-input\n'
+                        '-A ufw6-before-input -m comment --comment "AntiScan IPv6" -j guard6\n'
+                        '-A guard6 -j DROP\n')
+            return ('*nat\n:ANTISCAN_OLD - [0:0]\nCOMMIT\n*filter\n:INPUT DROP [0:0]\n'
+                    ':guard4 - [0:0]\n-A INPUT -j ufw-before-input\n'
+                    '[1:40] -A ufw-before-input -j guard4\n-A ufw-before-input -j unrelated\n'
+                    '-A guard4 -m set --match-set anti_scan4 src -j DROP\nCOMMIT\n')
+        live=m.firewall_snapshot(cmd)
+        for family,anchor in [('4','ufw-before-input'),('6','ufw6-before-input')]:
+            info=live['families'][family]
+            self.assertTrue(info['drop'] and info['ufw'])
+            self.assertEqual(info['chains'],['guard'+family])
+            self.assertEqual([row[1] for row in info['rules']],[anchor,'guard'+family])
+        with patch('builtins.print') as output:
+            self.assertEqual(m.source_checks({},cmd),[])
+        for call in output.call_args_list[:2]:
+            self.assertEqual(call.args[-1],1)
+
     def test_dns_filters(self):
         def link(name,ip,kind=''):
             return dict(ifname=name,linkinfo={'info_kind':kind},addr_info=[dict(local=ip)])
@@ -582,11 +642,11 @@ class Planner(unittest.TestCase):
             stack.enter_context(patch.object(m,'control',control))
             stack.enter_context(patch.object(m,'network'))
             stack.enter_context(patch.object(m,'resources'))
-            stack.enter_context(patch.object(m,'prepare_runtime'))
+            prepare=stack.enter_context(patch.object(m,'prepare_runtime',side_effect=[None,KeyError('local'),None]))
             stack.enter_context(patch.object(m,'refresh_manifest',return_value=['/opt/demo']))
             stack.enter_context(patch.object(m,'dispatch',lambda s:phases.append(s['phase'])))
             stack.enter_context(patch.object(m,'sync',side_effect=[None,KeyboardInterrupt,None,None]))
-            stack.enter_context(patch('builtins.input',side_effect=['2','STOP','4','RETURN','2','REPEAT','','3','ROLLBACK']))
+            stack.enter_context(patch('builtins.input',side_effect=['2','STOP','4','RETURN','2','REPEAT','2','','3','ROLLBACK']))
             stack.enter_context(patch('builtins.print'))
             old = os.umask(0o077)
             stack.callback(os.umask,old)
@@ -605,7 +665,13 @@ class Planner(unittest.TestCase):
             atomic(state,dict(data,phase='done',fenced=True,docker_frozen=True))
             marker=job/'stage'/'keep'
             marker.touch()
+            with self.assertRaisesRegex(KeyError,'local'):
+                m.main('en')
+            self.assertEqual(json.loads(state.read_text())['phase'],'retry')
+            self.assertEqual(active,dict(src=True,dst=False))
+            self.assertTrue(marker.exists())
             m.main('en')
+            self.assertEqual(prepare.call_count,3)
             self.assertTrue(marker.exists())
             self.assertEqual(json.loads(state.read_text())['phase'],'retry')
             self.assertEqual(phases,['prepare','publish'])
@@ -617,6 +683,13 @@ class Planner(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform=='linux' and os.geteuid()==0,'Linux root fixture')
 class Linux(unittest.TestCase):
+    def test_live_iproute_inventory(self):
+        combined=json.loads(m.call('ip','-j','-d','address','show','scope','global'))
+        for family in (4,6):
+            single=json.loads(m.call('ip','-j','-d','-'+str(family),'address','show','scope','global'))
+            self.assertEqual(m.public_addresses(combined,family),m.public_addresses(single,family))
+        self.assertIn('lo',m.up_interfaces(m.call))
+
     def test_failback_only_current_guards(self):
         with tempfile.TemporaryDirectory() as work:
             roots=[Path(work)/name for name in ('etc','run')]

@@ -125,16 +125,48 @@ VPN_NAME = re.compile(r'^(?:awg|tun|tap|wg|xray|tailscale|zt|vpn|amnezia|veth|do
 VPN_KIND = {'tun','tap','wireguard','amneziawg','veth','vxlan','gre','ipip','sit','ip6tnl','gretap'}
 
 
+def network_links(rows):
+    require(isinstance(rows,list),'Invalid iproute2 link list')
+    for row in rows:
+        if not isinstance(row,dict):
+            continue
+        name = row.get('ifname')
+        info = row.get('linkinfo')
+        flags = row.get('flags')
+        yield (name if isinstance(name,str) else '',
+               info.get('info_kind') if isinstance(info,dict) else None,
+               flags if isinstance(flags,list) else [],row)
+
+
+def up_interfaces(cmd):
+    rows = json.loads(cmd('ip','-j','link','show'))
+    return {name for name,_,flags,_ in network_links(rows) if name and 'UP' in flags}
+
+
 def public_addresses(links,version):
     result = set()
-    for link in links:
-        if VPN_NAME.match(link.get('ifname','')) or link.get('linkinfo',{}).get('info_kind') in VPN_KIND:
+    for name,kind,flags,link in network_links(links):
+        if VPN_NAME.match(name) or (isinstance(kind,str) and kind in VPN_KIND):
             continue
-        if set(link.get('flags',[])) & {'LOOPBACK','POINTOPOINT'}:
+        if 'LOOPBACK' in flags or 'POINTOPOINT' in flags:
             continue
-        for item in link.get('addr_info',[]):
-            addr = ipaddress.ip_address(item['local'])
-            if addr.version==version and addr.is_global and not addr.is_multicast and not item.get('temporary'):
+        entries = link.get('addr_info')
+        if not isinstance(entries,list):
+            continue
+        for item in entries:
+            # iproute2 may open an object before filtering by scope, leaving {}.
+            # Neither a peer nor the link-layer address identifies this host.
+            if not isinstance(item,dict) or not isinstance(item.get('local'),str):
+                continue
+            if item.get('family') not in (None,'inet' if version==4 else 'inet6'):
+                continue
+            if item.get('scope','global')!='global' or any(item.get(k) for k in ('temporary','tentative','dadfailed','deprecated')):
+                continue
+            try:
+                addr = ipaddress.ip_address(item['local'])
+            except ValueError:
+                continue
+            if addr.version==version and addr.is_global and not addr.is_multicast:
                 result.add(str(addr))
     return sorted(result)
 
@@ -259,22 +291,48 @@ def prepare_tools(job,src):
 
 def rule_dump(cmd,family):
     binary = 'ip6tables' if family==6 else 'iptables'
-    dump = cmd('sh','-c',f'if command -v {binary}-save >/dev/null; then {binary}-save; fi')
-    return dump.partition('*filter')[2].partition('COMMIT')[0] if '*' in dump else dump
+    dump = cmd('sh','-c',f'if command -v {binary}-save >/dev/null; then {binary}-save -t filter; fi')
+    if re.search(r'(?m)^\*',dump):
+        table = re.search(r'(?ms)^\*filter\s*\n(.*?)(?:^COMMIT\b|\Z)',dump)
+        dump = table[1] if table else ''
+    # Query the active frontend too when save did not expose a hook. Never
+    # infer live rules from /etc/ufw files or from a previous operation.
+    chains,rules = anti_rules(dump)
+    if not any(row[1] not in chains for row in rules):
+        listing = cmd('sh','-c',f'if command -v {binary} >/dev/null; then {binary} -w 5 -t filter -S; fi')
+        other,rows = anti_rules(listing)
+        if not dump.strip() or any(row[1] not in other for row in rows):
+            return listing
+    return dump
 
 
 def anti_rules(text):
-    # Restrict restoration to AntiScan-owned chains and the jumps that reach them.
-    rows = [shlex.split(line) for line in text.splitlines() if line.startswith('-A ')]
-    owned = {line[1:].split()[0] for line in text.splitlines()
-             if re.match(r'^:\S*(?:anti[-_]?scan|rkn[-_]?guard)',line,re.I)}
-    result = []
-    for row in rows:
-        jump = row[row.index('-j')+1] if '-j' in row else ''
-        match = row[row.index('--match-set')+1] if '--match-set' in row else ''
-        if row[1] in owned or jump in owned or re.search('anti[-_]?scan|rkn[-_]?guard',match,re.I):
-            result.append(row)
-    return sorted(owned),result
+    marker = re.compile(r'anti[-_. ]?scan|rkn[-_. ]?guard',re.I)
+    declared,rows = set(),[]
+    for line in text.splitlines():
+        line = re.sub(r'^\[\d+:\d+\]\s*','',line.strip())
+        if line.startswith(':'):
+            declared.add(line.split()[0][1:])
+        elif line.startswith('-N '):
+            declared.add(line.split()[1])
+        elif line.startswith('-A '):
+            row = shlex.split(line)
+            if len(row)<3:
+                continue
+            args = dict(zip(row[2:],row[3:]))
+            jump = args.get('-j') or args.get('-g') or ''
+            tagged = any(marker.search(args.get(key,'')) for key in ('--match-set','--comment'))
+            rows.append((row,jump,tagged))
+    # A custom chain can have a short name and identify itself only via
+    # its ipset or a tagged jump from ufw[6]-before-input.
+    owned = {name for name in declared if marker.search(name)}
+    for row,jump,tagged in rows:
+        if tagged:
+            name = jump if row[1] in ('INPUT','ufw-before-input','ufw6-before-input') else row[1]
+            if name in declared and not name.startswith('ufw') and name not in ('INPUT','OUTPUT','FORWARD'):
+                owned.add(name)
+    return sorted(owned),[row for row,jump,tagged in rows if
+                          row[1] in owned or jump in owned or tagged or marker.search(jump)]
 
 
 def firewall_snapshot(cmd):
@@ -284,9 +342,9 @@ def firewall_snapshot(cmd):
     for family in (4,6):
         dump = rule_dump(cmd,family)
         chains,rules = anti_rules(dump)
-        hooked = bool(re.search(r'^-A INPUT .*?-j ufw6?-',dump,re.M))
+        hooked = bool(re.search(r'^(?:\[\d+:\d+\]\s+)?-A INPUT .*?-j ufw6?-',dump,re.M))
         result['families'][str(family)] = dict(chains=chains,rules=rules,ufw=hooked,
-            drop=bool(re.search(r'^:INPUT (DROP|REJECT) ',dump,re.M)))
+            drop=bool(re.search(r'^(?::INPUT|-P INPUT) (DROP|REJECT)\b',dump,re.M)))
         result['active'] |= hooked
     return result
 
@@ -318,9 +376,8 @@ def ssh_listeners(cmd):
 
 def runtime_snapshot(cmd,src):
     links = json.loads(cmd('ip','-j','-d','link','show'))
-    vpn = sorted(link['ifname'] for link in links if
-                 link.get('linkinfo',{}).get('info_kind') in ('tun','tap','wireguard','amneziawg')
-                 or re.fullmatch(r'(?:awg|tun|tap|wg)\d+',link['ifname']))
+    vpn = sorted(name for name,kind,_,_ in network_links(links) if name and (
+        kind in ('tun','tap','wireguard','amneziawg') or re.fullmatch(r'(?:awg|tun|tap|wg)\d+',name)))
     result = dict(vpn=vpn,ports=[],tables=[],firewall=firewall_snapshot(cmd))
     for family in (4,6):
         flag = '-'+str(family)
@@ -457,9 +514,9 @@ def runtime_errors(src,dst,cmd=None):
     errors = check_firewall(expected['firewall'],firewall_snapshot(cmd))
     if not set(dst['live_ssh'])<=set(ssh_listeners(cmd)):
         errors.append('SSH ports')
-    actual = {link['ifname']:link for link in json.loads(cmd('ip','-j','link','show'))}
+    actual = up_interfaces(cmd)
     for dev in expected['vpn']:
-        if dev not in actual or 'UP' not in actual[dev]['flags']:
+        if dev not in actual:
             errors.append('VPN '+dev)
     for family,table,dev,policy in expected['tables']:
         flag = '-'+str(family)
@@ -1109,11 +1166,14 @@ def source_checks(src,remote):
     current = firewall_snapshot(remote)
     for family,info in current['families'].items():
         ports = live_ports(remote,int(family))
-        print('IPv'+family,'listeners:',len(ports),'AntiScan rules:',len(info['rules']),flush=True)
+        hooks = [row for row in info['rules'] if row[1] not in info['chains']]
+        print('IPv'+family,'listeners:',len(ports),'AntiScan chains:',len(info['chains']),
+              'rules:',len(info['rules']),'active hooks:',len(hooks) or 'not identified',flush=True)
     if 'Status: active' in src.get('ufw','') and not current['active']:
         errors.append('UFW inactive')
-    for dev in set(re.findall(r'\bdev ((?:awg|tun|wg|tap)\d+)\b',src.get('routes',''))):
-        if not any(row['ifname']==dev and 'UP' in row['flags'] for row in json.loads(remote('ip','-j','link','show'))):
+    devices = set(re.findall(r'\bdev ((?:awg|tun|wg|tap)\d+)\b',src.get('routes','')))
+    if devices:
+        for dev in devices-up_interfaces(remote):
             errors.append('VPN '+dev)
     for table in set(re.findall(r'\blookup (\d+)\b',src.get('rules',''))):
         if not re.search(r'\blookup '+table+r'\b',remote('ip','rule')):
@@ -1744,7 +1804,6 @@ def verify_firewall_stage(job,src,dst):
 def prepare_runtime(src,dst,remote,job,units):
     import backup
     import shutil
-    src['runtime'] = runtime_snapshot(remote,src)
     src['live_ssh'] = ssh_listeners(remote)
     src['awg_tools'] = awg_tools(remote)
     src['awg_libraries'] = awg_libraries(remote,src['awg_tools'])
@@ -1753,6 +1812,7 @@ def prepare_runtime(src,dst,remote,job,units):
         links = json.loads(cmd('ip','-j','-d','address','show','scope','global'))
         for family in (4,6):
             data['public_ipv'+str(family)] = public_addresses(links,family)
+    src['runtime'] = runtime_snapshot(remote,src)
     dst['verified_ssh'] = ssh_reachable(remote,dst['public_ipv4']+dst['public_ipv6'],dst['live_ssh'])
     for unit in app_units(src['enabled']):
         if unit.lower().startswith(('antiscan-ipset-restore','mtproxyl.')) and unit not in units and successful_oneshot(remote,unit):
