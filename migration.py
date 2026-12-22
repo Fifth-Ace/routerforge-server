@@ -360,19 +360,22 @@ def check_firewall(expected,current):
     return errors
 
 
-def restore_hooks(job,expected):
-    import backup
-    journal = job/'hooks.json'
-    undo = json.loads(journal.read_text()) if journal.exists() else []
+def restore_hooks(job,expected,cmd=None):
+    cmd = cmd or call
+    if job is not None:
+        import backup
+        journal = job/'hooks.json'
+        undo = json.loads(journal.read_text()) if journal.exists() else []
     for family,baseline in expected['families'].items():
         if not baseline['rules'] and not baseline['chains']:
             continue
         tool = 'ip6tables' if family=='6' else 'iptables'
-        chains,rows = anti_rules(rule_dump(call,int(family)))
+        chains,rows = anti_rules(rule_dump(cmd,int(family)))
         def apply(args,inverse):
-            call(tool,'-w','10',*args)
-            undo.append([tool,'-w','10',*inverse])
-            backup.atomic_json(journal,undo)
+            cmd(tool,'-w','10',*args)
+            if job is not None:
+                undo.append([tool,'-w','10',*inverse])
+                backup.atomic_json(journal,undo)
         for chain in baseline['chains']:
             if chain not in chains:
                 apply(['-N',chain],['-X',chain])
@@ -447,25 +450,26 @@ def enable_ufw(ports,config):
     require(set(ports)<=set(ssh_listeners(call)),'SSH listener lost')
 
 
-def runtime_errors(src,dst):
+def runtime_errors(src,dst,cmd=None):
+    cmd = cmd or call
     expected = src['runtime']
     mapping = address_map(src,dst)
-    errors = check_firewall(expected['firewall'],firewall_snapshot(call))
-    if not set(dst['live_ssh'])<=set(ssh_listeners(call)):
+    errors = check_firewall(expected['firewall'],firewall_snapshot(cmd))
+    if not set(dst['live_ssh'])<=set(ssh_listeners(cmd)):
         errors.append('SSH ports')
-    actual = {link['ifname']:link for link in json.loads(call('ip','-j','link','show'))}
+    actual = {link['ifname']:link for link in json.loads(cmd('ip','-j','link','show'))}
     for dev in expected['vpn']:
         if dev not in actual or 'UP' not in actual[dev]['flags']:
             errors.append('VPN '+dev)
     for family,table,dev,policy in expected['tables']:
         flag = '-'+str(family)
-        routes = call('ip',flag,'route','show','table','all')
-        rules = call('ip',flag,'rule','show')
+        routes = cmd('ip',flag,'route','show','table','all')
+        rules = cmd('ip',flag,'rule','show')
         if not any(('dev '+dev+' ') in line+' ' and ('table '+table+' ') in line+' ' for line in routes.splitlines()):
             errors.append('route '+table+'/'+dev)
         if policy and not re.search(r'\blookup '+re.escape(table)+r'\b',rules):
             errors.append('policy '+table)
-    endpoints = {f:live_ports(call,f) for f in (4,6)}
+    endpoints = {f:live_ports(cmd,f) for f in (4,6)}
     for family,proto,addr,port,owners in expected['ports']:
         target = mapping.get(addr,addr)
         if family==6 and addr in src.get('public_ipv6',[]) and len(dst.get('public_ipv6',[]))==1:
@@ -1030,22 +1034,166 @@ def resume_timer(ident,enable):
         call('systemctl','daemon-reload')
 
 
+
+def remove_guards(cmd,ident,remove=True):
+    require(re.fullmatch('[a-f0-9]{32}',ident),'Invalid migration ID')
+    name = '90-rfs-'+ident+'.conf'
+    # Do not follow links or remove another operation's conditions.
+    find = ('find','/etc/systemd/system','/run/systemd/system','-mindepth','2','-maxdepth','2',
+            '-path','*.d/'+name)
+    if remove:
+        try:
+            cmd(*find,'-delete')
+        finally:
+            cmd('systemctl','daemon-reload')
+    require(not cmd(*find,'-print','-quit').strip(),'Source guards remain: '+name)
+
+
+def docker_ready(cmd):
+    for delay in (0,1,2,4,8,10):
+        time.sleep(delay)
+        if cmd('sh','-c','if timeout 5 docker info >/dev/null 2>&1; then echo ready; fi').strip()=='ready':
+            return
+    raise ValueError('Docker API unavailable')
+
+
+def stop_destination(s,src):
+    units = sorted(set(s['units'])|set(s.get('enabled',[])))
+    loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
+    # Stop activation sources first so that the shutdown cannot enqueue new writers.
+    triggers = [u for u in loaded if u.endswith(('.timer','.socket')) and u!='docker.socket']
+    if triggers:
+        control(call,triggers,True,s['id'])
+        for trigger in triggers:
+            for service in call('systemctl','show','--value','-p','Triggers',trigger).split():
+                if (service.endswith('.service') and UNIT.fullmatch(service) and
+                        not SYSTEM.match(service) and service not in units):
+                    call('systemctl','stop',service)
+                    units.append(service)
+    docker = src.get('docker') or 'docker.service' in loaded
+    if docker and call(
+            'systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
+        docker_ready(call)
+        running = call('docker','ps','-q','--no-trunc').split()
+        containers(call,running,True)
+        require(not call('docker','ps','-q').strip(),'Target containers still running')
+    control(call,[u for u in loaded if u not in triggers],True,s['id'])
+    if docker:
+        require(not call('sh','-c',"ps -eo args= | grep '[c]ontainerd-shim.*-namespace moby ' || true").strip(),
+                'Docker containers may still be running on target')
+    for unit in units:
+        state = call('systemctl','show','--value','-p','ActiveState',unit).strip()
+        require(state in ('inactive','failed'),'Target still running: '+unit)
+    return loaded
+
+
+def unit_status(cmd,unit):
+    props = cmd('systemctl','show','-p',
+                'ActiveState,ConditionResult,Type,Result,ExecMainStatus,ExecMainStartTimestampMonotonic,MainPID,NRestarts',
+                unit)
+    data = dict(line.split('=',1) for line in props.splitlines() if '=' in line)
+    require(data.get('ConditionResult')!='no',unit+' skipped by systemd condition')
+    if data.get('ActiveState')!='active':
+        require(data.get('ActiveState')=='inactive' and unit.endswith('.service') and
+                data.get('Type')=='oneshot' and data.get('Result')=='success' and
+                data.get('ExecMainStatus')=='0' and int(data.get('ExecMainStartTimestampMonotonic','0'))>0,
+                unit+' '+data.get('ActiveState','unavailable'))
+    return data.get('MainPID'),data.get('NRestarts')
+
+
+def source_checks(src,remote):
+    if 'runtime' in src:
+        return runtime_errors(src,dict(src,live_ssh=src.get('live_ssh',[])),remote)
+    # Older completed operations predate per-listener snapshots.
+    errors = []
+    current = firewall_snapshot(remote)
+    for family,info in current['families'].items():
+        ports = live_ports(remote,int(family))
+        print('IPv'+family,'listeners:',len(ports),'AntiScan rules:',len(info['rules']),flush=True)
+    if 'Status: active' in src.get('ufw','') and not current['active']:
+        errors.append('UFW inactive')
+    for dev in set(re.findall(r'\bdev ((?:awg|tun|wg|tap)\d+)\b',src.get('routes',''))):
+        if not any(row['ifname']==dev and 'UP' in row['flags'] for row in json.loads(remote('ip','-j','link','show'))):
+            errors.append('VPN '+dev)
+    for table in set(re.findall(r'\blookup (\d+)\b',src.get('rules',''))):
+        if not re.search(r'\blookup '+table+r'\b',remote('ip','rule')):
+            errors.append('policy '+table)
+    print('Legacy operation: no original listener or AntiScan hook snapshot.',flush=True)
+    return errors
+
+
+def restore_source(s,src,remote,start=True):
+    require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
+    units = s['units']
+    remove_guards(remote,s['id'],start)
+    failures = {}
+    def attempt(label,action):
+        try:
+            return action()
+        except (ValueError,RuntimeError,subprocess.CalledProcessError,OSError) as exc:
+            detail = str(exc) if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__
+            failures[label] = detail
+            print('FAIL',label,detail,flush=True)
+    def launch(unit):
+        require(UNIT.fullmatch(unit) and not SYSTEM.match(unit),unit)
+        if start:
+            remote('systemctl','start',unit)
+
+    timers = [u for u in units if u.endswith('.timer')]
+    groups = startup_groups([u for u in units if u not in timers])
+    docker = src.get('docker',[])
+    require(all(re.fullmatch('[a-f0-9]{64}',item) for item in docker),'Container ID')
+    services = [u for group in groups for u in group]
+    infrastructure = [u for u in services if u.startswith(('docker.','containerd.','ipset')) or 'antiscan' in u.lower()]
+    for unit in infrastructure:
+        attempt(unit,lambda:launch(unit))
+    if docker or 'docker.service' in units:
+        attempt('Docker API',lambda:docker_ready(remote))
+    for unit in services:
+        if unit not in infrastructure:
+            attempt(unit,lambda:launch(unit))
+    if docker and 'Docker API' not in failures and start:
+        running = attempt('Docker list',lambda:remote('docker','ps','-q','--no-trunc').split()) or []
+        for item in docker:
+            if item not in running:
+                attempt(item,lambda:remote('docker','start',item))
+    for unit in timers:
+        attempt(unit,lambda:launch(unit))
+
+    previous = {}
+    for delay in ((2,5,10) if start else (0,)):
+        time.sleep(delay)
+        for unit in units:
+            if unit in failures:
+                continue
+            status = attempt(unit,lambda:unit_status(remote,unit))
+            if status and unit.endswith('.service') and previous.setdefault(unit,status)!=status:
+                failures[unit] = 'unstable PID / restart count'
+    if docker and 'Docker API' not in failures:
+        for item in docker:
+            if item not in failures:
+                attempt(item,lambda:check_containers(remote,[item]))
+    if start and 'runtime' in src:
+        attempt('AntiScan',lambda:restore_hooks(None,src['runtime']['firewall'],remote))
+    errors = attempt('runtime',lambda:source_checks(src,remote)) or []
+    if errors and start:
+        time.sleep(5)
+        errors = attempt('runtime',lambda:source_checks(src,remote)) or []
+    errors.extend(f'{name}: {detail}' for name,detail in failures.items())
+    require(not errors,'Source recovery incomplete: '+'; '.join(errors))
+
+
+
 def recover_source(s,src,remote,phase):
     # Keep the destination fenced until the next explicit cutover.
     phase('recovering')
-    if src['docker'] and call('systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
-        running = call('docker','ps','-q','--no-trunc').split()
-        containers(call,running,True)
-    loaded = [u for u in s['units'] if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
-    control(call,loaded,True,s['id'])
+    stop_destination(s,src)
     if 'runtime' in src:
         try:
             firewall_restore(ROOT/s['id'])
         except (OSError,ValueError,subprocess.CalledProcessError) as error:
             print('Target firewall rollback incomplete:',type(error).__name__,flush=True)
-    require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
-    control(remote,s['units'],False,s['id'])
-    containers(remote,src['docker'],False)
+    restore_source(s,src,remote)
     s.update(fenced=False,docker_frozen=False,source_recovered=True)
     phase('retry')
     print('Source restored. Target fenced. Staging retained. Target packages and system changes remain.')
@@ -1423,9 +1571,9 @@ def startup_groups(units):
 def successful_oneshot(cmd,unit):
     if not unit.endswith('.service'):
         return False
-    data = cmd('systemctl','show','-p','Type,Result,ExecMainStatus,ExecMainStartTimestampMonotonic',unit)
+    data = cmd('systemctl','show','-p','Type,ConditionResult,Result,ExecMainStatus,ExecMainStartTimestampMonotonic',unit)
     values = dict(line.split('=',1) for line in data.splitlines() if '=' in line)
-    return (values.get('Type')=='oneshot' and values.get('Result')=='success' and
+    return (values.get('ConditionResult')!='no' and values.get('Type')=='oneshot' and values.get('Result')=='success' and
             values.get('ExecMainStatus')=='0' and int(values.get('ExecMainStartTimestampMonotonic','0'))>0)
 
 
@@ -1466,17 +1614,21 @@ def containers(cmd,ids,stop):
         cmd('docker','stop' if stop else 'start',*ids)
         if not stop:
             time.sleep(10)
-        states = cmd('docker','inspect','--format','{{.State.Running}}',*ids).split()
-        require(states==[str(not stop).lower()]*len(ids),'Container state mismatch')
-        if not stop:
-            deadline = time.monotonic()+120
-            while True:
-                health = cmd('docker','inspect','--format',
-                             '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}',*ids).split()
-                if len(health)==len(ids) and all(x in ('healthy','running') for x in health):
-                    break
-                require('starting' in health and time.monotonic()<deadline,'Docker health: '+str(health))
-                time.sleep(3)
+        check_containers(cmd,ids,stop)
+
+
+def check_containers(cmd,ids,stop=False):
+    states = cmd('docker','inspect','--format','{{.State.Running}}',*ids).split()
+    require(states==[str(not stop).lower()]*len(ids),'Container state mismatch')
+    if not stop:
+        deadline = time.monotonic()+120
+        while True:
+            health = cmd('docker','inspect','--format',
+                         '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}',*ids).split()
+            if len(health)==len(ids) and all(x in ('healthy','running') for x in health):
+                break
+            require('starting' in health and time.monotonic()<deadline,'Docker health: '+str(health))
+            time.sleep(3)
 
 
 def sync(ssh,peer,stage,paths,final,repair=False):
@@ -1593,6 +1745,7 @@ def prepare_runtime(src,dst,remote,job,units):
     import backup
     import shutil
     src['runtime'] = runtime_snapshot(remote,src)
+    src['live_ssh'] = ssh_listeners(remote)
     src['awg_tools'] = awg_tools(remote)
     src['awg_libraries'] = awg_libraries(remote,src['awg_tools'])
     dst['live_ssh'] = ssh_listeners(call)
@@ -1624,16 +1777,19 @@ def main(lang,automatic=None):
     os.umask(0o077)
     root = backup.private_dir(Path('/var/lib/routerforge-server/migration'))
     state = root / 'current.json'
-    choice = '2' if automatic else input('1 Start migration / 2 Resume / 3 Cancel / 0 Back > ' if lang == 'en' else
-                   '1 Начать миграцию / 2 Продолжить миграцию / 3 Отменить миграцию / 0 Назад > ')
+    choice = '2' if automatic else input(
+        '1 Start migration / 2 Resume or repeat / 3 Cancel and clean up / 4 Return to source server / 0 Back > '
+        if lang=='en' else
+        '1 Начать миграцию / 2 Продолжить или повторить / 3 Отменить с очисткой / '
+        '4 Вернуть работу на исходный сервер / 0 Назад > ')
     def prompt(ru,en):
         return input(en if lang=='en' else ru)
-    if choice not in ('1','2','3'):
+    if choice not in ('1','2','3','4'):
         return
     with migration_lock(root):
         s = json.loads(state.read_text()) if state.exists() else {}
         if automatic:
-            if s.get('id')!=automatic or s['phase'] in ('done','cancelled','ready','retry','undo','restart-source'):
+            if s.get('id')!=automatic or s['phase'] in ('done','cancelled','ready','retry','undo','restart-source','returning','returned'):
                 resume_timer(automatic,False)
                 return
             if s.get('resume_count',0)>=3:
@@ -1656,11 +1812,15 @@ def main(lang,automatic=None):
             require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*',host), 'Host')
             s = dict(id=uuid.uuid4().hex,host=host,port=int(prompt('Порт [22] > ','Port [22] > ') or 22),
                      key=prompt('Путь к ключу [пароль или стандартный ключ] > ','Key path [password/default] > '),phase='inventory')
-        if choice=='2' and s and s['phase'] in ('done','cancelled') and s.get('machine'):
+        if choice=='4':
+            require(s.get('phase') in ('done','returning'),'No completed migration to return')
+        repeat = choice=='2' and s.get('phase') in ('done','returned')
+        if choice=='2' and s and s['phase'] in ('done','returned','cancelled') and s.get('machine'):
             if prompt('Приложения возвращены на источник? Новый перенос с прежним staging: REPEAT > ',
                       'Applications back on source? Reuse staged data: REPEAT > ')!='REPEAT':
                 return
-            s = new_attempt(s,uuid.uuid4().hex)
+            if not repeat:
+                s = new_attempt(s,uuid.uuid4().hex)
         require(s and s['phase']!='cancelled','No operation')
         if not automatic:
             s['resume_count']=0
@@ -1682,11 +1842,12 @@ def main(lang,automatic=None):
                       'ready':'Проверка готовности цели','final':'Остановка и финальная синхронизация',
                       'publish':'Восстановление приложений','start':'Запуск и проверка служб',
                       'recovering':'Возврат служб на источник','retry':'Источник восстановлен, повтор доступен',
+                      'returning':'Возврат работы на источник','returned':'Работа возвращена на источник',
                       'undo':'Откат изменений','done':'Миграция завершена','inventory':'Инвентаризация'}
             print(labels.get(value,value) if lang=='ru' else value,flush=True)
             with (job / 'operation.log').open('a') as log:
                 print(backup.utc(),value,file=log)
-            if value in ('done','cancelled','retry'):
+            if value in ('done','cancelled','retry','returned'):
                 resume_timer(s['id'],False)
 
         phase(s['phase'])
@@ -1750,6 +1911,26 @@ def main(lang,automatic=None):
         enabled = sorted(set(app_units(src['enabled']))-set(app_units(dst['enabled'])))
         original = sorted(set(dst['apps']) & set(units))
 
+        if repeat or choice=='4' or s['phase']=='returning':
+            require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+        if repeat:
+            # Manually returned sources are already live. Verify without restarting them.
+            restore_source(s,src,remote,start=False)
+            stop_destination(s,src)
+            s.update(fenced=False,docker_frozen=False,source_recovered=True)
+            phase('retry')
+        if choice=='4' or s['phase']=='returning':
+            if s['phase']=='done':
+                if prompt('Остановить назначение и запустить источник? Новые данные не копируются обратно. RETURN > ',
+                          'Stop destination and start source? New writes will not be copied back. RETURN > ')!='RETURN':
+                    return
+                phase('returning')
+            stop_destination(s,src)
+            restore_source(s,src,remote)
+            s.update(fenced=False,docker_frozen=False,source_recovered=True)
+            phase('returned')
+            print('Source verified. Destination stopped. Staging and packages retained.')
+            return
         if s['phase']=='recovering':
             recover_source(s,src,remote,phase)
             return
@@ -1758,16 +1939,12 @@ def main(lang,automatic=None):
                 return
             if s['phase']!='restart-source':
                 if s['phase']!='undo':
-                    s['undo_stop']=s['phase'] in ('start','done','publish','retry')
+                    s['undo_stop']=s['phase'] in ('start','done','publish','retry','returned')
                     phase('undo')
                 if s.get('undo_stop'):
-                    loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
-                    if src['docker'] and call('systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
-                        containers(call,call('docker','ps','-q','--no-trunc').split(),True)
-                    control(call,loaded,True,s['id'])
+                    loaded = stop_destination(s,src)
                 if s.get('fenced'):
-                    control(remote,units,False,s['id'])
-                    containers(remote,src['docker'],False)
+                    restore_source(s,src,remote)
                     s.update(fenced=False,source_recovered=True)
                     backup.atomic_json(state,s)
                 if s.get('undo_stop'):
@@ -1781,9 +1958,8 @@ def main(lang,automatic=None):
                 dispatch(s)
                 phase('restart-source')
             if s.get('fenced'):
-                control(remote,units,False,s['id'])
-                containers(remote,src['docker'],False)
-            for unit in units:
+                restore_source(s,src,remote)
+            for unit in set(units)|set(s.get('enabled',[])):
                 guard = UNIT_DIR/(unit+'.d')/('90-rfs-'+s['id']+'.conf')
                 guard.unlink(missing_ok=True)
             call('systemctl','daemon-reload')
@@ -1880,6 +2056,9 @@ def main(lang,automatic=None):
                         call('systemctl','enable',unit)
                         s['enabled'].append(unit)
                         backup.atomic_json(state,s)
+                # Release only this operation's auxiliary timer/socket guards.
+                for unit in set(s.get('enabled',[]))-set(units):
+                    (UNIT_DIR/(unit+'.d')/('90-rfs-'+s['id']+'.conf')).unlink(missing_ok=True)
                 configure_firewall(job,src,dst)
                 ensure_access(remote,dst)
                 if any('antiscan' in u.lower() for u in units) and Path('/etc/ipset.conf').is_file():
@@ -1887,6 +2066,8 @@ def main(lang,automatic=None):
                 start_applications(job,src,units)
                 if 'runtime' in src:
                     restore_hooks(job,src['runtime']['firewall'])
+                if src['docker'] or 'docker.service' in units:
+                    docker_ready(call)
                 containers(call,src['docker'],False)
                 verify_store(src)
                 network(job,src,dst)

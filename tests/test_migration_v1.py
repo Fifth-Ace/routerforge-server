@@ -215,6 +215,7 @@ class Manifest(unittest.TestCase):
             stack.enter_context(patch.object(m,'migration_lock',lambda r:contextlib.nullcontext()))
             stack.enter_context(patch.object(m,'resources'))
             stack.enter_context(patch.object(m,'prepare_runtime'))
+            stack.enter_context(patch.object(m.time,'sleep'))
             stack.enter_context(patch.object(m,'call',cmd))
             stack.enter_context(patch.object(m,'sync',sync))
             dispatch = stack.enter_context(patch.object(m,'dispatch'))
@@ -340,6 +341,8 @@ class RuntimeRecovery(unittest.TestCase):
              patch.object(m,'live_ports',return_value=[('udp','0.0.0.0',59095,[])]) as ports,\
              patch.object(m,'call',side_effect=cmd) as run:
             self.assertEqual(m.runtime_errors(dict(runtime=runtime),dict(live_ssh=[22])),[])
+            with patch.object(m,'call',side_effect=AssertionError('local probe')):
+                self.assertEqual(m.source_checks(dict(runtime=runtime,live_ssh=[22]),cmd),[])
             run.side_effect = lambda *a:'[]' if 'link' in a else ''
             ports.return_value = []
             errors = m.runtime_errors(dict(runtime=runtime),dict(live_ssh=[22]))
@@ -462,15 +465,67 @@ class Planner(unittest.TestCase):
             with self.assertRaises(sqlite3.DatabaseError):
                 m.verify_sqlite(root,['/app.db'])
 
+    def test_failback_independent_starts_conditions_and_api(self):
+        events=[]
+        state=dict(id='a'*32,machine='src',units=['cron.timer','broken.service','demo.service',
+                   'docker.service','antiscan-ipset-restore.service','mtproxyl.service'])
+        def remote(*args):
+            events.append(args)
+            if args[0]=='cat':
+                return 'src'
+            if args[0]=='sh':
+                return 'ready'
+            if args[:2]==('docker','inspect'):
+                return 'true' if args[3]=='{{.State.Running}}' else 'healthy'
+            if args==('systemctl','start','broken.service'):
+                raise ValueError('failed start')
+            if args[:2]==('systemctl','show'):
+                if args[-1]=='demo.service':
+                    return 'ActiveState=inactive\nConditionResult=no'
+                if args[-1]=='mtproxyl.service':
+                    return 'ActiveState=inactive\nType=oneshot\nResult=success\nExecMainStatus=0\nExecMainStartTimestampMonotonic=10'
+                return 'ActiveState=active'
+            return ''
+        src=dict(docker=['b'*64],runtime={'firewall':{'families':{}}})
+        with patch.object(m.time,'sleep'),patch.object(m,'runtime_errors',return_value=['VPN awg6']) as runtime:
+            with self.assertRaisesRegex(ValueError,'VPN awg6.*broken.service.*demo.service skipped') as error:
+                m.restore_source(state,src,remote)
+            self.assertNotIn('mtproxyl',str(error.exception))
+            self.assertIs(runtime.call_args.args[-1],remote)
+        order=[a[-1] for a in events if a[:2]==('systemctl','start') or a[0]=='sh' or a[:2]==('docker','start')]
+        self.assertEqual(order[:2],['antiscan-ipset-restore.service','docker.service'])
+        self.assertIn('docker info',order[2])
+        self.assertEqual(order[-2:],['b'*64,'cron.timer'])
+
+    def test_failback_stops_timer_and_running_job_first(self):
+        events=[]
+        def local(*args):
+            events.append(args)
+            if 'LoadState' in args:
+                return 'loaded'
+            if 'Triggers' in args:
+                return 'job.service'
+            return 'active' if args[-1]=='job.service' else 'inactive'
+        with patch.object(m,'call',local),patch.object(m,'control',side_effect=lambda cmd,u,*a:events.append(tuple(u))):
+            with self.assertRaisesRegex(ValueError,'Target still running: job.service'):
+                m.stop_destination(dict(id='a'*32,units=['demo.service','job.timer']),{})
+        self.assertLess(events.index(('job.timer',)),events.index(('systemctl','stop','job.service')))
+        self.assertLess(events.index(('systemctl','stop','job.service')),events.index(('demo.service',)))
+
     def test_failure_fences_before_restarting(self):
         state = dict(id='a'*32,units=['demo.service'],machine='source',fenced=True)
         events = []
         def remote(*args):
-            return 'source'
-        with patch.object(m,'call',return_value='loaded'),patch.object(m,'control',
+            if args[0]=='cat':
+                return 'source'
+            if args[:2]==('systemctl','start'):
+                events.append(args[-1])
+            return 'ActiveState=active' if args[:2]==('systemctl','show') else ''
+        with patch.object(m,'call',side_effect=lambda *a:'loaded' if 'LoadState' in a else 'inactive'),patch.object(
+                m.time,'sleep'),patch.object(m,'control',
                 side_effect=lambda cmd,units,stop,ident:events.append((cmd is remote,stop))):
             m.recover_source(state,{'docker':[]},remote,events.append)
-        self.assertEqual(events,['recovering',(False,True),(True,False),'retry'])
+        self.assertEqual(events,['recovering',(False,True),'demo.service','retry'])
         self.assertFalse(state['fenced'])
         with patch.object(m,'call',return_value='loaded'),patch.object(m,'control',
                 side_effect=ValueError('not stopped')) as control:
@@ -505,9 +560,16 @@ class Planner(unittest.TestCase):
             active = {'src':True,'dst':False}
             def cmd(*args):
                 if args[0]=='ssh':
+                    if args[-1].startswith('find '):
+                        return ''
+                    if 'systemctl start' in args[-1]:
+                        self.assertFalse(active['dst'])
+                        active['src']=True
+                    if 'ConditionResult' in args[-1]:
+                        return 'ActiveState=active' if active['src'] else 'ActiveState=inactive'
                     return 'inactive' if 'systemctl' in args[-1] else 'src'
                 if args[0]=='systemctl':
-                    return 'loaded'
+                    return 'loaded' if 'LoadState' in args else ('active' if active['dst'] else 'inactive')
                 return 'dst'
             def control(run,units,stop,ident):
                 side = 'dst' if run is cmd else 'src'
@@ -515,6 +577,7 @@ class Planner(unittest.TestCase):
                     active[side] = not stop
                 self.assertFalse(all(active.values()))
             phases = []
+            stack.enter_context(patch.object(m.time,'sleep'))
             stack.enter_context(patch.object(m,'call',cmd))
             stack.enter_context(patch.object(m,'control',control))
             stack.enter_context(patch.object(m,'network'))
@@ -522,8 +585,8 @@ class Planner(unittest.TestCase):
             stack.enter_context(patch.object(m,'prepare_runtime'))
             stack.enter_context(patch.object(m,'refresh_manifest',return_value=['/opt/demo']))
             stack.enter_context(patch.object(m,'dispatch',lambda s:phases.append(s['phase'])))
-            stack.enter_context(patch.object(m,'sync',side_effect=[None,KeyboardInterrupt,None]))
-            stack.enter_context(patch('builtins.input',side_effect=['2','STOP','3','ROLLBACK']))
+            stack.enter_context(patch.object(m,'sync',side_effect=[None,KeyboardInterrupt,None,None]))
+            stack.enter_context(patch('builtins.input',side_effect=['2','STOP','4','RETURN','2','REPEAT','','3','ROLLBACK']))
             stack.enter_context(patch('builtins.print'))
             old = os.umask(0o077)
             stack.callback(os.umask,old)
@@ -535,12 +598,47 @@ class Planner(unittest.TestCase):
             self.assertEqual(active,dict(src=False,dst=True))
             m.main('en')
             self.assertEqual(active,dict(src=True,dst=False))
+            self.assertEqual(json.loads(state.read_text())['phase'],'returned')
+            self.assertEqual(phases,['prepare','publish'])
+            # A manual return leaves the previous completed state on disk.
+            data=json.loads(state.read_text())
+            atomic(state,dict(data,phase='done',fenced=True,docker_frozen=True))
+            marker=job/'stage'/'keep'
+            marker.touch()
+            m.main('en')
+            self.assertTrue(marker.exists())
+            self.assertEqual(json.loads(state.read_text())['phase'],'retry')
+            self.assertEqual(phases,['prepare','publish'])
+            self.assertEqual(active,dict(src=True,dst=False))
+            m.main('en')
             self.assertEqual(phases,['prepare','publish','undo'])
             self.assertEqual(json.loads(state.read_text())['phase'],'cancelled')
 
 
 @unittest.skipUnless(sys.platform=='linux' and os.geteuid()==0,'Linux root fixture')
 class Linux(unittest.TestCase):
+    def test_failback_only_current_guards(self):
+        with tempfile.TemporaryDirectory() as work:
+            roots=[Path(work)/name for name in ('etc','run')]
+            name='90-rfs-'+'a'*32+'.conf'
+            for i in range(17):
+                directory=roots[i%2]/f'job{i}.service.d'
+                directory.mkdir(parents=True)
+                (directory/name).touch()
+            other=directory/name.replace('a','b')
+            other.touch()
+            reloads=[]
+            def run(*args):
+                if args[0]=='find':
+                    return subprocess.check_output(['find',*roots,*args[3:]],text=True)
+                reloads.append(args)
+            with self.assertRaisesRegex(ValueError,'guards remain'):
+                m.remove_guards(run,'a'*32,False)
+            m.remove_guards(run,'a'*32)
+            self.assertEqual(reloads,[('systemctl','daemon-reload')])
+            self.assertFalse(list(Path(work).rglob(name)))
+            self.assertTrue(other.exists())
+
     def test_two_pass_remote_protocol(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
