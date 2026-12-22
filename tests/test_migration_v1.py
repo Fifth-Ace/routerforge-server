@@ -331,6 +331,49 @@ class RuntimeRecovery(unittest.TestCase):
                 m.adapt(path,'','',mapping=mapping)
                 self.assertEqual(path.read_bytes(),expected.encode())
 
+    def test_mtproxyl_cache_and_post_start_review(self):
+        with tempfile.TemporaryDirectory() as work:
+            job=Path(work).resolve()
+            root=job/'live'
+            old,new='89.125.19.191','9.247.157.229'
+            src=dict(public_ipv4=[old],route='dev eth0 src '+old)
+            dst=dict(public_ipv4=[new],route='dev ens3 src '+new)
+            raw=f'1770000000 proxy.example|{old}|yes|{old}| {old}\n'
+            for folder in (job/'stage',root):
+                file=folder/m.WEB_CACHE
+                file.parent.mkdir(parents=True)
+                file.write_bytes(raw.encode())
+                m.adapt(file,'','',mapping={old:new})
+                self.assertEqual(file.read_bytes(),raw.replace(old,new).encode())
+            self.assertEqual(m.cache_status(file,{old:new}),'destination')
+            self.assertEqual(m.adapt_cache('unexpected '+old,{old:new}),'unexpected '+old)
+            conf=root/'app.conf'
+            conf.write_text('interface=ens3\n# '+old+'\n')
+            (job/'review.json').write_text(json.dumps([['app.conf',1]]))
+            self.assertEqual(m.review_live(job,src,dst,root),[])
+            file.write_bytes(raw.encode())
+            conf.write_text('interface=ens3\ninterface=eth0\npeer='+old+'\n')
+            self.assertEqual(m.review_live(job,src,dst,root),[('app.conf',2),('app.conf',3),(str(Path(m.WEB_CACHE)),1)])
+            self.assertEqual(file.read_bytes(),raw.encode())
+            self.assertEqual(m.cache_status(file,{old:new}),'source')
+
+    def test_ssh_firewall_excludes_x11_and_loopback(self):
+        def probe(*args):
+            if args[0]=='ss':
+                return '\n'.join(f'tcp LISTEN 0 128 {addr}:{port} *:* users:(("{owner}",pid=3,fd=5))'
+                    for addr,port,owner in [('0.0.0.0',11122,'sshd'),('127.0.0.1',6010,'sshd'),
+                        ('[::1]',6010,'sshd'),('[::ffff:127.0.0.1]',6010,'sshd'),('*',6011,'sshd-session'),
+                        ('*',6012,'sshd')])
+            if 'sshd -T' in args[-1]:
+                return '11122\n6010\n'
+            return '[::]:2202 ssh.socket ssh.service\n127.0.0.1:6010 ssh.socket ssh.service'
+        ports=m.ssh_listeners(probe)
+        self.assertEqual(ports,[2202,11122])
+        for family in ('ufw','ufw6'):
+            rules=m.ssh_before_rules(f'*filter\n:{family}-before-input - [0:0]\nCOMMIT\n',ports)
+            self.assertNotIn('6010',rules)
+            self.assertIn('--dport 11122',rules)
+
     def test_ufw_ssh_before_both_families(self):
         for prefix in ('ufw','ufw6'):
             text = f'*filter\n:{prefix}-before-input - [0:0]\n-A {prefix}-before-input -j DROP\nCOMMIT\n'
@@ -670,6 +713,16 @@ class Planner(unittest.TestCase):
                 m.recover_source(state,{'docker':[]},remote,events.append)
             self.assertEqual(control.call_count,1)
 
+    def test_destination_failure_keeps_verified_source(self):
+        state=dict(id='a'*32,phase='start',source_live=True,fenced=False,units=['demo.service'])
+        phases=[]
+        with patch.object(m,'stop_destination') as stop,patch.object(m,'restore_source') as restore:
+            m.recover_source(state,{},self.fail,phases.append)
+        stop.assert_called_once()
+        restore.assert_not_called()
+        self.assertEqual(phases,['recovering','retry'])
+        self.assertTrue(state['source_live'])
+
     def test_disconnect_resume_and_undo(self):
         import contextlib
         from types import SimpleNamespace
@@ -691,7 +744,7 @@ class Planner(unittest.TestCase):
             job.mkdir()
             state = root/'current.json'
             atomic(state,dict(phase='initial',id=job.name,host='source',key='',port=22,
-                              machine='src',units=['demo.service'],paths=['/opt/demo']))
+                              machine='src',units=['demo.service','demo.timer','cron.service'],paths=['/opt/demo']))
             for name,machine in [('source','src'),('target','dst')]:
                 atomic(job/(name+'.json'),dict(enabled='',apps=[],docker=[],ufw='',machine=machine))
             active = {'src':True,'dst':False}
@@ -700,7 +753,6 @@ class Planner(unittest.TestCase):
                     if args[-1].startswith('find '):
                         return ''
                     if 'systemctl start' in args[-1]:
-                        self.assertFalse(active['dst'])
                         active['src']=True
                     if 'ConditionResult' in args[-1]:
                         return 'ActiveState=active' if active['src'] else 'ActiveState=inactive'
@@ -708,22 +760,32 @@ class Planner(unittest.TestCase):
                 if args[0]=='systemctl':
                     return 'loaded' if 'LoadState' in args else ('active' if active['dst'] else 'inactive')
                 return 'dst'
+            startup=[]
             def control(run,units,stop,ident):
                 side = 'dst' if run is cmd else 'src'
                 if units:
                     active[side] = not stop
-                self.assertFalse(all(active.values()))
+                if side=='dst' and not stop:
+                    self.assertTrue(active['src'])
+                    startup.append(tuple(units))
             phases = []
             stack.enter_context(patch.object(m.time,'sleep'))
             stack.enter_context(patch.object(m,'call',cmd))
             stack.enter_context(patch.object(m,'control',control))
             stack.enter_context(patch.object(m,'network'))
+            stack.enter_context(patch.object(m,'check_runtime',side_effect=lambda *a:startup.append('checked')))
             stack.enter_context(patch.object(m,'resources'))
             prepare=stack.enter_context(patch.object(m,'prepare_runtime',side_effect=[None,KeyError('local'),None]))
             stack.enter_context(patch.object(m,'refresh_manifest',return_value=['/opt/demo']))
-            stack.enter_context(patch.object(m,'dispatch',lambda s:phases.append(s['phase'])))
+            def dispatch(data):
+                if data['phase']=='publish':
+                    self.assertEqual(active,dict(src=True,dst=False))
+                    self.assertFalse(data['fenced'])
+                    self.assertTrue(data['source_live'])
+                phases.append(data['phase'])
+            stack.enter_context(patch.object(m,'dispatch',dispatch))
             stack.enter_context(patch.object(m,'sync',side_effect=[None,KeyboardInterrupt,None,None]))
-            stack.enter_context(patch('builtins.input',side_effect=['2','STOP','4','RETURN','2','REPEAT','2','','3','ROLLBACK']))
+            stack.enter_context(patch('builtins.input',side_effect=['2','STOP','5','4','RETURN','2','REPEAT','2','','3','ROLLBACK']))
             stack.enter_context(patch('builtins.print'))
             old = os.umask(0o077)
             stack.callback(os.umask,old)
@@ -731,8 +793,32 @@ class Planner(unittest.TestCase):
                 m.main('en')
             self.assertEqual(json.loads(state.read_text())['phase'],'final')
             self.assertFalse(any(active.values()))
-            m.main('en',automatic=job.name)
-            self.assertEqual(active,dict(src=False,dst=True))
+            with patch.object(m,'restore_source',side_effect=KeyboardInterrupt),self.assertRaises(KeyboardInterrupt):
+                m.main('en',automatic=job.name)
+            self.assertEqual(json.loads(state.read_text())['phase'],'resume-source')
+            with patch.object(m,'sync',side_effect=AssertionError('cold copy repeated')):
+                m.main('en',automatic=job.name)
+            self.assertEqual(startup,[('demo.service',),'checked',('demo.timer','cron.service')])
+            self.assertIn('demo.timer',(job/'report.txt').read_text())
+            self.assertEqual(active,dict(src=True,dst=True))
+            data=json.loads(state.read_text())
+            self.assertEqual(data['phase'],'done')
+            # A destination failure after resuming publish must not bounce the source.
+            atomic(state,dict(data,phase='start'))
+            with patch.object(m,'check_runtime',side_effect=ValueError('target failed')), \
+                 patch.object(m,'restore_source',side_effect=AssertionError('source restarted')), \
+                 self.assertRaisesRegex(ValueError,'target failed'):
+                m.main('en',automatic=job.name)
+            self.assertEqual(active,dict(src=True,dst=False))
+            self.assertEqual(json.loads(state.read_text())['phase'],'retry')
+            active['dst']=True
+            data.pop('source_live')
+            atomic(state,dict(data,fenced=True,docker_frozen=True))
+            active['src']=False
+            with patch.object(m,'stop_destination',side_effect=AssertionError('target stopped')):
+                m.main('en')
+            self.assertEqual(active,dict(src=True,dst=True))
+            self.assertFalse(json.loads(state.read_text())['fenced'])
             m.main('en')
             self.assertEqual(active,dict(src=True,dst=False))
             self.assertEqual(json.loads(state.read_text())['phase'],'returned')

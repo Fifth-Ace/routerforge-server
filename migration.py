@@ -558,14 +558,29 @@ def live_ports(cmd,family,autobound=False):
     return entries
 
 
+def external_bind(address):
+    if address=='*':
+        return True
+    try:
+        ip = ipaddress.ip_address(address.strip('[]').split('%')[0])
+    except ValueError:
+        return False
+    return not (getattr(ip,'ipv4_mapped',None) or ip).is_loopback
+
+
 def ssh_listeners(cmd):
+    # sshd children also own forwarding sockets. Only daemon ports and
+    # externally bound ssh.socket endpoints are candidates for UFW.
+    declared = set(cmd('sh','-c',"sshd -T | sed -n 's/^port //p'").split())
     ports = set()
     for family in (4,6):
         for proto,addr,port,owners in live_ports(cmd,family):
-            if proto=='tcp' and any(x.startswith('sshd') for x in owners):
+            if proto=='tcp' and 'sshd' in owners and external_bind(addr) and str(port) in declared:
                 ports.add(port)
     sockets = cmd('sh','-c','systemctl list-sockets --no-legend --no-pager | grep -w ssh.socket || true')
-    ports.update(int(p) for p in re.findall(r'(?m)^\S*:(\d+)\s+ssh[.]socket',sockets))
+    for addr,port in re.findall(r'(?m)^\s*(\S+):(\d+)\s+ssh[.]socket\b',sockets):
+        if external_bind(addr):
+            ports.add(int(port))
     return sorted(ports)
 
 
@@ -672,7 +687,8 @@ def configure_firewall(job,src,dst):
     import backup
     if not ufw_required(src):
         return
-    ports = dst['live_ssh']
+    ports = ssh_listeners(call)
+    dst['live_ssh'] = ports
     require(ports,'Cannot determine active target SSH ports')
     marker = job/'ufw-previous.json'
     if not marker.exists():
@@ -1176,7 +1192,28 @@ def retry(action, transient=(255,)):
             time.sleep(2**(attempt+1))
 
 
-def adapt(path,old,new,issues=None,mapping=None):
+WEB_CACHE = 'opt/mtproxyl/.web-public-ip'
+
+
+def adapt_cache(text,mapping):
+    # MTProxyL web_public_ip_cached: epoch domain|custom|check|servers|bind ip.
+    # Preserve the timestamp, domain and separators; never extend cache lifetime.
+    match = re.fullmatch(r'(\s*)(?:(\d+\s+)(\S+)([ \t]+))?([\d.]+)(\s*)',text)
+    if not match:
+        return text
+    key = match[3]
+    prefix = match[1]
+    if key:
+        fields = key.split('|')
+        if len(fields)!=5:
+            return text
+        for index in (1,3,4):
+            fields[index] = ','.join(mapping.get(x,x) for x in fields[index].split(','))
+        prefix += match[2]+'|'.join(fields)+match[4]
+    return prefix+mapping.get(match[5],match[5])+match[6]
+
+
+def adapt(path,old,new,issues=None,mapping=None,review_only=False):
     if path.is_symlink() or not path.is_file() or path.stat().st_size>4*1024*1024:
         return
     if any(x.lower() in ('log','logs','history','.git','archive','backups') for x in path.parts):
@@ -1191,10 +1228,10 @@ def adapt(path,old,new,issues=None,mapping=None):
         text = raw.decode()
     except UnicodeError:
         return
-    if path.parent.name=='mtproxyl' and path.name=='.web-public-ip':
-        value = text.strip()
-        if mapping and value in mapping:
-            path.write_bytes(text.replace(value,mapping[value],1).encode())
+    if not review_only and path.parent.name=='mtproxyl' and path.name=='.web-public-ip':
+        changed = adapt_cache(text,mapping or {})
+        if changed!=text:
+            path.write_bytes(changed.encode())
         return
     out = []
     fields = {
@@ -1220,7 +1257,7 @@ def adapt(path,old,new,issues=None,mapping=None):
         if not active.strip() or active.lstrip().startswith((';','//')):
             out.append(line)
             continue
-        if path.parent.name=='mtproxyl' and path.name=='nft-rules.conf' and mapping:
+        if not review_only and path.parent.name=='mtproxyl' and path.name=='nft-rules.conf' and mapping:
             assignment = re.fullmatch(r'(\s*(?:define\s+|export\s+)?ZAPRET2_FILTER_IP\s*=\s*["\x27]?\{?\s*)([\d., \t]+?)(\s*\}?["\x27]?;?\s*(?:#[^\n]*)?\n?)',line)
             if assignment:
                 addresses = [x.strip() for x in assignment[2].split(',')]
@@ -1231,13 +1268,51 @@ def adapt(path,old,new,issues=None,mapping=None):
         for token,field,value in tokens:
             if not token.search(active):
                 continue
-            if not re.search(r'(?i)secret|token|password|private.?key|client|peer|credential|://',active):
+            if not review_only and not re.search(r'(?i)secret|token|password|private.?key|client|peer|credential|://',active):
                 line = field.sub(lambda m:m[1]+value,line,count=1)
             if issues is not None and token.search(line.split('#',1)[0]):
                 issues.add((str(path),number))
         out.append(line)
     if ''.join(out)!=text:
         path.write_bytes(''.join(out).encode())
+    return any(token.search(text) for token,_,_ in tokens)
+
+
+def cache_status(path,mapping):
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size>4096:
+            return 'absent'
+        fields = path.read_text().split()
+    except (OSError,UnicodeError):
+        return 'unreadable'
+    if fields and fields[-1] in mapping.values():
+        return 'destination'
+    if fields and fields[-1] in mapping:
+        return 'source'
+    return 'unknown'
+
+
+def review_live(job,src,dst,root=Path('/')):
+    # Re-check the deployed files, including changes made by startup scripts.
+    # Only paths and line numbers leave this function.
+    manifest = job/'review-files.json'
+    names = set(json.loads(manifest.read_text())) if manifest.exists() else set()
+    review = job/'review.json'
+    if review.exists():
+        names.update(path for path,_ in json.loads(review.read_text()))
+    if (job/'stage'/WEB_CACHE).is_file():
+        names.add(WEB_CACHE)
+    issues = set()
+    mapping = address_map(src,dst)
+    for name in sorted(names):
+        path = root/name
+        if not path.is_relative_to(root) or '..' in path.parts or path.parent.resolve()!=path.parent:
+            continue
+        try:
+            adapt(path,src.get('route',''),dst.get('route',''),issues,mapping,review_only=True)
+        except OSError:
+            print('Review unavailable:',name,flush=True)
+    return [(str(Path(path).relative_to(root)),line) for path,line in sorted(issues)]
 
 
 def resources(stage,paths):
@@ -1380,7 +1455,10 @@ def unit_status(cmd,unit):
 
 def source_checks(src,remote):
     if 'runtime' in src:
-        return runtime_errors(src,dict(src,live_ssh=src.get('live_ssh',[])),remote)
+        ports = src.get('live_ssh',[])
+        if src.get('ssh_ports'):
+            ports = [p for p in ports if str(p) in src['ssh_ports'].split()]
+        return runtime_errors(src,dict(src,live_ssh=ports),remote)
     # Older completed operations predate per-listener snapshots.
     errors = []
     current = firewall_snapshot(remote)
@@ -1472,8 +1550,9 @@ def recover_source(s,src,remote,phase):
             firewall_restore(ROOT/s['id'])
         except (OSError,ValueError,subprocess.CalledProcessError) as error:
             print('Target firewall rollback incomplete:',type(error).__name__,flush=True)
-    restore_source(s,src,remote)
-    s.update(fenced=False,docker_frozen=False,source_recovered=True)
+    if not s.get('source_live'):
+        restore_source(s,src,remote)
+    s.update(fenced=False,docker_frozen=False,source_recovered=True,source_live=True)
     phase('retry')
     print('Source restored. Target fenced. Staging retained. Target packages and system changes remain.')
 
@@ -1737,6 +1816,10 @@ def worker(ident,operation):
             require(state in ('inactive','failed'),unit+' still running')
     issues = set()
     mapping_ipv4 = address_map(src,dst)
+    tracked = set()
+    def migrate_config(file):
+        if adapt(file,src['route'],dst['route'],issues,mapping_ipv4):
+            tracked.add(str(file.relative_to(job/'stage')))
     for name in s['paths']:
         if name in FIREWALL_FILES or name in src.get('awg_tools',[]):
             continue
@@ -1767,9 +1850,9 @@ def worker(ident,operation):
         if not prepare and name not in src.get('mounts',[])[:1] and not name.startswith(('/var/lib/','/home/','/root/cert')):
             if staged.is_dir() and not staged.is_symlink():
                 for child in staged.rglob('*'):
-                    adapt(child,src['route'],dst['route'],issues,mapping_ipv4)
+                    migrate_config(child)
             else:
-                adapt(staged,src['route'],dst['route'],issues,mapping_ipv4)
+                migrate_config(staged)
         print('Restore',name,flush=True)
         store = name in ('/var/lib/docker','/var/lib/containerd') or name in src.get('mounts',[])[:1]
         if not store and name.startswith(('/opt/','/home/','/srv/','/var/www/')) and staged.is_dir() and not staged.is_symlink():
@@ -1796,6 +1879,7 @@ def worker(ident,operation):
             dest.chmod(0o644)
         install_packages(job,src,dst)
         return
+    backup.atomic_json(job/'review-files.json',sorted(tracked))
     backup.atomic_json(job/'review.json',[(str(Path(path).relative_to(job/'stage')),n)
                                          for path,n in sorted(issues)])
     jail = Path('/etc/fail2ban')
@@ -2037,6 +2121,29 @@ def prepare_runtime(src,dst,remote,job,units):
 
 
 
+def scheduled(unit):
+    return unit.endswith('.timer') or unit in ('cron.service','crond.service','atd.service')
+
+
+def parallel_notice(s,lang):
+    jobs = sorted({u for u in s['units'] if scheduled(u)})
+    jobs += sorted({p for p in s.get('paths',[]) if p.startswith(('/etc/cron','/var/spool/cron/'))})
+    if lang=='ru':
+        text = ('После финальной копии источник снова работает. DNS переключается вручную. '
+                'Новые записи не синхронизируются. Проверьте дублирование фоновых заданий, '
+                'очередей, резервных копий и обновлений DNS на двух серверах.')
+    else:
+        text = ('The source runs again after the final copy. Switch DNS manually. '
+                'Writes may diverge. Check duplicate jobs, queues, backups and DNS updates on both servers.')
+    return text+('\n'+' / '.join(jobs) if jobs else '')
+
+
+def resume_source(s,src,remote,phase,next_phase):
+    restore_source(s,src,remote)
+    s.update(fenced=False,docker_frozen=False,source_recovered=True,source_live=True)
+    phase(next_phase)
+
+
 def main(lang,automatic=None):
     import backup
     import software_inventory
@@ -2044,13 +2151,13 @@ def main(lang,automatic=None):
     root = backup.private_dir(Path('/var/lib/routerforge-server/migration'))
     state = root / 'current.json'
     choice = '2' if automatic else input(
-        '1 Start migration / 2 Resume or repeat / 3 Cancel and clean up / 4 Return to source server / 0 Back > '
+        '1 Start migration / 2 Resume or repeat / 3 Cancel and clean up / 4 Return to source server / 5 Start source and keep destination running / 0 Back > '
         if lang=='en' else
         '1 Начать миграцию / 2 Продолжить или повторить / 3 Отменить с очисткой / '
-        '4 Вернуть работу на исходный сервер / 0 Назад > ')
+        '4 Вернуть работу на исходный сервер / 5 Запустить источник без остановки назначения / 0 Назад > ')
     def prompt(ru,en):
         return input(en if lang=='en' else ru)
-    if choice not in ('1','2','3','4'):
+    if choice not in ('1','2','3','4','5'):
         return
     with migration_lock(root):
         s = json.loads(state.read_text()) if state.exists() else {}
@@ -2078,6 +2185,8 @@ def main(lang,automatic=None):
             require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*',host), 'Host')
             s = dict(id=uuid.uuid4().hex,host=host,port=int(prompt('Порт [22] > ','Port [22] > ') or 22),
                      key=prompt('Путь к ключу [пароль или стандартный ключ] > ','Key path [password/default] > '),phase='inventory')
+        if choice=='5':
+            require(s.get('phase') in ('done','legacy-source'),'No completed migration')
         if choice=='4':
             require(s.get('phase') in ('done','returning'),'No completed migration to return')
         repeat = choice=='2' and s.get('phase') in ('done','returned')
@@ -2106,6 +2215,7 @@ def main(lang,automatic=None):
             backup.atomic_json(state,s)
             labels = {'initial':'Первичная синхронизация','prepare':'Подготовка пакетов и ядра',
                       'ready':'Проверка готовности цели','final':'Остановка и финальная синхронизация',
+                      'resume-source':'Запуск и проверка источника','legacy-source':'Запуск источника без остановки назначения',
                       'publish':'Восстановление приложений','start':'Запуск и проверка служб',
                       'recovering':'Возврат служб на источник','retry':'Источник восстановлен, повтор доступен',
                       'returning':'Возврат работы на источник','returned':'Работа возвращена на источник',
@@ -2178,8 +2288,14 @@ def main(lang,automatic=None):
         enabled = sorted(set(app_units(src['enabled']))-set(app_units(dst['enabled'])))
         original = sorted(set(dst['apps']) & set(units))
 
-        if repeat or choice=='4' or s['phase']=='returning':
+        if repeat or choice in ('4','5') or s['phase'] in ('returning','legacy-source'):
             require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+        if choice=='5' or s['phase']=='legacy-source':
+            print(parallel_notice(s,lang),flush=True)
+            phase('legacy-source')
+            resume_source(s,src,remote,phase,'done')
+            print('Источник проверен. Назначение продолжает работать.' if lang=='ru' else 'Source verified. Destination unchanged.')
+            return
         if repeat:
             # Manually returned sources are already live. Verify without restarting them.
             restore_source(s,src,remote,start=False)
@@ -2285,11 +2401,12 @@ def main(lang,automatic=None):
                 call('sshd','-t')
                 require(call('sh','-c',"sshd -T | sed -n 's/^port //p'")==dst['ssh_ports'],'SSH ports changed')
             require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+            print(parallel_notice(s,lang),flush=True)
             print('Stop:',*units)
             if prompt('Остановить прикладные службы на источнике? STOP > ','Stop application services on source? STOP > ')!='STOP':
                 return
             resume_timer(s['id'],True)
-            s['fenced']=True
+            s.update(fenced=True,source_live=False)
             phase('final')
         try:
             if s['phase'] in ('final','publish','start'):
@@ -2306,17 +2423,20 @@ def main(lang,automatic=None):
                 loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
                 control(call,loaded,True,s['id'])
                 sync(ssh,peer,stage,s['paths'],True)
-                verify_sqlite(stage,s['paths'])
-                phase('publish')
+                # Durable boundary: never re-run the cold copy against a live source.
+                phase('resume-source')
+            if s['phase']=='resume-source':
+                resume_source(s,src,remote,phase,'publish')
+            if s['phase'] in ('publish','start') and not s.get('source_live'):
+                # Resume an in-flight cutover created by older releases.
+                resume_source(s,src,remote,phase,s['phase'])
             if s['phase']=='publish':
+                verify_sqlite(stage,s['paths'])
                 dispatch(s)
                 s['published']=True
                 s.setdefault('enabled',[])
                 phase('start')
             if s['phase']=='start':
-                for unit in units:
-                    require(remote('systemctl','show','--value','-p','ActiveState',unit).strip()=='inactive',
-                            unit+' restarted on source')
                 for unit in enabled:
                     if unit not in s['enabled'] and call('systemctl','show','-p','LoadState','--value',unit).strip()=='loaded':
                         call('systemctl','enable',unit)
@@ -2329,7 +2449,15 @@ def main(lang,automatic=None):
                 ensure_access(remote,dst)
                 if any('antiscan' in u.lower() for u in units) and Path('/etc/ipset.conf').is_file():
                     call('ipset','restore','-exist','-f','/etc/ipset.conf')
-                start_applications(job,src,units)
+                # Keep copied schedules fenced while the destination is unverified.
+                schedules = [u for u in units if scheduled(u)]
+                cache = Path('/')/WEB_CACHE
+                if (stage/WEB_CACHE).is_file():
+                    s['cache_before_start'] = cache_status(cache,address_map(src,dst))
+                    backup.atomic_json(state,s)
+                else:
+                    s.pop('cache_before_start',None)
+                start_applications(job,src,[u for u in units if u not in schedules])
                 if 'runtime' in src:
                     restore_hooks(job,src['runtime']['firewall'])
                 if src['docker'] or 'docker.service' in units:
@@ -2346,17 +2474,26 @@ def main(lang,automatic=None):
                 if dst.get('ssh_ports'):
                     call('sshd','-t')
                     require(call('sh','-c',"sshd -T | sed -n 's/^port //p'")==dst['ssh_ports'],'SSH ports changed')
+                if schedules:
+                    control(call,schedules,False,s['id'])
                 phase('done')
         except Exception as error:
-            if s['phase'] in ('final','publish','start'):
+            if s['phase'] in ('final','resume-source','publish','start'):
                 with (job/'operation.log').open('a') as log:
                     detail = str(error) if isinstance(error,ValueError) else type(error).__name__
                     print(backup.utc(),s['phase'],detail,file=log)
-                recover_source(s,src,remote,phase)
+                if s['phase']!='resume-source':
+                    recover_source(s,src,remote,phase)
             raise
-        report = dns_report(src,dst)
+        report = dns_report(src,dst)+'\n'+parallel_notice(s,lang)
         review = job/'review.json'
-        references = json.loads(review.read_text()) if review.exists() else []
+        references = review_live(job,src,dst)
+        backup.atomic_json(review,references)
+        if 'cache_before_start' in s:
+            current = cache_status(Path('/')/WEB_CACHE,address_map(src,dst))
+            report += '\nMTProxyL .web-public-ip (before/after startup): '+s['cache_before_start']+' -> '+current
+        if any(path==WEB_CACHE for path,_ in references):
+            report += '\nMTProxyL .web-public-ip still references the source. Check DNS and cache after switching.'
         report += f'\nReview IP/interface references: {len(references)}'
         report += ''.join(f'\n/{path}:{number}' for path,number in references[:20])
         if len(references)>20:

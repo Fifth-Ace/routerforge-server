@@ -27,6 +27,7 @@ test ! -e /etc/docker/daemon.json
 echo '{"features":{"containerd-snapshotter":true}}' >/etc/docker/daemon.json
 systemctl restart docker
 docker network create rfs-fixture-net
+docker create --name rfs-idle alpine:3.21 sleep 7200
 docker volume create rfs-fixture-data
 docker run -d --name rfs-fixture --network rfs-fixture-net -v rfs-fixture-data:/data alpine:3.21 sh -c 'test -f /data/sample || echo retained >/data/sample; exec sleep 7200'
 docker info --format '{{json .DriverStatus}}' | grep -q containerd
@@ -86,7 +87,11 @@ docker info --format '{{json .DriverStatus}}' | grep -q containerd
 docker network inspect rfs-fixture-net >/dev/null
 docker volume inspect rfs-fixture-data >/dev/null
 [[ $(docker exec rfs-fixture cat /data/sample) == retained ]]
-[[ $("${peer[@]}" systemctl show -p ActiveState --value rfs-sample) == inactive ]]
+[[ $("${peer[@]}" systemctl show -p ActiveState --value rfs-sample) == active ]]
+"${peer[@]}" docker exec rfs-fixture cat /data/sample | grep -q retained
+[[ $(docker inspect --format '{{.State.Running}}' rfs-idle) == false ]]
+[[ $("${peer[@]}" 'docker inspect --format "{{.State.Running}}" rfs-idle') == false ]]
+"${peer[@]}" "sqlite3 /opt/rfs-sample/db 'insert into sample values(4);'"
 [[ $(sqlite3 /opt/rfs-sample/db 'select sum(value) from sample;') == 3 ]]
 [[ $(stat -c %U /opt/rfs-sample/db) == rfs-sample ]]
 getfacl /opt/rfs-sample/db | grep -q '^user:nobody:r--'
