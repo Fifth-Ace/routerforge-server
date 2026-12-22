@@ -279,10 +279,11 @@ def reconcile_inventory(cmd,src,job,apply,live):
             elif wanted:
                 state = row['State']
                 health = (state.get('Health') or {}).get('Status')
-                if health=='starting' or state.get('Restarting'):
+                verdict = container_health(active,health,state.get('Paused'),state.get('Restarting'))
+                if verdict=='waiting':
                     waiting.append(name)
                 else:
-                    require(not state.get('Paused') and health in (None,'healthy'),'not healthy')
+                    require(verdict=='ready','not healthy')
         except (ValueError,RuntimeError,subprocess.CalledProcessError,OSError) as exc:
             errors.append(name+': '+(str(exc) if isinstance(exc,ValueError) else 'Docker operation failed'))
     require(not errors,'Docker: '+'; '.join(errors))
@@ -315,54 +316,12 @@ def remote_inventory(ssh,peer):
 
 
 FIREWALL_FILES = ('/etc/ufw','/etc/default/ufw')
-VPN_NAME = re.compile(r'^(?:awg|tun|tap|wg|xray|tailscale|zt|vpn|amnezia|veth|docker|br-|virbr|cni|flannel|podman|vxlan|gre|sit|ip6tnl|lo$)',re.I)
-VPN_KIND = {'tun','tap','wireguard','amneziawg','veth','vxlan','gre','ipip','sit','ip6tnl','gretap'}
-
-
-def network_links(rows):
-    require(isinstance(rows,list),'Invalid iproute2 link list')
-    for row in rows:
-        if not isinstance(row,dict):
-            continue
-        name = row.get('ifname')
-        info = row.get('linkinfo')
-        flags = row.get('flags')
-        yield (name if isinstance(name,str) else '',
-               info.get('info_kind') if isinstance(info,dict) else None,
-               flags if isinstance(flags,list) else [],row)
+from backup import network_links, public_addresses, container_health
 
 
 def up_interfaces(cmd):
     rows = json.loads(cmd('ip','-j','link','show'))
     return {name for name,_,flags,_ in network_links(rows) if name and 'UP' in flags}
-
-
-def public_addresses(links,version):
-    result = set()
-    for name,kind,flags,link in network_links(links):
-        if VPN_NAME.match(name) or (isinstance(kind,str) and kind in VPN_KIND):
-            continue
-        if 'LOOPBACK' in flags or 'POINTOPOINT' in flags:
-            continue
-        entries = link.get('addr_info')
-        if not isinstance(entries,list):
-            continue
-        for item in entries:
-            # iproute2 may open an object before filtering by scope, leaving {}.
-            # Neither a peer nor the link-layer address identifies this host.
-            if not isinstance(item,dict) or not isinstance(item.get('local'),str):
-                continue
-            if item.get('family') not in (None,'inet' if version==4 else 'inet6'):
-                continue
-            if item.get('scope','global')!='global' or any(item.get(k) for k in ('temporary','tentative','dadfailed','deprecated')):
-                continue
-            try:
-                addr = ipaddress.ip_address(item['local'])
-            except ValueError:
-                continue
-            if addr.version==version and addr.is_global and not addr.is_multicast:
-                result.add(str(addr))
-    return sorted(result)
 
 
 def dns_report(src,dst):

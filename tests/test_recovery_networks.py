@@ -16,6 +16,42 @@ def endpoint(name='appnet', address='172.29.51.6', gateway='172.29.51.1', prefix
 
 
 class Networks(unittest.TestCase):
+    def test_restart_after_activation_is_incomplete(self):
+        from unittest.mock import patch
+        item=dict(id='a',kind='container',name='bot',start=True)
+        report=dict(items=[dict(id='a',state='success')])
+        incomplete={}
+        counts=iter(['3','4'])
+        with patch.object(b.time,'sleep'):
+            b.final_health([item],report,incomplete,lambda *a,**kw:next(counts),observe=True)
+        self.assertEqual(incomplete,{'a':'bot'})
+        self.assertEqual(report['items'][0]['error'],'DEPLOY_RUNTIME_RESTARTING')
+
+    def test_shared_runtime(self):
+        for line,expected in [('running none','ready'),('running healthy','ready'),
+                              ('paused healthy','failed'),('running unhealthy','failed'),
+                              ('restarting none','waiting'),('running starting','waiting'),('','failed')]:
+            self.assertEqual(b.docker_health_line(line),expected)
+        self.assertIsNone(b.source_running({}))
+        self.assertIsNone(b.source_running({'commands':{'running_services':{'ok':False,'names':[]}}}))
+        self.assertEqual(b.source_running({'commands':{'running_services':{'ok':True,'names':[]}}}),set())
+
+    def test_offline_runtime_inventory(self):
+        from unittest.mock import patch
+        def run(argv,**kw):
+            out=''
+            if 'list-units' in argv and '--state=running' in argv:
+                out='bot.service loaded active running private description'
+            if 'address' in argv:
+                out=json.dumps([dict(ifname=n,addr_info=[dict(local=a)]) for n,a in [('eth0','8.8.8.8'),('wg0','1.1.1.1')]])
+            return subprocess.CompletedProcess(argv,0,out)
+        with patch.object(b.subprocess,'run',run),patch.object(b,'docker_inventory',return_value={}):
+            inv=json.loads(json.dumps(b.system_inventory()))
+        self.assertEqual(b.source_running(inv),{'bot.service'})
+        self.assertEqual(inv['public_addresses']['4'],['8.8.8.8'])
+        self.assertNotIn('private description',str(inv))
+
+
     def test_service_baselines_are_scoped_and_unknown_is_not_healthy(self):
         output='lucx.service loaded failed failed Reapply\nother.service loaded failed failed Other\n'
         src=b.service_failures(output)

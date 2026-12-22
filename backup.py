@@ -459,6 +459,75 @@ def service_comparison(items,inventory,current,before=None):
     return dict(source=select(source),before=select(before),current=select(current),monitored=len(monitored))
 
 
+VPN_NAME = re.compile(r'^(?:awg|tun|tap|wg|xray|tailscale|zt|vpn|amnezia|veth|docker|br-|virbr|cni|flannel|podman|vxlan|gre|sit|ip6tnl|lo$)',re.I)
+VPN_KIND = {'tun','tap','wireguard','amneziawg','veth','vxlan','gre','ipip','sit','ip6tnl','gretap'}
+
+
+def network_links(rows):
+    if not isinstance(rows,list):raise ValueError('Invalid iproute2 link list')
+    for row in rows:
+        if not isinstance(row,dict):
+            continue
+        name = row.get('ifname')
+        info = row.get('linkinfo')
+        flags = row.get('flags')
+        yield (name if isinstance(name,str) else '',
+               info.get('info_kind') if isinstance(info,dict) else None,
+               flags if isinstance(flags,list) else [],row)
+
+
+def public_addresses(links,version):
+    import ipaddress
+    result = set()
+    for name,kind,flags,link in network_links(links):
+        if VPN_NAME.match(name) or (isinstance(kind,str) and kind in VPN_KIND):
+            continue
+        if 'LOOPBACK' in flags or 'POINTOPOINT' in flags:
+            continue
+        entries = link.get('addr_info')
+        if not isinstance(entries,list):
+            continue
+        for item in entries:
+            # iproute2 may open an object before filtering by scope, leaving {}.
+            # Neither a peer nor the link-layer address identifies this host.
+            if not isinstance(item,dict) or not isinstance(item.get('local'),str):
+                continue
+            if item.get('family') not in (None,'inet' if version==4 else 'inet6'):
+                continue
+            if item.get('scope','global')!='global' or any(item.get(k) for k in ('temporary','tentative','dadfailed','deprecated')):
+                continue
+            try:
+                addr = ipaddress.ip_address(item['local'])
+            except ValueError:
+                continue
+            if addr.version==version and addr.is_global and not addr.is_multicast:
+                result.add(str(addr))
+    return sorted(result)
+
+
+def container_health(running,health,paused=False,restarting=False):
+    if paused:return 'failed'
+    if restarting or health=='starting':return 'waiting'
+    return 'ready' if running and health in (None,'healthy') else 'failed'
+
+
+def docker_health_line(line):
+    fields=line.split()
+    if len(fields)!=2:return 'failed'
+    status,health=fields
+    return container_health(status=='running',None if health=='none' else health,
+                            status=='paused',status=='restarting')
+
+
+def source_running(inventory):
+    record=inventory.get('commands',{}).get('running_services',{})
+    if not isinstance(record,dict) or record.get('ok') is not True:return None
+    names=record.get('names')
+    if isinstance(names,list) and all(isinstance(n,str) and ENV_UNIT.fullmatch(n) for n in names):
+        return set(names)
+    return None
+
+
 def system_inventory():
     commands = {
         'disks': ['lsblk','-J','-o','NAME,PATH,SIZE,TYPE,FSTYPE,UUID,PARTUUID,MOUNTPOINTS'],
@@ -468,6 +537,15 @@ def system_inventory():
         'manual_packages': ['apt-mark','showmanual'],
         'dkms':['dkms','status'],
         'failed_services':FAILED_SERVICES,
+        'running_services':['systemctl','list-units','--type=service','--state=running','--no-legend','--plain','--no-pager','--full'],
+        'timers':['systemctl','list-unit-files','--type=timer','--no-legend','--no-pager'],
+        'addresses':['ip','-j','-d','address','show'],
+        'routes4':['ip','-j','-4','route','show','table','all'],
+        'routes6':['ip','-j','-6','route','show','table','all'],
+        'rules4':['ip','-j','-4','rule','show'],
+        'rules6':['ip','-j','-6','rule','show'],
+        'listeners':['ss','-H','-lntup'],
+        'dependencies':['dpkg-query','-W','-f=${binary:Package}\\t${Depends}\\t${Pre-Depends}\\n'],
     }
     result = {'host': socket.gethostname(), 'captured_at': utc(), 'commands': {}, 'os_release': Path('/etc/os-release').read_text() if Path('/etc/os-release').is_file() else ''}
     for key, argv in commands.items():
@@ -479,6 +557,20 @@ def system_inventory():
     record=result['commands']['failed_services']
     names=service_failures(record['output']) if record['ok'] else None
     record.update(ok=names is not None,output='',names=sorted(names or ()))
+    record=result['commands']['running_services']
+    rows=[line.split() for line in record['output'].splitlines() if line.strip()]
+    valid=record['ok'] and all(len(r)>=4 and r[2:4]==['active','running'] for r in rows)
+    record.update(ok=valid,output='',names=sorted({r[0] for r in rows if ENV_UNIT.fullmatch(r[0])}) if valid else [])
+    record=result['commands']['addresses']
+    if record['ok']:
+        try:
+            links=json.loads(record['output'])
+            result['public_addresses']={str(v):public_addresses(links,v) for v in (4,6)}
+        except ValueError:record['ok']=False
+    linger=Path('/var/lib/systemd/linger')
+    try:result['linger']=sorted(p.name for p in linger.iterdir() if p.is_file())
+    except FileNotFoundError:result['linger']=[]
+    except OSError:result['linger']=None
     result['kernel']=os.uname().release
     result['machine']=os.uname().machine
     result['docker']=docker_inventory()
@@ -2654,6 +2746,8 @@ def existing_content_matches(root,target,items):
 def _build_deploy_plan(e,ident,target=Path('/'),account_state=deploy_account_state):
     root,meta,inventory=deploy_stage(e,ident)
     users=deploy_accounts(root);completed=deploy_completed(e,ident);items=[];omitted=[str(x)[:120] for x in inventory.get('_capture_warnings',[])[:20]]
+    if source_running(inventory) is None:omitted.append('systemd: source running state unknown')
+    if 'public_addresses' not in inventory:omitted.append('Network: source public addresses unknown')
     for prefix in DEPLOY_ROOTS:
         try:base=deploy_inside(root,prefix)
         except Failure:continue
@@ -3320,16 +3414,41 @@ def check_timer_worker(service,call):
     need('loaded' in status and 'failed' not in status and 'success' in status,'DEPLOY_TIMER_SERVICE_FAILED / '+service)
 
 
-def final_health(chosen,report,incomplete,call):
+def restart_sample(item,row,call):
+    if row.get('state')!='success':return None
+    if item['kind']=='container' and item.get('start'):
+        argv=['docker','--host','unix:///var/run/docker.sock','inspect','--format','{{.RestartCount}}',item['name']]
+    elif item['kind'] in ('unit','unit-activate') and row.get('active'):
+        argv=['systemctl','show','--value','-p','NRestarts',Path(item['name']).name]
+    else:return None
+    value=call(argv,capture=True,timeout=20).strip()
+    need(re.fullmatch('[0-9]+',value),'DEPLOY_RESTART_COUNT_UNKNOWN')
+    return value
+
+
+def final_health(chosen,report,incomplete,call,observe=False):
     rows={x['id']:x for x in report['items']}
+    samples={}
+    if observe:
+        for item in chosen:
+            ident=item['id']
+            try:value=restart_sample(item,rows.get(ident,{}),call)
+            except Failure:value='unknown'
+            if value is not None:samples[ident]=value
+        if samples:time.sleep(10)
     for item in chosen:
         row=rows.get(item['id'])
         if not row or row.get('state')!='success':continue
         name=item['name']
         try:
+            if item['id'] in samples:
+                previous=samples[item['id']]
+                need(previous!='unknown','DEPLOY_RESTART_COUNT_UNKNOWN')
+                need(previous==restart_sample(item,row,call),'DEPLOY_RUNTIME_RESTARTING')
+                row['restart_count']=previous
             if item['kind']=='container' and item.get('start'):
                 state=call(['docker','--host','unix:///var/run/docker.sock','inspect','--format','{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}',name],capture=True,timeout=20).strip()
-                need(state in ('running healthy','running none'),'DEPLOY_CONTAINER_HEALTH_FAILED')
+                need(docker_health_line(state)=='ready','DEPLOY_CONTAINER_HEALTH_FAILED')
                 need(row.get('awg_interface')!='not-up','DEPLOY_AWG_INTERFACE_NOT_UP')
                 if row.get('awg_interface')=='unverified':
                     print('WARNING /',name,'DEPLOY_AWG_INTERFACE_UNVERIFIED',flush=True)
@@ -3366,7 +3485,8 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     report['unavailable']=unavailable[:48]
     report['unavailable_count']=len(unavailable)
     data['deployment']=report
-    if call is deploy_command:
+    native_runtime=call is deploy_command
+    if native_runtime:
         def call(argv,**options):return deploy_command(argv,progress=progress,**options)
     control=deploy_control_state(call)
     roots=[deploy_inside(target,x['name']) for x in plan['items'] if x['kind']=='data' and x['state']=='restored']
@@ -3436,7 +3556,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                 print('INCOMPLETE /',item['name'],row['error'],flush=True)
     progress.begin('deploy-verify')
     need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
-    final_health(chosen,report,incomplete,call)
+    final_health(chosen,report,incomplete,call,observe=target==Path('/') and native_runtime)
     matches=existing_content_matches(root,target,plan['items'])
     if matches:
         report['matching_content']=[x['name'] for x in plan['items'] if x['id'] in matches]
@@ -3446,6 +3566,15 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
         report.update(unavailable=unavailable[:48],unavailable_count=len(unavailable))
         print('VERIFY / EXISTING CONTENT MATCH /',len(matches),flush=True)
     if target==Path('/'):
+        if native_runtime:
+            source=inventory.get('public_addresses')
+            try:
+                links=json.loads(call(['ip','-j','-d','address','show'],capture=True,timeout=20))
+                current={str(v):public_addresses(links,v) for v in (4,6)}
+                status='unknown' if not isinstance(source,dict) or not any(current.values()) else ('matched' if source==current else 'review-required')
+            except (Failure,ValueError):status='unknown'
+            report['public_address_comparison']=status
+            print('VERIFY / PUBLIC ADDRESSES /',status,flush=True)
         initial=plan.get('service_health',{}).get('current')
         health=service_comparison(plan['items'],inventory,service_snapshot(call),None if initial is None else set(initial))
         report['service_health']=health
@@ -3465,7 +3594,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
             detail=' / '+x['host_option'] if x.get('host_option') else ''
             print('SKIPPED /',x['kind'],x['name'],x['state']+detail,flush=True)
     for reason in plan['not_migrated']:
-        if reason.startswith(('CLI: ','Timer: ','systemd: ','Files / CLI: ')):print('SKIPPED /',reason,flush=True)
+        if reason.startswith(('Network: ','CLI: ','Timer: ','systemd: ','Files / CLI: ')):print('SKIPPED /',reason,flush=True)
     print('PHASE: ENVIRONMENT SELECTION COMPLETE / TARGET OS PRESERVED',flush=True)
 
 # W4.15: application inventory and logical restore. Target OS stays installed.
@@ -3725,7 +3854,10 @@ def env_custom_units(root,target,inventory,items,completed):
             ident=deploy_item_id('unit',p.name)
             target_unit=deploy_inside(target,'/etc/systemd/system/'+p.name)
             state='restored' if ident in completed and target_unit.is_file() else ('TARGET_EXISTS' if deploy_exists(target_unit) else 'ready')
-            result.append({'id':ident,'kind':'unit','name':p.name,'state':state,'depends':sorted(depends),'enabled':p.name in enabled,'executable':args[0]})
+            running=source_running(inventory)
+            defer=running is not None and p.name not in running and p.name in enabled
+            if defer:omitted.append('systemd: activation deferred (not running at capture) '+p.name)
+            result.append({'id':ident,'kind':'unit','name':p.name,'state':state,'depends':sorted(depends),'enabled':p.name in enabled and not defer,'executable':args[0]})
         except (Failure,OSError,ValueError):omitted.append('systemd: '+p.name)
     return result,omitted
 
@@ -4648,8 +4780,8 @@ def env_container_restore(root,item,inventory,roots,target,call=deploy_command,c
             deadline=time.monotonic()+180
             while True:
                 state=docker('inspect','--format','{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}',container,capture=True,timeout=30).strip()
-                if state in ('running none','running healthy'):break
-                need(state=='running starting' and time.monotonic()<deadline,'DEPLOY_CONTAINER_NOT_RUNNING_OR_HEALTHY');time.sleep(2)
+                if docker_health_line(state)=='ready':break
+                need(docker_health_line(state)=='waiting' and time.monotonic()<deadline,'DEPLOY_CONTAINER_NOT_RUNNING_OR_HEALTHY');time.sleep(2)
         else:need(docker('inspect','--format','{{.State.Status}}',container,capture=True,timeout=30).strip()=='created','DEPLOY_CONTAINER_STATE_VERIFY_FAILED')
         env_network_verify(container,mode,endpoints,docker)
         if adapted and item['start']:
