@@ -14,6 +14,70 @@ import migration as m
 
 
 
+
+class MigrationPresentation(unittest.TestCase):
+    def test_platform_pair_and_legacy_error(self):
+        def host(os_id,version,arch):
+            def cmd(*args):
+                return {('cat','/etc/os-release'):f'ID={os_id}\nVERSION_ID="{version}"\n',
+                        ('uname','-m'):arch+'\n',('uname','-r'):'6.8.0-88-generic\n'}[args]
+            return cmd
+        good=host('ubuntu','24.04','x86_64')
+        for side in ('source','destination'):
+            bad=host('debian','12','aarch64')
+            pair=m.platform_pair(bad if side=='source' else good,bad if side=='destination' else good)
+            self.assertEqual([k for k,v in pair.items() if not v['compatible']],[side])
+            self.assertEqual(pair[side]['version'],'12')
+            with self.assertRaisesRegex(ValueError,'Ubuntu 24.04'):m.inventory(bad)
+            result,actions=m.view_result(dict(phase='inventory'),dict(error='MIGRATION_PLATFORM'),dict(hosts=pair),False,False)
+            self.assertEqual((result,actions),('failed',['check','cancel']))
+        self.assertNotIn('resume',m.view_result(dict(phase='inventory'),dict(error=m.PLATFORM_ERROR),{},False,False)[1])
+
+    def test_status_survives_reload(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(m,'ROOT',Path(tmp)):
+            job=Path(tmp)/('f'*32);job.mkdir()
+            (m.ROOT/'current.json').write_text(json.dumps(dict(id=job.name,phase='inventory')))
+            (m.ROOT/'api.json').write_text(json.dumps(dict(error=m.PLATFORM_ERROR,running=False,started=10,ended=13)))
+            with patch.object(m.time,'time',return_value=10):m.view_step(job,'x','inventory')
+            with patch.object(m.time,'time',return_value=13):m.view_step(job,'x',outcome='failed')
+            for _ in range(2):
+                status=m.api_status()
+                self.assertEqual(status['outcome'],'failed')
+                self.assertFalse(status['active'])
+                self.assertEqual(status['steps'],[dict(phase='inventory',seconds=3,status='failed')])
+                self.assertEqual(status['actions'],['check','cancel'])
+            with self.assertRaisesRegex(ValueError,'STALE'):m.api_queue(dict(id=job.name),'resume')
+
+    def test_lifecycle_and_partial(self):
+        def result(phase,task=None,view=None,active=False):
+            return m.view_result(dict(phase=phase,source_live=True),task or {},view or {},active,False)
+        self.assertEqual(result(None)[0],'idle')
+        self.assertEqual(result(None,dict(op='check',connected=True))[0],'connected')
+        self.assertEqual(result('initial',active=True),('running',[]))
+        self.assertEqual(result('initial',dict(error='MIGRATION_INTERRUPTED'))[0],'paused')
+        self.assertEqual(result('ready'),('ready',['start','cancel']))
+        self.assertEqual(result('cancelled')[0],'cancelled')
+        self.assertEqual(result('done')[0],'partial')
+        self.assertEqual(result('done',view=dict(accepted=True,reportReady=True))[0],'success')
+        self.assertEqual(result('done',dict(cleanup='MIGRATION_CLEANUP_FAILED'))[0],'partial')
+        self.assertEqual(result('publish',dict(error='worker'))[0],'partial')
+        self.assertNotIn('start',result('inventory')[1])
+
+    def test_stats_and_inventory_projection(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(m,'ROOT',Path(tmp)):
+            folder=Path(tmp)
+            self.assertEqual(m.api_transfer([sys.executable,'-c','print("Total transferred file size: 2,048\\nTotal bytes received: 801")'],folder,2048).returncode,0)
+            view=m.api_read(folder/'presentation.json')
+            self.assertEqual((view['transferred'],view['received']),(2048,801))
+            data=dict(apps=['postgresql.service'],routes='default',rules='lookup',software={'rows':[dict(name='PostgreSQL',kind='application')]},definitions='PRIVATE',users='secret')
+            def probe(*args):return 'MemTotal: 1024 kB\nSwapTotal: 0 kB' if 'meminfo' in args[-1] else ''
+            with patch.object(m,'call',probe):
+                hosts=m.api_hosts(data,data,probe,folder,dict(source={},destination={}))
+            self.assertEqual(hosts['source']['memory']['MemTotal'],1048576)
+            self.assertIn('PostgreSQL',hosts['source']['databases'])
+            self.assertNotIn('PRIVATE',str(hosts))
+            self.assertNotIn('secret',str(hosts))
+
 class MigrationAPI(unittest.TestCase):
     def test_access(self):
         import management as auth

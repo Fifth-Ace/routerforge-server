@@ -43,11 +43,122 @@ def call(*args):
     return subprocess.check_output(args, text=True)
 
 
-def inventory(cmd):
+
+PLATFORM_ERROR='Ubuntu 24.04 x86_64 required'
+SUPPORTED={'os':'ubuntu','version':'24.04','arch':'x86_64'}
+
+
+def platform_info(cmd):
     from backup import recovery_os
-    release = recovery_os(cmd('cat','/etc/os-release'))
-    require((release['ID'],release['VERSION_ID'],cmd('uname','-m').strip()) ==
-            ('ubuntu','24.04','x86_64'), 'Ubuntu 24.04 x86_64 required')
+    try:release=recovery_os(cmd('cat','/etc/os-release'))
+    except ValueError:release={}
+    def field(value):
+        return value if re.fullmatch(r'[A-Za-z0-9._+-]{1,100}',value) else None
+    data=dict(os=field(release.get('ID','')),version=field(release.get('VERSION_ID','')),
+              arch=field(cmd('uname','-m').strip()),kernel=field(cmd('uname','-r').strip()))
+    data['compatible']=all(data[k]==v for k,v in SUPPORTED.items())
+    return data
+
+
+def platform_pair(remote,local):
+    return {'source':platform_info(remote),'destination':platform_info(local)}
+
+
+def api_hosts(src,dst,remote,stage,platforms):
+    import shutil
+    def names(values):
+        return sorted({v for v in values if isinstance(v,str) and re.fullmatch(r'[\w@. +:/-]{1,96}',v,re.ASCII)})[:60]
+    result={}
+    for side,data,cmd in [('source',src,remote),('destination',dst,call)]:
+        def optional(script):
+            try:return cmd('sh','-c',script).splitlines()
+            except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):return None
+        mem=optional('cat /proc/meminfo')
+        sizes={k:int(n)*1024 for k,n in re.findall(r'(?m)^(MemTotal|MemAvailable|SwapTotal|SwapFree):\s+(\d+)','\n'.join(mem or []))}
+        users=optional('find /home/*/.config/systemd/user /root/.config/systemd/user /etc/systemd/user -name "*.service" -printf "%f\\n" 2>/dev/null || true')
+        interfaces=optional('ls -1 /sys/class/net')
+        containers=optional('docker ps -a --format "{{.Names}}"') if 'docker_store' in data else None
+        software=data.get('software',{}).get('rows',[])
+        apps=names(row.get('name') for row in software if row.get('kind')=='application')
+        services=names(data.get('apps',[]))
+        dbs=names(x for x in apps+services+(containers or []) if re.search('postgres|mariadb|mysql|redis|mongo|clickhouse',x,re.I))
+        result[side]=dict(platforms[side],ipv4=data.get('public_ipv4',[])[:12],ipv6=data.get('public_ipv6',[])[:12],
+            memory=sizes,applications=apps,services=services,serviceCount=len(data['apps']),
+            userUnits=names(users) if users is not None else None,databases=dbs,
+            containers=names(containers) if containers is not None else None,
+            volumes=names(data['docker_store']['volumes']) if 'docker_store' in data else None,
+            interfaces=names(interfaces) if interfaces is not None else None,
+            ufw=('Status: active' in data['ufw']) if data.get('ufw') else None,
+            routeCount=len(data['routes'].splitlines()),ruleCount=len(data['rules'].splitlines()))
+    result['destination']['free']=shutil.disk_usage(stage).free
+    return result
+
+
+def view_update(job,**fields):
+    import backup
+    path=job/'presentation.json'
+    data=api_read(path)
+    data.update(fields)
+    backup.atomic_json(path,data)
+
+
+def view_step(job,run,phase=None,outcome=None):
+    """Persist measured intervals, excluding the wait for user input."""
+    data=api_read(job/'presentation.json')
+    steps=data.get('steps',[])
+    now=time.time()
+    if steps and 'ended' not in steps[-1]:
+        last=steps[-1]
+        if last['run']!=run:
+            last.update(status='paused',ended=None)
+        else:
+            status=outcome or ('failed' if phase=='recovering' else 'cancelled' if phase=='cancelled' else 'success')
+            last.update(status=status,ended=now)
+            if status=='failed':data['failedStep']=last['phase']
+    if phase and phase not in ('done','cancelled','returned','retry'):
+        if not steps or steps[-1]['run']!=run:data.pop('failedStep',None)
+        steps.append(dict(run=run,phase=phase,started=now,status='running'))
+    data['steps']=steps[-100:]
+    view_update(job,**data)
+
+
+def view_result(state,task,view,active,reboot):
+    phase=state.get('phase')
+    error=task.get('error')
+    actions=api_actions(state)
+    hosts=view.get('hosts') or task.get('hosts') or {}
+    incompatible=error in (PLATFORM_ERROR,'MIGRATION_PLATFORM') or any(h.get('compatible') is False for h in hosts.values())
+    if active:return 'running',[]
+    if incompatible and phase in ('inventory',None,'cancelled'):
+        return 'failed',['check']+(['cancel'] if phase=='inventory' else [])
+    if error=='MIGRATION_INTERRUPTED' or (reboot and error in (None,'MIGRATION_NOT_READY')):return 'paused',actions
+    if error or task.get('cleanup'):
+        partial=bool(task.get('cleanup') or state.get('published') or phase in ('done','start','resume-source','publish','recovering','retry','returned'))
+        return ('partial' if partial else 'failed'),actions
+    if task.get('op')=='check' and task.get('connected'):return 'connected',actions
+    if phase=='cancelled':return 'cancelled',actions
+    if phase=='ready':return 'ready',actions
+    if phase=='returned':return 'returned',actions
+    if phase=='done':
+        return ('success' if view.get('accepted') and state.get('source_live') and view.get('reportReady') else 'partial'),actions
+    return ('paused' if phase else 'idle'),actions
+
+
+def view_timing(view,active):
+    now=time.time()
+    rows=[]
+    for step in view.get('steps',[]):
+        status=step['status']
+        end=step.get('ended')
+        if status=='running':
+            if active:end=now
+            else:status='paused'
+        rows.append(dict(phase=step['phase'],status=status,seconds=round(max(0,end-step['started']),1) if end else None))
+    return rows
+
+
+def inventory(cmd,platform=None):
+    require((platform or platform_info(cmd))['compatible'],PLATFORM_ERROR)
     return {key: cmd(*args.split()) for key,args in {
         'machine':'cat /etc/machine-id', 'kernel':'uname -r', 'packages':'dpkg-query -W',
         'users':'getent passwd', 'groups':'getent group', 'rules':'ip rule',
@@ -869,8 +980,8 @@ def check_bindings(src,dst,remote,job,paths):
     require(not conflicts,'IPv4 binding conflict: '+'; '.join(conflicts[:8])+' / '+str(report))
 
 
-def inspect_host(cmd):
-    data = inventory(cmd)
+def inspect_host(cmd,platform=None):
+    data = inventory(cmd,platform)
     data['public_ipv4'] = ipv4_addresses(cmd)
     data['public_ipv6'] = public_addresses(json.loads(cmd('ip','-j','-d','-6','address','show','scope','global')),6)
     data['awg_tools'] = awg_tools(cmd)
@@ -1315,6 +1426,7 @@ def resources(stage,paths):
 
 def verify_sqlite(stage,paths):
     import sqlite3
+    verified=0
     for name in paths:
         if name.startswith(('/var/lib/docker','/var/lib/containerd')):
             continue
@@ -1332,6 +1444,8 @@ def verify_sqlite(stage,paths):
                 require(db.execute('PRAGMA quick_check(1)').fetchone()==('ok',),'SQLite integrity: '+str(path))
             finally:
                 db.close()
+            verified+=1
+    return verified
 
 
 def resume_timer(ident,enable):
@@ -1961,6 +2075,7 @@ def sync(ssh,peer,stage,paths,final,repair=False):
     if final:
         args.append('--checksum')
     args.extend(['--timeout=120','--stats','--human-readable','--outbuf=L'])
+    pending=None
     if not final and repair!='missing':
         import shutil
         def estimate():
@@ -1975,7 +2090,9 @@ def sync(ssh,peer,stage,paths,final,repair=False):
     def transfer():
         argv=[*args,peer+':/',str(stage)+'/']
         if '-F' in ssh and '/dev/null' in ssh:
-            result=api_transfer([arg for arg in argv if arg!='--human-readable'])
+            job=stage.parent
+            if not repair and not final and pending is not None:view_update(job,planned=pending)
+            result=api_transfer([arg for arg in argv if arg!='--human-readable'],job,pending)
         else:
             result=subprocess.run(argv)
         if final or result.returncode!=24:
@@ -2143,6 +2260,7 @@ def api_read(path):
 def api_actions(state):
     phase=state.get('phase')
     if phase in (None,'cancelled'):return ['check','prepare']
+    if phase=='inventory':return ['check','resume','cancel']
     if phase=='done':return ['return','source','retry','cancel']
     if phase=='returned':return ['retry','cancel']
     if phase=='ready':return ['start','cancel']
@@ -2177,16 +2295,27 @@ def api_status():
                     fields=line.split()
                     if len(fields)==2 and fields[1] in API_PHASES:log.append(line[:100])
     if task.get('error'):log.append(task['error'])
+    view=api_read(ROOT/ident/'presentation.json') if ident else {}
+    reboot=bool(ident and (ROOT/ident/'reboot').exists())
+    if task.get('op')=='check' and task.get('hosts'):view['hosts']=task['hosts']
+    if task.get('op')=='check' and phase=='cancelled':view={'hosts':task.get('hosts',{})}
+    if task.get('op')=='check' and phase in (None,'cancelled'):log=[task['error']] if task.get('error') else []
+    outcome,actions=view_result(state,task,view,active,reboot)
+    rows=view_timing(view,active)
+    view.pop('steps',None)
+    view.pop('run',None)
     cancellable=active and task.get('running') and phase in ('inventory','initial') and task.get('op') in ('prepare','resume')
-    return dict(id=ident,phase=phase or 'idle',active=active,actions=(['stop'] if cancellable else []) if active else api_actions(state),
+    return dict(id=ident,phase=phase or 'idle',active=active,actions=['stop'] if cancellable else actions,
+                outcome=outcome,supported=SUPPORTED,summary=view,steps=rows,
+                workSeconds=round(sum(x['seconds'] or 0 for x in rows),1),
                 host=state.get('host',''),user=state.get('user','root'),port=state.get('port',22),
                 source=state.get('api_source',''),mode=state.get('api_mode','ssh'),
-                sourceState='restored' if state.get('source_live') or state.get('source_recovered') else
-                    ('stopped' if state.get('fenced') else 'unknown'),
-                destinationState='verified' if phase=='done' else ('stopped' if phase=='returned' else 'unverified'),
-                reboot=bool(ident and (ROOT/ident/'reboot').exists()),log=log[-60:],
+                sourceState='stopped' if state.get('sourceStopped') and state.get('fenced') else
+                    'stopping' if state.get('fenced') else 'restored' if state.get('source_live') or state.get('source_recovered') else 'unknown',
+                destinationState='verified' if phase=='done' and view.get('accepted') else ('stopped' if phase=='returned' else 'unverified'),
+                reboot=reboot,log=log[-60:],
                 elapsed=max(0,int(task.get('ended',time.time())-task.get('started',time.time()))),
-                task=task,transfer=api_read(ROOT/'progress.json') if task else {})
+                task=task,transfer=api_read(ROOT/'progress.json') if active and task else {})
 
 
 def api_issue():
@@ -2419,7 +2548,11 @@ def release_lease(child):
 def api_queue(req,op):
     import backup,shutil
     state=api_read(ROOT/'current.json')
-    require(op in api_actions(state) and req.get('id')==state.get('id'),'MIGRATION_STALE')
+    old=api_read(ROOT/'api.json')
+    view=api_read(ROOT/state['id']/'presentation.json') if state.get('id') else {}
+    if old.get('op')=='check' and old.get('hosts'):view['hosts']=old['hosts']
+    _,available=view_result(state,old,view,False,False)
+    require(op in available and req.get('id')==state.get('id'),'MIGRATION_STALE')
     host=req.get('host','')
     port=req.get('port',22)
     user=req.get('user','root')
@@ -2432,9 +2565,10 @@ def api_queue(req,op):
                 and user=='root' and re.fullmatch('[a-zA-Z0-9_-]{1,128}',source),'MIGRATION_TICKET')
     else:
         require(not source and not req.get('lease') and not req.get('hostKey'),'MIGRATION_TICKET')
-    if op not in ('prepare','check'):
+    if op not in ('prepare','check') or op=='check' and state.get('phase')=='inventory':
         require(host==state['host'] and user==state.get('user','root') and source==state.get('api_source','') and
                 (ticket or port==state['port']),'MIGRATION_SOURCE_CHANGED')
+    started=time.time()
     run=uuid.uuid4().hex
     folder=backup.private_dir(API_RUN/run)
     try:
@@ -2458,11 +2592,11 @@ def api_queue(req,op):
             try:transport_probe(ssh,peer)
             except ValueError as exc:
                 now=time.time()
-                backup.atomic_json(ROOT/'api.json',dict(run=run,op=op,started=now,ended=now,running=False,error=str(exc)))
+                backup.atomic_json(ROOT/'api.json',dict(run=run,op=op,started=started,ended=now,running=False,error=str(exc),host=host,mode=spec['mode'],source=source,port=port,user=user))
                 backup.atomic_json(ROOT/'progress.json',{})
                 raise
         backup.atomic_json(folder/'request.json',spec)
-        task=dict(run=run,op=op,started=time.time(),running=True)
+        task=dict(run=run,op=op,started=started,running=True,host=host,mode=spec['mode'],source=source,port=port,user=user)
         backup.atomic_json(ROOT/'api.json',task)
         backup.atomic_json(ROOT/'progress.json',{})
         call('systemd-run','--collect','--quiet','--unit=rfs-mig-'+run,'--property=Type=exec',
@@ -2481,7 +2615,7 @@ def api_rpc(req):
     backup.private_dir(ROOT)
     backup.private_dir(API_RUN)
     op=req['action'].removeprefix('migration-')
-    if op=='capabilities':return dict(scopedTransport=True,version=1,ssh=True,token=True,deferred=False,requiresRoot=True)
+    if op=='capabilities':return dict(lifecycle=1,scopedTransport=True,version=1,ssh=True,token=True,deferred=False,requiresRoot=True)
     if op in ('status','log'):return api_status()
     if op=='grant':return api_grant(req['public'],req.get('destination'))
     if op=='revoke':
@@ -2546,6 +2680,8 @@ def api_run(run):
         if op=='check':
             transport_probe(ssh,peer)
             task['connected']=True
+            task['hosts']=platform_pair(lambda *args:call(*ssh,peer,shlex.join(args)),call)
+            if not all(h['compatible'] for h in task['hosts'].values()):task['error']='MIGRATION_PLATFORM'
         else:
             main('en',choice=API_ACTIONS[op],api=spec)
             state=api_read(ROOT/'current.json')
@@ -2573,6 +2709,10 @@ def api_run(run):
             except subprocess.SubprocessError:pass
         (ROOT/('ask-'+run)).unlink(missing_ok=True)
         shutil.rmtree(folder,ignore_errors=True)
+        state=api_read(ROOT/'current.json')
+        if state.get('apiRun')==run:
+            result='paused' if (ROOT/state['id']/'reboot').exists() and task.get('error')=='MIGRATION_NOT_READY' else 'failed' if task.get('error') else 'success'
+            view_step(ROOT/state['id'],run,outcome=result)
         task.update(running=False,ended=time.time())
         backup.atomic_json(ROOT/'api.json',task)
 
@@ -2583,13 +2723,27 @@ def api_progress(line):
     return dict(bytes=int(match[1].replace(',','')),percent=int(match[2]),speed=match[3])
 
 
-def api_transfer(argv):
+def api_transfer(argv,job,pending):
     import backup
+    path=ROOT/'progress.json'
+    data=api_read(job/'presentation.json')
+    latest={}
+    total={}
+    backup.atomic_json(path,{'total':pending})
     with subprocess.Popen(argv,stdout=subprocess.PIPE,text=True,errors='replace',env={**os.environ,'LC_ALL':'C'}) as proc:
         for line in proc.stdout:
             progress=api_progress(line)
-            if progress:backup.atomic_json(ROOT/'progress.json',progress)
-        return subprocess.CompletedProcess(argv,proc.wait())
+            if progress:
+                latest=dict(progress,total=pending)
+                backup.atomic_json(path,latest)
+            match=re.match(r'(Total bytes received|Total transferred file size): ([0-9,]+)',line)
+            if match:total[match[1]]=int(match[2].replace(',',''))
+        code=proc.wait()
+        if 'Total bytes received' in total:
+            view_update(job,received=data.get('received',0)+total['Total bytes received'],
+                        transferred=data.get('transferred',0)+total.get('Total transferred file size',0))
+        backup.atomic_json(path,{})
+        return subprocess.CompletedProcess(argv,code)
 
 def main(lang,automatic=None,choice=None,api=None):
     import backup
@@ -2668,7 +2822,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 s = new_attempt(s,uuid.uuid4().hex)
         require(s and s['phase']!='cancelled','No operation')
         if api:
-            s.update(api_mode=api['mode'],api_source=api['source'],user=api['user'],port=api['port'])
+            s.update(api_mode=api['mode'],api_source=api['source'],user=api['user'],port=api['port'],apiRun=api['run'])
         if not automatic:
             s['resume_count']=0
         job = backup.private_dir(root / s['id'])
@@ -2683,6 +2837,9 @@ def main(lang,automatic=None,choice=None,api=None):
         def phase(value):
             if value!=s.get('phase'):
                 s['resume_count']=0
+            if api:
+                event=None if value=='ready' and s['phase']=='prepare' else value
+                view_step(job,api['run'],event)
             s['phase'] = value
             backup.atomic_json(state,s)
             labels = {
@@ -2731,9 +2888,14 @@ def main(lang,automatic=None,choice=None,api=None):
         remote.create_container = lambda name,body:remote_create(ssh,peer,name,body)
         if s['phase']=='inventory':
             import shutil
+            if api:
+                platforms=platform_pair(remote,call)
+                view_update(job,hosts=platforms)
+                require(all(h['compatible'] for h in platforms.values()),'MIGRATION_PLATFORM')
             if not shutil.which('rsync'):
                 backup.env_apt_apply(['rsync'])
-            src,dst = inspect_host(remote),inspect_host(call)
+            if api:src,dst=inspect_host(remote,platforms['source']),inspect_host(call,platforms['destination'])
+            else:src,dst=inspect_host(remote),inspect_host(call)
             if s.get('previous'):
                 require(src['machine']==s['machine'],'Repeat source changed')
                 prior = json.loads((root/s['previous']/'target.json').read_text())
@@ -2750,6 +2912,7 @@ def main(lang,automatic=None,choice=None,api=None):
             remote('sh','-c','command -v rsync >/dev/null || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get --no-remove -y install rsync)')
             dst['software'] = software_inventory.scan()
             src['software'] = remote_inventory(ssh,peer)
+            if api:view_update(job,hosts=api_hosts(src,dst,remote,stage,platforms))
             # Persist dependency paths without credentials, command arguments or repository URLs.
             for host_data in (src,dst):
                 host_data['definitions'] = '\n'.join(re.findall(
@@ -2865,6 +3028,9 @@ def main(lang,automatic=None,choice=None,api=None):
                 if not automatic and prompt('Перезагрузить цель и затем продолжить миграцию?','Reboot target, then resume migration?','REBOOT')=='REBOOT':
                     call('systemctl','reboot')
                 return
+            if api:
+                import shutil
+                view_update(job,free=shutil.disk_usage(stage).free,prepared=True)
             phase('ready')
             if api and api['op'] in ('prepare','resume'):return
         if s['phase'] in ('ready','retry'):
@@ -2901,7 +3067,7 @@ def main(lang,automatic=None,choice=None,api=None):
             if prompt('Остановить прикладные службы на источнике?','Stop application services on source?','STOP')!='STOP':
                 return
             resume_timer(s['id'],True)
-            s.update(fenced=True,source_live=False)
+            s.update(fenced=True,source_live=False,sourceStopped=False)
             phase('final')
         try:
             if s['phase'] in ('final','publish','start'):
@@ -2915,6 +3081,9 @@ def main(lang,automatic=None,choice=None,api=None):
                         backup.atomic_json(state,s)
                     stop_containers(remote)
                 control(remote,units,True,s['id'])
+                if api:
+                    s['sourceStopped']=True
+                    backup.atomic_json(state,s)
                 loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
                 control(call,loaded,True,s['id'])
                 sync(ssh,peer,stage,s['paths'],True)
@@ -2926,7 +3095,8 @@ def main(lang,automatic=None,choice=None,api=None):
                 # Resume an in-flight cutover created by older releases.
                 resume_source(s,src,remote,phase,s['phase'])
             if s['phase']=='publish':
-                verify_sqlite(stage,s['paths'])
+                sqlite_count=verify_sqlite(stage,s['paths'])
+                if api:view_update(job,sqlite=sqlite_count)
                 dispatch(s)
                 s['published']=True
                 s.setdefault('enabled',[])
@@ -2971,6 +3141,15 @@ def main(lang,automatic=None,choice=None,api=None):
                     require(call('sh','-c',"sshd -T | sed -n 's/^port //p'")==dst['ssh_ports'],'SSH ports changed')
                 if schedules:
                     control(call,schedules,False,s['id'])
+                if api:
+                    checked='runtime' in src
+                    restored_apps=sorted({row['name'] for row in src.get('software',{}).get('rows',[])
+                        if row.get('kind')=='application' and re.fullmatch(r'[\w@. +:/-]{1,96}',row.get('name',''),re.ASCII)
+                        and any(service.get('name') in units for service in row.get('services',[]))})
+                    view_update(job,accepted=checked,restoredApps=restored_apps[:60],restored=sorted(units)[:100],restoredCount=len(units),
+                                endpoints=len(src.get('runtime',{}).get('ports',[])) if checked else None,
+                                dockerChecked='docker_store' in src,sshChecked=bool(dst.get('verified_ssh')),
+                                reportReady=False)
                 phase('done')
         except Exception as error:
             if s['phase'] in ('final','resume-source','publish','start'):
@@ -3000,6 +3179,7 @@ def main(lang,automatic=None,choice=None,api=None):
             'rules':'ip rule','ufw':'if command -v ufw >/dev/null; then LC_ALL=C ufw status verbose; fi',
             'nat':'if command -v iptables-save >/dev/null; then iptables-save -t nat; fi'}.items()})
         (job/'report.txt').write_text(report)
+        if api:view_update(job,reviewCount=len(references),reportReady=True)
         print(report)
 
 
