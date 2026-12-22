@@ -97,10 +97,204 @@ def docker_store(cmd):
         'volumes':'volume ls -q','networks':'network ls --format {{.Name}}'}.items()}
 
 
+def docker_inventory(cmd):
+    for delay in (0,1,2):
+        time.sleep(delay)
+        ids = cmd('docker','ps','-aq','--no-trunc').split()
+        if not ids:
+            return []
+        require(all(re.fullmatch('[a-f0-9]{64}',i) for i in ids),'Container ID')
+        try:
+            rows = json.loads(cmd('docker','inspect','--type=container',*ids))
+        except (RuntimeError,subprocess.CalledProcessError):
+            if delay==2:
+                raise
+            continue
+        if {r['Id'] for r in rows}==set(ids):
+            return rows
+    raise ValueError('Docker inventory changed')
+
+
+def freeze_docker(src,job,cmd):
+    import backup
+    rows = docker_inventory(cmd)
+    store = docker_store(cmd)
+    require(set(store['containers'])=={r['Id'] for r in rows},'Docker inventory changed')
+    # Inspect includes credentials. Keep recipes separate from reports, root-only.
+    backup.atomic_json(job/'docker-private.json',rows)
+    src['docker_store'] = store
+    src['docker'] = [r['Id'] for r in rows if r['State']['Running']]
+    src['docker_recipes'] = True
+
+
+def compose_role(row):
+    labels = row['Config'].get('Labels') or {}
+    fields = tuple(labels.get('com.docker.compose.'+key) for key in ('project','service','container-number'))
+    return fields if all(fields) else None
+
+
+def docker_signature(row):
+    cfg,host = row['Config'],row['HostConfig']
+    mounts = sorted((m['Type'],m.get('Name') or m.get('Source'),m['Destination'],m.get('RW'))
+                    for m in row.get('Mounts',[]))
+    return (row['Image'],compose_role(row),cfg.get('Entrypoint'),cfg.get('Cmd'),
+            sorted(cfg.get('Env') or []),cfg.get('User'),cfg.get('WorkingDir'),mounts,
+            host.get('NetworkMode'),host.get('PortBindings') or {},host.get('RestartPolicy'),
+            host.get('Privileged',False),sorted(host.get('CapAdd') or []),cfg.get('Healthcheck'))
+
+
+def docker_body(row):
+    import copy
+    body = copy.deepcopy(row['Config'])
+    host = body['HostConfig'] = copy.deepcopy(row['HostConfig'])
+    if body.get('Hostname')==row['Id'][:12]:
+        body.pop('Hostname')
+    body['Image'] = row['Image']
+    # Preserve anonymous volumes as well as explicitly named mounts.
+    volumes = {m['Destination']:m for m in row.get('Mounts',[]) if m['Type']=='volume'}
+    for mount in host.get('Mounts') or []:
+        if mount.get('Target') in volumes:
+            mount['Source'] = volumes.pop(mount['Target'])['Name']
+    for bind in host.get('Binds') or []:
+        parts = bind.split(':')
+        if len(parts)>1:
+            volumes.pop(parts[1],None)
+    for path,mount in volumes.items():
+        host['Binds'] = (host.get('Binds') or [])+[mount['Name']+':'+path+(':rw' if mount['RW'] else ':ro')]
+    endpoints = {}
+    for name,net in (row['NetworkSettings'].get('Networks') or {}).items():
+        if name not in ('host','bridge','none'):
+            endpoints[name] = {k:net[k] for k in ('Aliases','IPAMConfig','Links','DriverOpts') if net.get(k)}
+    if endpoints:
+        body['NetworkingConfig'] = {'EndpointsConfig':endpoints}
+    return body
+
+
+def create_container(cmd,row):
+    import backup
+    name = row['Name'].lstrip('/')
+    body = docker_body(row)
+    for mount in row.get('Mounts',[]):
+        if mount['Type']=='volume':
+            cmd('docker','volume','inspect','--format','{{.Name}}',mount['Name'])
+        elif mount['Type']=='bind':
+            cmd('test','-e',mount['Source'])
+    if cmd is call:
+        try:
+            return backup.env_docker_create(name,body)
+        except backup.Failure:
+            raise ValueError('Docker create failed: '+name) from None
+    return cmd.create_container(name,body)
+
+
+def remote_create(ssh,peer,name,body):
+    # Reuse the Recovery Engine client over SSH stdin. Never put env in argv.
+    import backup,inspect
+    code = ('import json,sys,socket,re,urllib.parse\nclass Failure(Exception): pass\n'
+            'DEPLOY_NAME=re.compile('+repr(backup.DEPLOY_NAME.pattern)+')\n'
+            'ENV_CONTAINER_ID=re.compile('+repr(backup.ENV_CONTAINER_ID.pattern)+')\n'
+            +inspect.getsource(backup.need)+inspect.getsource(backup.env_docker_create)
+            +'\nprint(env_docker_create(*json.load(sys.stdin)))')
+    return subprocess.check_output([*ssh,peer,shlex.join(['python3','-I','-c',code])],
+                                   input=json.dumps([name,body]),text=True).strip()
+
+
+def legacy_docker(src,job,live):
+    # Old operations stored only IDs. Recover identity from the cold copy,
+    # then Software Inventory if ExecStop already removed the old container.
+    by_id = {r['Id']:r for r in live}
+    running = set(src['docker'])
+    items = {c['name']:c for app in src.get('software',{}).get('rows',[]) for c in app.get('containers',[])}
+    result = []
+    used = set()
+    for ident in sorted(set(src.get('docker_store',{}).get('containers',[]))|running):
+        require(re.fullmatch('[a-f0-9]{64}',ident),'Container ID')
+        row = by_id.get(ident)
+        if not row:
+            root = (src.get('mounts') or ['/var/lib/docker'])[0]
+            path = job/'stage'/root.lstrip('/')/'containers'/ident/'config.v2.json'
+            candidates = []
+            if path.is_file() and path.resolve().is_relative_to((job/'stage').resolve()):
+                old = json.loads(path.read_text())
+                candidates = [r for r in live if r['Name']==old['Name'] and r['Image']==old['Image']]
+            elif items:
+                for r in live:
+                    item = items.get(r['Name'].lstrip('/'))
+                    if (item and item['image']==r['Config']['Image'] and
+                            (item['state']=='running')==(ident in running) and r['Id'] not in used
+                            and r['Id'] not in src.get('docker_store',{}).get('containers',[])):
+                        candidates.append(r)
+            require(len(candidates)==1,'Cannot identify legacy Docker container '+ident[:12])
+            row = candidates[0]
+        require(row['Id'] not in used,'Ambiguous legacy Docker identity')
+        used.add(row['Id'])
+        result.append(dict(row,State={'Running':ident in running}))
+    return result
+
+
+def reconcile_docker(cmd,src,job,apply=True):
+    # Discover again after controllers and after every lifecycle change.
+    # Health polling follows the logical service even if it is replaced.
+    deadline = time.monotonic()+120
+    while True:
+        live = docker_inventory(cmd)
+        waiting = reconcile_inventory(cmd,src,job,apply,live)
+        if not waiting:
+            return
+        require(time.monotonic()<deadline,'Docker not ready: '+', '.join(waiting))
+        time.sleep(3)
+        apply = False
+
+
+def reconcile_inventory(cmd,src,job,apply,live):
+    if src.get('docker_recipes'):
+        expected = json.loads((job/'docker-private.json').read_text())
+        require({r['Id'] for r in expected}==set(src['docker_store']['containers']),'Docker snapshot mismatch')
+    else:
+        expected = legacy_docker(src,job,live)
+    errors,used,waiting = [],set(),[]
+    for old in sorted(expected,key=lambda r:r['State']['Running']):
+        name = old['Name'].lstrip('/')
+        try:
+            matches = [r for r in live if r['Name']==old['Name']]
+            if not matches and compose_role(old):
+                matches = [r for r in live if compose_role(r)==compose_role(old)]
+            require(len(matches)<=1,'ambiguous service')
+            if matches:
+                row = matches[0]
+                require(docker_signature(row)==docker_signature(old),'configuration or image differs')
+                ident,active = row['Id'],row['State']['Running']
+            else:
+                require(apply,'missing')
+                ident,active = create_container(cmd,old),False
+            require(ident not in used and re.fullmatch('[a-f0-9]{64}',ident),'ambiguous identity')
+            used.add(ident)
+            wanted = old['State']['Running']
+            if active!=wanted:
+                require(apply,'unexpected running state')
+                cmd('docker','start' if wanted else 'stop',ident)
+                waiting.append(name)
+            elif not matches:
+                waiting.append(name)
+            elif wanted:
+                state = row['State']
+                health = (state.get('Health') or {}).get('Status')
+                if health=='starting' or state.get('Restarting'):
+                    waiting.append(name)
+                else:
+                    require(not state.get('Paused') and health in (None,'healthy'),'not healthy')
+        except (ValueError,RuntimeError,subprocess.CalledProcessError,OSError) as exc:
+            errors.append(name+': '+(str(exc) if isinstance(exc,ValueError) else 'Docker operation failed'))
+    require(not errors,'Docker: '+'; '.join(errors))
+    return waiting
+
+
 def verify_store(src):
     if 'docker_store' in src:
         actual = docker_store(call)
         for key,expected in src['docker_store'].items():
+            if key=='containers':  # verified by role and configuration after startup
+                continue
             missing = set(expected)-set(actual[key])
             require(not missing,'Docker '+key+' missing: '+', '.join(sorted(missing)))
 
@@ -349,9 +543,10 @@ def firewall_snapshot(cmd):
     return result
 
 
-def live_ports(cmd,family):
+def live_ports(cmd,family,autobound=False):
     entries = []
-    for line in cmd('ss','-H','-'+str(family),'-lntup').splitlines():
+    filters = ['autobound'] if autobound else []
+    for line in cmd('ss','-H','-'+str(family),'-lntup',*filters).splitlines():
         fields = line.split()
         if len(fields)<5 or fields[0] not in ('tcp','udp'):
             continue
@@ -378,7 +573,7 @@ def runtime_snapshot(cmd,src):
     links = json.loads(cmd('ip','-j','-d','link','show'))
     vpn = sorted(name for name,kind,_,_ in network_links(links) if name and (
         kind in ('tun','tap','wireguard','amneziawg') or re.fullmatch(r'(?:awg|tun|tap|wg)\d+',name)))
-    result = dict(vpn=vpn,ports=[],tables=[],firewall=firewall_snapshot(cmd))
+    result = dict(vpn=vpn,ports=[],tables=[],firewall=firewall_snapshot(cmd),fixed_bindings=True)
     for family in (4,6):
         flag = '-'+str(family)
         routes = cmd('ip',flag,'route','show','table','all')
@@ -388,7 +583,11 @@ def runtime_snapshot(cmd,src):
             table = re.search(r'\btable ([\w.-]+)',line)
             if dev and dev[1] in vpn and table and table[1] not in ('local','default','main','255','254','253'):
                 result['tables'].append([family,table[1],dev[1],bool(re.search(r'\blookup '+re.escape(table[1])+r'\b',rules))])
+        # INET_DIAG_BC_AUTO checks SOCK_BINDPORT_LOCK, not a high-port cutoff.
+        automatic = live_ports(cmd,family,True)
         for proto,address,port,owners in live_ports(cmd,family):
+            if proto=='udp' and owners and (proto,address,port,owners) in automatic:
+                continue
             if any(x in ('sshd','sshd-session','systemd','systemd-resolve','systemd-network','chronyd') for x in owners):
                 continue
             if address not in ('*','0.0.0.0','::',*src.get('public_ipv4',[]),*src.get('public_ipv6',[])):
@@ -527,12 +726,32 @@ def runtime_errors(src,dst,cmd=None):
         if policy and not re.search(r'\blookup '+re.escape(table)+r'\b',rules):
             errors.append('policy '+table)
     endpoints = {f:live_ports(cmd,f) for f in (4,6)}
+    if expected.get('fixed_bindings'):
+        for family,rows in endpoints.items():
+            automatic = live_ports(cmd,family,True)
+            endpoints[family] = [row for row in rows if row[0]!='udp' or not row[3] or row not in automatic]
+    # Legacy snapshots did not record auto-bind. Only accept a replacement
+    # once, from the same owner and bind address, on the original machine.
+    replacements = {}
+    if not expected.get('fixed_bindings') and src.get('machine') and src['machine']==dst.get('machine'):
+        for family in (4,6):
+            replacements[family] = [row for row in live_ports(cmd,family,True) if row in endpoints[family]
+                and row[0]=='udp' and row[3] and not any(
+                    f==family and p=='udp' and n==row[2] for f,p,_,n,_ in expected['ports'])]
     for family,proto,addr,port,owners in expected['ports']:
         target = mapping.get(addr,addr)
         if family==6 and addr in src.get('public_ipv6',[]) and len(dst.get('public_ipv6',[]))==1:
             target = dst['public_ipv6'][0]
         if not any(p==proto and n==port and a in (target,'*','0.0.0.0','::')
                    for p,a,n,_ in endpoints[family]):
+            if proto=='udp' and owners and replacements.get(family):
+                row = next((r for r in replacements[family] if r[1]==addr and set(r[3])==set(owners)),None)
+                if row:
+                    limits = cmd('cat','/proc/sys/net/ipv4/ip_local_port_range').split()
+                    if len(limits)==2 and int(limits[0])<=port<=int(limits[1]):
+                        replacements[family].remove(row)
+                        print('Legacy UDP auto-bind candidate',port,'->',row[2],flush=True)
+                        continue
             errors.append(f'IPv{family} {proto}/{port}')
     return errors
 
@@ -654,6 +873,9 @@ def check_bindings(src,dst,remote,job,paths):
     if not mapping:
         return
     active = listeners(remote)
+    if src.get('runtime',{}).get('fixed_bindings'):
+        auto = {(a,n) for p,a,n,o in live_ports(remote,4,True) if p=='udp' and o}
+        active = {r for r in active if r[0]!='udp' or r[1:3] not in auto}
     candidates = set(active)
     for config in binding_files(job/'stage',paths):
         for proto,ip,port,_ in configured_listeners(config):
@@ -1131,9 +1353,7 @@ def stop_destination(s,src):
     if docker and call(
             'systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
         docker_ready(call)
-        running = call('docker','ps','-q','--no-trunc').split()
-        containers(call,running,True)
-        require(not call('docker','ps','-q').strip(),'Target containers still running')
+        stop_containers(call)
     control(call,[u for u in loaded if u not in triggers],True,s['id'])
     if docker:
         require(not call('sh','-c',"ps -eo args= | grep '[c]ontainerd-shim.*-namespace moby ' || true").strip(),
@@ -1146,7 +1366,7 @@ def stop_destination(s,src):
 
 def unit_status(cmd,unit):
     props = cmd('systemctl','show','-p',
-                'ActiveState,ConditionResult,Type,Result,ExecMainStatus,ExecMainStartTimestampMonotonic,MainPID,NRestarts',
+                'ActiveState,ConditionResult,Type,Result,ExecMainStatus,ExecMainStartTimestampMonotonic,NRestarts',
                 unit)
     data = dict(line.split('=',1) for line in props.splitlines() if '=' in line)
     require(data.get('ConditionResult')!='no',unit+' skipped by systemd condition')
@@ -1155,7 +1375,7 @@ def unit_status(cmd,unit):
                 data.get('Type')=='oneshot' and data.get('Result')=='success' and
                 data.get('ExecMainStatus')=='0' and int(data.get('ExecMainStartTimestampMonotonic','0'))>0,
                 unit+' '+data.get('ActiveState','unavailable'))
-    return data.get('MainPID'),data.get('NRestarts')
+    return data.get('NRestarts','0')
 
 
 def source_checks(src,remote):
@@ -1207,16 +1427,14 @@ def restore_source(s,src,remote,start=True):
     infrastructure = [u for u in services if u.startswith(('docker.','containerd.','ipset')) or 'antiscan' in u.lower()]
     for unit in infrastructure:
         attempt(unit,lambda:launch(unit))
-    if docker or 'docker.service' in units:
+    if docker or 'docker_store' in src or 'docker.service' in units:
         attempt('Docker API',lambda:docker_ready(remote))
     for unit in services:
         if unit not in infrastructure:
             attempt(unit,lambda:launch(unit))
-    if docker and 'Docker API' not in failures and start:
-        running = attempt('Docker list',lambda:remote('docker','ps','-q','--no-trunc').split()) or []
-        for item in docker:
-            if item not in running:
-                attempt(item,lambda:remote('docker','start',item))
+    has_docker = bool(docker or 'docker_store' in src)
+    if has_docker and 'Docker API' not in failures and start:
+        attempt('Docker',lambda:reconcile_docker(remote,src,ROOT/s['id']))
     for unit in timers:
         attempt(unit,lambda:launch(unit))
 
@@ -1227,12 +1445,13 @@ def restore_source(s,src,remote,start=True):
             if unit in failures:
                 continue
             status = attempt(unit,lambda:unit_status(remote,unit))
-            if status and unit.endswith('.service') and previous.setdefault(unit,status)!=status:
-                failures[unit] = 'unstable PID / restart count'
-    if docker and 'Docker API' not in failures:
-        for item in docker:
-            if item not in failures:
-                attempt(item,lambda:check_containers(remote,[item]))
+            if status and unit.endswith('.service'):
+                if delay==10 and previous.get(unit)!=status:
+                    failures[unit] = 'restart count still increasing'
+                previous[unit] = status
+    if has_docker and 'Docker API' not in failures:
+        failures.pop('Docker',None)
+        attempt('Docker',lambda:reconcile_docker(remote,src,ROOT/s['id'],False))
     if start and 'runtime' in src:
         attempt('AntiScan',lambda:restore_hooks(None,src['runtime']['firewall'],remote))
     errors = attempt('runtime',lambda:source_checks(src,remote)) or []
@@ -1664,31 +1883,18 @@ def control(cmd,units,stop,ident):
                 continue
             require(state==('inactive' if stop else 'active'),unit+' '+state)
             if not stop and unit.endswith('.service'):
-                count = cmd('systemctl','show','--value','-p','NRestarts,MainPID',unit).strip()
-                require(restarts.setdefault(unit,count)==count,unit+' restarting')
+                count = cmd('systemctl','show','--value','-p','NRestarts',unit).strip()
+                require(delay!=10 or restarts.get(unit)==count,unit+' restarting')
+                restarts[unit] = count
 
 
-def containers(cmd,ids,stop):
+def stop_containers(cmd):
+    ids = cmd('docker','ps','-q','--no-trunc').split()
     if ids:
         require(all(re.fullmatch('[a-f0-9]{64}',x) for x in ids),'Container ID')
-        cmd('docker','stop' if stop else 'start',*ids)
-        if not stop:
-            time.sleep(10)
-        check_containers(cmd,ids,stop)
-
-
-def check_containers(cmd,ids,stop=False):
-    states = cmd('docker','inspect','--format','{{.State.Running}}',*ids).split()
-    require(states==[str(not stop).lower()]*len(ids),'Container state mismatch')
-    if not stop:
-        deadline = time.monotonic()+120
-        while True:
-            health = cmd('docker','inspect','--format',
-                         '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}',*ids).split()
-            if len(health)==len(ids) and all(x in ('healthy','running') for x in health):
-                break
-            require('starting' in health and time.monotonic()<deadline,'Docker health: '+str(health))
-            time.sleep(3)
+        cmd('docker','stop',*ids)
+    # AutoRemove containers need not exist after a successful stop.
+    require(not cmd('docker','ps','-q').strip(),'Docker writers still running')
 
 
 def sync(ssh,peer,stage,paths,final,repair=False):
@@ -1926,6 +2132,7 @@ def main(lang,automatic=None):
         def remote(*args):
             return retry(lambda:call(*ssh,peer,shlex.join(args)))
 
+        remote.create_container = lambda name,body:remote_create(ssh,peer,name,body)
         if s['phase']=='inventory':
             import shutil
             if not shutil.which('rsync'):
@@ -1993,7 +2200,8 @@ def main(lang,automatic=None):
             return
         if s['phase']=='recovering':
             recover_source(s,src,remote,phase)
-            return
+            if automatic or choice!='2':
+                return
         if choice=='3' or s['phase'] in ('undo','restart-source'):
             if prompt('Отбросить изменения на цели и вернуть службы на источник? ROLLBACK > ','Discard target writes and restart source? ROLLBACK > ')!='ROLLBACK':
                 return
@@ -2089,13 +2297,11 @@ def main(lang,automatic=None):
             if s['phase']=='final':
                 if 'docker_store' in src and remote('systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
                     if not s.get('docker_frozen'):
-                        src['docker_store'] = docker_store(remote)
-                        src['docker'] = remote('docker','ps','-q','--no-trunc').split()
+                        freeze_docker(src,job,remote)
                         backup.atomic_json(job/'source.json',src)
                         s['docker_frozen']=True
                         backup.atomic_json(state,s)
-                    containers(remote,src['docker'],True)
-                    require(not remote('docker','ps','-q').strip(),'Docker writers still running')
+                    stop_containers(remote)
                 control(remote,units,True,s['id'])
                 loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
                 control(call,loaded,True,s['id'])
@@ -2128,10 +2334,13 @@ def main(lang,automatic=None):
                     restore_hooks(job,src['runtime']['firewall'])
                 if src['docker'] or 'docker.service' in units:
                     docker_ready(call)
-                containers(call,src['docker'],False)
+                if src['docker'] or 'docker_store' in src:
+                    reconcile_docker(call,src,job)
                 verify_store(src)
                 network(job,src,dst)
                 check_runtime(job,src,dst,units)
+                if 'docker_store' in src:
+                    reconcile_docker(call,src,job,False)
                 ensure_access(remote,dst)
                 require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
                 if dst.get('ssh_ports'):

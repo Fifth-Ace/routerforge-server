@@ -158,6 +158,52 @@ class Completion(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('RFS_REQUIRE_DOCKER')=='1','live Docker fixture runs in Linux CI')
 class RealDocker(unittest.TestCase):
+    def test_migration_systemd_recreates_container(self):
+        import migration as m
+        image='busybox:1.36.1'
+        name='rfs-lifecycle-'+uuid.uuid4().hex[:12]
+        idle=name+'-idle'
+        def run(*args):
+            return m.call('docker',*args).strip()
+        for item in (name,idle):
+            self.addCleanup(subprocess.run,['docker','rm','-f',item],stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,check=False)
+        run('pull',image)
+        options=['--name',name,'--env','DEMO=ok','--restart','unless-stopped',image,'sleep','240']
+        old=run('run','-d',*options)
+        stopped=run('create','--name',idle,image,'sleep','240')
+        # Limit the inventory to this fixture even on a shared test runner.
+        original=m.call
+        with tempfile.TemporaryDirectory() as work,patch.object(m,'call') as local:
+            def fixture(*args):
+                if args[:3]==('docker','ps','-aq'):
+                    args=(*args,'--filter','name='+name)
+                return original(*args)
+            local.side_effect=fixture
+            job=Path(work)
+            src={}
+            m.freeze_docker(src,job,local)
+            self.assertEqual(src['docker'],[old])
+            self.assertNotIn('DEMO=ok',json.dumps(src))
+            self.assertEqual((job/'docker-private.json').stat().st_mode & 0o077,0)
+            original('systemd-run','--unit='+name,'--wait','--collect','--property=Type=oneshot',
+                     '/bin/sh','-ec','docker rm -f "$1"; shift; exec docker run -d "$@"','controller',name,*options)
+            new=run('inspect','--format','{{.Id}}',name)
+            self.assertNotEqual(old,new)
+            local.reset_mock()
+            m.reconcile_docker(local,src,job)
+            m.verify_store(src)
+            self.assertFalse(any(c.args[:2] in [('docker','start'),('docker','stop'),('docker','rm')]
+                                 for c in local.call_args_list))
+            run('rm','-f',name)
+            run('start',idle)
+            m.reconcile_docker(local,src,job)
+            row=json.loads(run('inspect',name))[0]
+            self.assertTrue(row['State']['Running'])
+            self.assertIn('DEMO=ok',row['Config']['Env'])
+            self.assertEqual(row['HostConfig']['RestartPolicy']['Name'],'unless-stopped')
+            self.assertEqual(run('inspect','--format','{{.State.Running}}',stopped),'false')
+
     def test_real_engine_create_and_start_exact_image(self):
         image='busybox:1.36.1';suffix=uuid.uuid4().hex[:12];old='rfs-source-'+suffix;new='rfs-target-'+suffix
         def run(*a):return subprocess.check_output(['docker',*a],text=True).strip()

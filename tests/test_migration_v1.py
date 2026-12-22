@@ -257,7 +257,7 @@ class RuntimeRecovery(unittest.TestCase):
         def remote(*args):
             if args[0]=='ip' and '-j' in args:
                 return json.dumps(links)
-            if args[0]=='ss' and '-4' in args:
+            if args[0]=='ss' and '-4' in args and 'autobound' not in args:
                 return 'udp UNCONN 0 0 89.125.19.191:59095 0.0.0.0:*'
             return ''
         def local(*args):
@@ -434,6 +434,79 @@ class RuntimeRecovery(unittest.TestCase):
 
 
 
+class Lifecycle(unittest.TestCase):
+    def row(self,ident='a',running=True):
+        return dict(Name='/mtproxyl',Id=ident*64,Image='sha256:'+'1'*64,State=dict(Running=running),
+                    Config=dict(Image='mtproxyl-telemt:3.5.17-66708d2',Cmd=['serve'],Env=['SECRET=private']),
+                    HostConfig=dict(NetworkMode='host'),NetworkSettings={},Mounts=[])
+
+    def test_compose_role_and_conflict(self):
+        old,new=self.row(),self.row('b')
+        for r in (old,new):
+            r['Config']['Labels']={'com.docker.compose.'+key:value for key,value in
+                                   [('project','demo'),('service','edge'),('container-number','1')]}
+        new['Name']='/demo-edge-1'
+        src=dict(docker_recipes=True,docker_store=dict(containers=[old['Id']]))
+        with tempfile.TemporaryDirectory() as work:
+            job=Path(work)
+            (job/'docker-private.json').write_text(json.dumps([old]))
+            self.assertEqual(m.reconcile_inventory(self.fail,src,job,True,[new]),[])
+            new['Config']['Cmd']=['wrong']
+            with self.assertRaisesRegex(ValueError,'configuration') as err:
+                m.reconcile_inventory(self.fail,src,job,True,[new])
+            self.assertNotIn('private',str(err.exception))
+            new['Config']['Cmd']=['serve']
+            new['Image']='sha256:'+'2'*64
+            with self.assertRaisesRegex(ValueError,'image differs'):
+                m.reconcile_inventory(self.fail,src,job,True,[new])
+
+    def test_legacy_recovering_new_id_pid_and_udp(self):
+        old,new=self.row(),self.row('b')
+        saved=dict(name='mtproxyl',state='running',image=old['Config']['Image'])
+        ports=[[4,'udp','0.0.0.0',53156,['proxy']],[4,'udp','0.0.0.0',59595,['server']],
+               [4,'udp','0.0.0.0',59095,[]],[4,'tcp','0.0.0.0',8443,['proxy']]]
+        runtime=dict(vpn=[],tables=[],ports=ports,firewall=dict(active=False,families={}))
+        src=dict(machine='src',docker=[old['Id']],software=dict(rows=[dict(containers=[saved])]),runtime=runtime)
+        state=dict(machine='src',id='a'*32,units=['mtproxyl.service'],phase='recovering',fenced=True,docker_frozen=True)
+        seen=[]
+        def remote(*args):
+            seen.append(args)
+            if args[0]=='cat':
+                return '32768 60999' if 'port_range' in args[-1] else 'src'
+            if args[0]=='docker':
+                if args[1]=='ps':
+                    return new['Id']
+                if args[1]=='inspect':
+                    return json.dumps([new])
+                self.fail(args)
+            if args[0]=='sh' and 'docker info' in args[-1]:
+                return 'ready'
+            if len(args)>1 and 'ConditionResult' in args[-2]:
+                return 'ActiveState=active\nNRestarts=0\nMainPID='+str(len(seen))
+            if '-j' in args:
+                return '[]'
+            return ''
+        def live(cmd,family,autobound=False):
+            if family==6:
+                return []
+            result=[('udp','0.0.0.0',51666,['proxy'])]
+            return result if autobound else result+[tuple(r[1:]) for r in ports[1:]]
+        with tempfile.TemporaryDirectory() as work,patch.object(m,'ROOT',Path(work)),patch.object(m.time,'sleep'), \
+             patch.object(m,'live_ports',live),patch.object(m,'stop_destination'),patch.object(m,'firewall_restore'):
+            stage=Path(work)/state['id']/'stage'
+            stage.mkdir(parents=True)
+            marker=stage/'keep'
+            marker.touch()
+            m.recover_source(state,src,remote,lambda phase:state.update(phase=phase))
+            self.assertEqual(state['phase'],'retry')
+            self.assertFalse(state['fenced'] or state['docker_frozen'])
+            self.assertTrue(marker.exists())
+            self.assertFalse(any(old['Id'] in args for args in seen))
+            # Fixed bindings in new snapshots cannot be replaced by an auto-bound socket.
+            runtime['fixed_bindings']=True
+            self.assertIn('IPv4 udp/53156',m.source_checks(src,remote))
+
+
 class Planner(unittest.TestCase):
     def test_acl_order_after_id_swap(self):
         import struct
@@ -535,8 +608,12 @@ class Planner(unittest.TestCase):
                 return 'src'
             if args[0]=='sh':
                 return 'ready'
+            if args[:2]==('docker','ps'):
+                return 'b'*64
             if args[:2]==('docker','inspect'):
-                return 'true' if args[3]=='{{.State.Running}}' else 'healthy'
+                running=('docker','start','b'*64) in events
+                return json.dumps([dict(Id='b'*64,Name='/demo',Image='sha256:example',
+                                        Config={},HostConfig={},State=dict(Running=running))])
             if args==('systemctl','start','broken.service'):
                 raise ValueError('failed start')
             if args[:2]==('systemctl','show'):
@@ -762,6 +839,32 @@ class Linux(unittest.TestCase):
             m.copy_tree(source,stage,exact=True)
             self.assertFalse((stage/'stale').exists())
             self.assertEqual((stage/'db').read_bytes(),b'final-write')
+
+    def test_live_udp_rebind_keeps_explicit_high_port(self):
+        import socket
+        with socket.socket(type=socket.SOCK_DGRAM) as probe:
+            probe.bind(('0.0.0.0',0))
+            high=probe.getsockname()[1]
+        with socket.socket(type=socket.SOCK_DGRAM) as fixed, socket.socket(type=socket.SOCK_DGRAM) as first, \
+             socket.socket(type=socket.SOCK_DGRAM) as second:
+            fixed.bind(('0.0.0.0',high))
+            first.bind(('0.0.0.0',0))
+            old=first.getsockname()[1]
+            # Use real ss and kernel socket ownership, isolate unrelated runner services.
+            def cmd(*args):
+                if args[0]=='ss' and '-4' in args:
+                    return '\n'.join(line for line in m.call(*args).splitlines()
+                                     if 'pid='+str(os.getpid())+',' in line)
+                return '[]' if '-j' in args else ''
+            snap=m.runtime_snapshot(cmd,{})
+            self.assertEqual([r[3] for r in snap['ports']],[high])
+            second.bind(('0.0.0.0',0))
+            self.assertNotEqual(second.getsockname()[1],old)
+            first.close()
+            src=dict(runtime=snap)
+            self.assertEqual(m.runtime_errors(src,dict(live_ssh=[]),cmd),[])
+            fixed.close()
+            self.assertIn('IPv4 udp/'+str(high),m.runtime_errors(src,dict(live_ssh=[]),cmd))
 
     def test_live_tcp_udp(self):
         import socket
