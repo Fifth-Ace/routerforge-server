@@ -97,6 +97,46 @@ class DatabaseTransfer(unittest.TestCase):
                 finally:m.call(*admin,'DROP DATABASE IF EXISTS '+name)
 
 
+def exercise_apt(root,original,release):
+    import base64,json
+    from urllib.request import urlopen
+    job=root/'prepare'
+    stage=job/'stage'
+    stage.mkdir(parents=True)
+    (stage/'payload').write_bytes(b'done')
+    inode=(stage/'payload').stat().st_ino
+    names=['dnsutils','rfs-old-tool','jq','rfs-absent-one','rfs-absent-two','python3-distutils']
+    files={'/etc/apt/sources.list.d/saved.list.distUpgrade':b'# deb https://example.invalid noble main\n'}
+    docker=release['VERSION_ID']=='26.04'
+    if docker:
+        names.append('containerd.io')
+        files['/etc/apt/keyrings/docker.asc']=urlopen('https://download.docker.com/linux/ubuntu/gpg',timeout=40).read()
+        files['/etc/apt/sources.list.d/docker.list.disabled']=b'deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable\n'
+    def remote(*args):
+        return json.dumps(dict(files={k:base64.b64encode(v).decode() for k,v in files.items()},transitional={'rfs-old-tool':['jq']}))
+    src=dict(portable=True,logical=[],manual=names,packages=''.join(n+'\t1\n' for n in names),dkms='')
+    dst=dict(release=release)
+    try:m.prepare_apt(job,src,dst,remote)
+    except b.Failure as error:
+        print('APT report',m.api_read(job/'presentation.json')['apt'],flush=True)
+        assert 'COMPAT_PACKAGE' in str(error),str(error)
+    else:raise AssertionError('missing packages accepted')
+    result=m.api_read(job/'presentation.json')['apt']
+    assert result['missing']==['rfs-absent-one','rfs-absent-two'],result
+    assert 'rfs-old-tool → jq' in result['replacements'],result
+    assert 'dnsutils → bind9-dnsutils' in result['replacements'],result
+    assert Path('/etc/apt/rfs-saved/prepare/etc/apt/sources.list.d/saved.list.distUpgrade').read_bytes()==files['/etc/apt/sources.list.d/saved.list.distUpgrade']
+    src['manual']=[n for n in names if not n.startswith('rfs-absent')]
+    m.prepare_apt(job,src,dst,remote)
+    assert (stage/'payload').stat().st_ino==inode and (stage/'payload').read_bytes()==b'done'
+    assert 'bind9-dnsutils' in (job/'apt-preview').read_text()
+    if docker:
+        active=[p for p in Path('/etc/apt/sources.list.d').glob('*.sources') if 'download.docker.com' in p.read_text()]
+        assert len(active)==1 and 'Suites: resolute' in active[0].read_text()
+        assert 'containerd.io' in (job/'apt-preview').read_text()
+    print('APT PREPARE PASS',original['VERSION_ID'],release['VERSION_ID'],m.api_read(job/'presentation.json')['apt'],flush=True)
+
+
 def exercise():
     release=b.recovery_os(Path('/etc/os-release').read_text())
     assert release['VERSION_ID']==os.environ['RELEASE'] and m.platform_info(m.call)['compatible']
@@ -104,6 +144,8 @@ def exercise():
     app=root/'app'
     if os.environ['ROLE']=='source':
         app.mkdir()
+        import json
+        assert '/etc/apt/sources.list.d/ubuntu.sources' in json.loads(m.call('python3','-c',m.APT_EXPORT))['files'] or Path('/etc/apt/sources.list').exists()
         shutil.copyfile('/etc/os-release',root/'release')
         subprocess.run(['/usr/bin/python3','-m','venv',app/'venv'],check=True)
         subprocess.run([app/'venv/bin/python','-m','pip','install','--only-binary=:all:','packaging==25.0'],check=True)
@@ -114,6 +156,7 @@ def exercise():
         return
     original=b.recovery_os((root/'release').read_text())
     assert b.ubuntu_pair(original,release,os.uname().machine)
+    exercise_apt(root,original,release)
     cache=root/'cache'
     try:b.portable_tree(app/'binary',Path('/app/binary'),cache)
     except b.Failure as error:

@@ -242,6 +242,7 @@ class LiveInventory(unittest.TestCase):
             stack.enter_context(patch.object(m,'call',return_value='source'))
             stack.enter_context(patch.object(m,'discover',return_value=[]))
             stack.enter_context(patch.object(m,'resume_timer'))
+            apt=stack.enter_context(patch.object(m,'prepare_apt'))
             stack.enter_context(patch.object(m,'sync',side_effect=KeyboardInterrupt))
             host = dict(apps=[],enabled='',docker=[],sources='',legacy='')
             stack.enter_context(patch.object(m,'runtime_snapshot',return_value={}))
@@ -252,6 +253,7 @@ class LiveInventory(unittest.TestCase):
             stack.callback(os.umask,os.umask(0o077))
             with self.assertRaises(KeyboardInterrupt):
                 m.main('en')
+            apt.assert_called_once()
             argv = probe.call_args.args[0]
             self.assertEqual(argv[:3],['ssh','-p','11122'])
             self.assertEqual(argv[-2:],['root@example.test','python3 -I -S -B -'])
@@ -744,6 +746,14 @@ class Planner(unittest.TestCase):
             return struct.pack('<IHHIHHI',2,2,a,991,2,b,992)
         self.assertEqual(m.mapped_acl(encode(4,6),{2:{991:992,992:991}}),encode(6,4))
 
+    def test_apt_virtual_and_missing(self):
+        def query(kind,*names):
+            if kind=='showpkg':return 'Package: mail-agent\nReverse Provides:\npostfix 1\nexim4 2\n'
+            return ''
+        result=m.apt_resolve(['mail-agent','dnsutils','old-one','old-two'],{'postfix','bind9-dnsutils'},query)
+        self.assertEqual(result[0],['bind9-dnsutils','postfix'])
+        self.assertEqual(result[2],['old-one','old-two'])
+
     def test_conflict(self):
         src = {'packages':'mtr\t1\nlinux-image-test\t2\npostgresql\t16\n'}
         dst = {'packages':'mtr-tiny\t1\n'}
@@ -978,6 +988,7 @@ class Planner(unittest.TestCase):
                     self.assertFalse(data['fenced'])
                     self.assertTrue(data['source_live'])
                 phases.append(data['phase'])
+            stack.enter_context(patch.object(m,'prepare_apt'))
             stack.enter_context(patch.object(m,'dispatch',dispatch))
             stack.enter_context(patch.object(m,'sync',side_effect=[None,KeyboardInterrupt,None,None]))
             stack.enter_context(patch('builtins.input',side_effect=['2','STOP','5','4','RETURN','2','REPEAT','2','','3','ROLLBACK']))

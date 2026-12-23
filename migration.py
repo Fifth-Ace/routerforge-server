@@ -277,27 +277,6 @@ def portable_apps(job,paths,apply=False):
             backup.portable_tree(tree,Path(name),job/'builds',apply)
 
 
-def portable_repo(job,src,dst,name):
-    import backup
-    stage=job/'stage'
-    try:
-        # Trust remains anchored in a destination-owned, scoped signing key.
-        body=backup.env_apt_recipe(stage,Path('/'),name,src['release'],dst['release'])
-        path=Path(name)
-        if path.exists():
-            backup.component_check(backup.env_apt_recipe(Path('/'),Path('/'),name,dst['release'],dst['release'])==body,'REPO',path.name)
-            return
-        dest=path.with_suffix('.sources')
-        if dest.exists():
-            backup.component_check(dest.read_text()==body,'REPO',path.name)
-            return
-        checkpoint(job,dest)
-        with dest.open('x') as out:out.write(body)
-        dest.chmod(0o644)
-    except (backup.Failure,OSError,UnicodeError):
-        backup.component_check(False,'REPO',Path(name).name)
-
-
 def package_plan(src,dst,protected):
     installed = packages(dst['packages'])
     names = []
@@ -305,7 +284,7 @@ def package_plan(src,dst,protected):
     for name in packages(src['packages']):
         if src.get('portable'):
             import backup
-            if name not in src['manual'] and not name.endswith('-dkms'):continue
+            if name not in src['manual'] and not name.endswith('-dkms') and not name.startswith(('containerd.io','docker-','amneziawg','dnsutils')):continue
             if re.match(r'^(?:lib(?!reoffice)|gcc-\d|postgresql-\d|postgresql-client-\d|mysql-server-\d)',name):continue
             name=backup.target_package(name)
         if name in installed or protected(name):
@@ -1883,67 +1862,241 @@ def restore_files(job):
             path.unlink()
 
 
-def install_packages(job,src,dst):
+APT_EXPORT = r"""
+import base64,json,pathlib,re,subprocess
+apt=pathlib.Path('/etc/apt')
+files=[apt/'sources.list',apt/'preferences',apt/'trusted.gpg']
+for folder in ('sources.list.d','preferences.d','keyrings','trusted.gpg.d','/usr/share/keyrings'):
+    files.extend((apt/folder).glob('*'))
+files={str(p):base64.b64encode(p.read_bytes()).decode() for p in files
+       if p.is_file() and not p.is_symlink()}
+meta={}
+for row in subprocess.check_output(['dpkg-query','-W',r'-f=${Package}\t${binary:Summary}\t${Depends}\n'],text=True).splitlines():
+    fields=row.split('\t')
+    if len(fields)!=3 or not re.search(r'(?i)\btransitional\b',fields[1]):continue
+    targets=[p.strip().split()[0] for p in fields[2].split(',') if p.strip()]
+    if '|' not in fields[2] and all(re.fullmatch('[a-z0-9][a-z0-9+.-]*',p) for p in targets):
+        meta[fields[0]]=targets
+print(json.dumps(dict(files=files,transitional=meta)))
+"""
+
+
+def apt_records(path,body):
+    # Return individual entries, including release-upgrade backups.
+    enabled=path.name=='sources.list' or path.suffix in ('.list','.sources')
+    if '.sources' in path.name and path.name!='sources.list':
+        for part in re.split(r'\n\s*\n',body):
+            fields={k.lower():v.strip() for k,v in re.findall(r'(?m)^([\w-]+):\s*([^\n]+)',part)}
+            for url in fields.get('uris','').split():
+                for suite in fields.get('suites','').split():
+                    if 'deb' in fields.get('types','').split():
+                        yield enabled and fields.get('enabled','yes').lower()!='no',url,suite,fields.get('components',''),fields.get('signed-by',''),fields.get('architectures','')
+    else:
+        for line in body.splitlines():
+            match=re.match(r'^\s*(#\s*)?deb\s+(?:\[([^]]+)\]\s+)?(\S+)\s+(\S+)\s*(.*)',line)
+            if not match:continue
+            disabled,opts,url,suite,components=match.groups()
+            options=dict(re.findall(r'([\w-]+)=([^\s]+)',opts or ''))
+            yield enabled and not disabled,url,suite,components.partition('#')[0].strip(),options.get('signed-by',''),options.get('arch','').replace(',',' ')
+
+
+def apt_environment(job,remote,codename,report,root=Path('/')):
+    import base64,hashlib
+    apt=root/'etc/apt'
+    saved=apt/'rfs-saved'/job.name
+    saved.mkdir(mode=0o700,parents=True,exist_ok=True)
+    records=[]
+    def write(path,data,mode):
+        if exists(path):
+            if saved in path.parents and path.is_file() and not path.is_symlink() and path.read_bytes()!=data:
+                path.write_bytes(data)
+            return
+        path.parent.mkdir(parents=True,exist_ok=True)
+        checkpoint(job,path)
+        with path.open('xb') as f:
+            os.fchmod(f.fileno(),mode)
+            f.write(data)
+    snapshot=json.loads(remote('python3','-c',APT_EXPORT))
     import backup
-    names = package_plan(src,dst,backup.protected_package)
-    versions = packages(src['packages'])
-    dkms = bool(src['dkms'] or any(x.endswith('-dkms') for x in versions))
-    release = os.uname().release
-    if dkms:
-        names += ['dkms','linux-headers-'+release]
-    if not names:
-        return
+    backup.atomic_json(job/'apt-transitional.json',snapshot.get('transitional',{}))
+    for name,value in sorted(snapshot.get('files',snapshot).items()):
+        path=Path(name)
+        require(path.parent.as_posix() in ('/etc/apt','/etc/apt/keyrings','/etc/apt/trusted.gpg.d','/usr/share/keyrings','/etc/apt/preferences.d','/etc/apt/sources.list.d'),'APT path')
+        data=base64.b64decode(value,validate=True)
+        write(saved/name[1:],data,0o600)
+        if path.parent.name=='sources.list.d' or name=='/etc/apt/sources.list':
+            records.extend((row,path.name) for row in apt_records(path,data.decode(errors='replace')))
+        if name=='/etc/apt/preferences' or path.parent.name=='preferences.d' and re.fullmatch(r'[\w-]+(?:\.pref)?',path.name):
+            # Keep system release pins in the saved copy only.
+            pins=[p for p in re.split(r'\n\s*\n',data.decode(errors='replace')) if
+                  re.search(r'(?im)^Pin:\s*(?:origin\s+|release\s+.*o=)',p) and not re.search(r'(?i)ubuntu\.com|o=Ubuntu\b',p)]
+            if pins and not exists(root/name[1:]):
+                write(apt/'preferences.d'/('rfs-'+path.name+'.pref'),('\n\n'.join(pins)+'\n').encode(),0o644)
+    known=set()
+    for path in [apt/'sources.list',*(apt/'sources.list.d').glob('*')]:
+        if path.is_file() and (path.name=='sources.list' or path.suffix in ('.sources','.list')):
+            known.update(url.rstrip('/') for active,url,*_ in apt_records(path,path.read_text(errors='replace')) if active)
+    pending=[]
+    for (active,url,suite,components,key,arch),label in sorted(records,key=lambda item:not item[0][0]):
+        url=url.rstrip('/')
+        if url in known or re.search(r'(?i)://(?:[\w.-]+\.)?(?:archive|security|ports|esm)\.ubuntu\.com/',url):continue
+        if key.endswith('/ubuntu-archive-keyring.gpg') or not key and url.endswith(('/ubuntu','/ubuntu-ports')):continue
+        if suite in ('noble','resolute','jammy','focal'):suite=codename
+        if not (re.fullmatch(r'https://[\w.-]+(?:/[\w./+-]*)?',url) and
+                suite in (codename,'stable','any-version','all','/') and
+                re.fullmatch(r'[\w .+-]*',components+arch) and
+                re.fullmatch(r'/(?:etc/apt/(?:keyrings|trusted.gpg.d)|usr/share/keyrings)/[\w.-]+\.(?:asc|gpg)',key)):
+            if active:report['warnings'].append(label)
+            continue
+        source=saved/key[1:]
+        target=root/key[1:]
+        if source.is_file():
+            data=source.read_bytes()
+            if key.startswith('/etc/apt/trusted.gpg.d/') or exists(target) and target.read_bytes()!=data:
+                key='/etc/apt/keyrings/rfs-'+hashlib.sha256(data).hexdigest()[:16]+Path(key).suffix
+                target=root/key[1:]
+            write(target,data,0o644)
+        if not target.is_file():
+            report['warnings'].append(label)
+            continue
+        body=f'Types: deb\nURIs: {url}\nSuites: {suite}\nSigned-By: {key}\n'
+        if components:body+='Components: '+components+'\n'
+        if arch:body+='Architectures: '+arch+'\n'
+        dest=apt/'sources.list.d'/('rfs-'+hashlib.sha256(body.encode()).hexdigest()[:16]+'.sources')
+        if active:
+            write(dest,body.encode(),0o644)
+            known.add(url)
+        else:pending.append((url,dest,body))
+    def enable(missing):
+        changed=False
+        for url,dest,body in pending:
+            if url in known:continue
+            vendor=url.split('/')[2].split('.')
+            if not any(n=='containerd.io' and 'docker' in vendor or
+                       any(v not in ('download','packages','repo','apt','com','org','net','www') and len(v)>2 and n.startswith(v) for v in vendor)
+                       for n in missing):continue
+            write(dest,body.encode(),0o644)
+            known.add(url)
+            changed=True
+        return changed
+    return enable
+
+
+def apt_resolve(names,installed,query,transitional=None):
+    transitional=transitional or {}
+    aliases={'dnsutils':'bind9-dnsutils','libgl1-mesa-glx':'libgl1','apt-transport-https':'apt',
+             'netcat':'netcat-openbsd','pkg-config':'pkgconf'}
+    available=set(installed)
+    def candidates(items):
+        items=sorted(set(items)-available)
+        for i in range(0,len(items),100):
+            text=query('policy',*items[i:i+100])
+            for name,version in re.findall(r'(?m)^(\S+):\n\s+Installed: \S+\n\s+Candidate: (\S+)',text):
+                if version!='(none)':available.add(name)
+    candidates([*names,*(aliases[n] for n in names if n in aliases),*(p for n in names for p in transitional.get(n,[]))])
+    providers={}
+    unknown=sorted(set(names)-available)
+    for i in range(0,len(unknown),100):
+        for part in re.split(r'(?m)^Package: ',query('showpkg',*unknown[i:i+100]))[1:]:
+            pkg=part.splitlines()[0]
+            choices=[line.split()[0] for line in part.partition('Reverse Provides:')[2].splitlines() if line.strip()]
+            providers[pkg]=set(choices)
+    candidates([p for choices in providers.values() for p in choices])
+    resolved=set()
+    replacements=[]
+    missing=[]
+    warnings=[]
+    for n in sorted(set(names)):
+        choices=providers.get(n,set()) & available
+        preferred=choices & set(installed) or choices
+        if n=='dnsutils' and aliases[n] in available:choice=aliases[n]
+        elif n in available:choice=n
+        elif aliases.get(n) in available:choice=aliases[n]
+        elif len(preferred)==1:choice=next(iter(preferred))
+        elif n in transitional and n not in ('containerd.io','dnsutils') and set(transitional[n])<=available:
+            if transitional[n]:
+                replacements.append(n+' → '+', '.join(transitional[n]))
+                resolved.update(transitional[n])
+            else:warnings.append(n)
+            continue
+        elif not re.fullmatch(r'(?:linux-tools-common|ubuntu-minimal|ubuntu-standard|update-manager-core|manpages-dev|python3-distutils|debsums|command-not-found-data)',n):
+            missing.append(n)
+            continue
+        else:
+            warnings.append(n)
+            continue
+        if n!=choice:replacements.append(n+' → '+choice)
+        resolved.add(choice)
+    return sorted(resolved),replacements,missing,warnings
+
+
+def prepare_apt(job,src,dst,remote):
+    report=dict(phase='repositories',warnings=[])
+    view_update(job,apt=report)
+    import backup
+    release=dst.get('release') or backup.recovery_os(Path('/etc/os-release').read_text())
+    codename=release.get('VERSION_CODENAME') or backup.UBUNTU_RELEASES[release['VERSION_ID']]
+    activate=apt_environment(job,remote,codename,report)
+    install_packages(job,src,dst,report,activate)
+
+
+def install_packages(job,src,dst,report=None,activate=None):
+    import backup
+    preflight=report is not None
+    if not preflight:report=api_read(job/'presentation.json').get('apt',dict(warnings=[]))
+    versions=packages(src['packages'])
+    dkms=bool(src['dkms'] or any(x.endswith('-dkms') for x in versions))
+    release=os.uname().release
     def run(argv,**kwargs):
-        # APT output can include authenticated repository URLs.
-        if argv[0] in ('apt-get','unshare') and not kwargs.get('capture'):
-            print('APT / '+argv[0],flush=True)
-            kwargs['capture']=True
+        kwargs['capture']=True
         return backup.deploy_command(argv,**kwargs)
-    if src.get('portable'):
-        try:run(['apt-get','-o','APT::Update::Error-Mode=any','update'],timeout=600)
-        except backup.Failure:backup.component_check(False,'REPO','apt-get')
-    else:run(['apt-get','update'],timeout=600)
-    # Pin versions that the target repositories still publish.
-    available = {}
-    for i in range(0,len(names),100):
-        for line in call('apt-cache','madison',*names[i:i+100]).splitlines():
-            parts = [v.strip() for v in line.split('|')]
-            if len(parts)>1:
-                available.setdefault(parts[0],set()).add(parts[1])
-    for name in names:
-        if name.startswith(('docker-ce','docker.io','containerd','postgresql-','mysql-server','mariadb-server')):
-            if available.get(name) and versions.get(name) not in available[name]:
-                print('APT candidate differs:',name,flush=True)
-    if dkms and not available.get('linux-headers-'+release) and not Path('/lib/modules',release,'build/Makefile').exists():
-        backup.component_check(not src.get('portable'),'DKMS','linux-headers-'+release)
-        run([*backup.APT_RECOVERY_FLAGS,'-y','install','linux-generic','linux-headers-generic'],timeout=3600)
-        (job/'reboot').write_text(release)
-        return
-    pinned = [n+'='+versions[n] if versions.get(n) in available.get(n,()) else n for n in names]
-    if src.get('portable'):
-        pinned=[]
-        installed=packages(dst['packages'])
-        for name in sorted(set(names)):
-            if name in installed or (name=='linux-headers-'+release and Path('/lib/modules',release,'build/Makefile').exists()):continue
-            backup.component_check(available.get(name),'PACKAGE',name)
-            pinned.append(name)
-    flags = backup.APT_RECOVERY_FLAGS
+    def query(*args):
+        return run(['apt-cache',*args],timeout=180)
+    status=call('dpkg-query','-W',r'-f=${db:Status-Abbrev}\t${binary:Package}\n')
+    installed={line.split('\t')[1] for line in status.splitlines() if line.startswith(('ii \t','hi \t'))}
+    names=package_plan(src,dict(dst,packages=''.join(n+'\tinstalled\n' for n in installed)),backup.protected_package)
+    if dkms:
+        names.append('dkms')
+        if not Path('/lib/modules',release,'build/Makefile').exists():names.append('linux-headers-'+release)
+    notes=list(report.get('warnings',[]))
+    for attempt in range(2):
+        if preflight:
+            try:run(['apt-get','-o','APT::Update::Error-Mode=any','update'],timeout=600)
+            except backup.Failure:
+                report.update(phase='blocked',failed='update')
+                view_update(job,apt=report)
+                backup.component_check(False,'REPO','apt-get')
+        report.update(phase='resolve')
+        view_update(job,apt=report)
+        transitional={n:[p for p in deps if not backup.protected_package(p)] for n,deps in api_read(job/'apt-transitional.json').items()}
+        resolved,replacements,missing,warnings=apt_resolve(names,installed,query,transitional)
+        if not attempt and missing and activate and activate(missing):continue
+        break
+    report.update(available=len(resolved),missing=missing,replacements=replacements,
+                  warnings=sorted(set(notes+warnings)))
+    names=resolved
+    pinned=[n for n in names if n not in installed]
+    flags=backup.APT_RECOVERY_FLAGS
     try:
-        preview = run([*flags,'-s','install',*pinned],capture=True,timeout=240)
-    except backup.Failure:
-        # Keep exact versions for stateful runtimes when relaxing unrelated pins.
-        pinned = [x if x.startswith(('docker','containerd','postgresql','mysql','mariadb','redis','mongodb'))
-                  else x.split('=',1)[0] for x in pinned]
-        preview = run([*flags,'-s','install',*pinned],capture=True,timeout=240)
-    for line in preview.splitlines():
-        require(not line.startswith('Remv '),line)
-        if re.match(r'^Inst \S+ \[',line) and backup.protected_package(line.split()[1]):
-            raise ValueError(line)
+        preview=run([*flags,'-s','install',*pinned],timeout=240) if pinned else ''
+        for line in preview.splitlines():
+            require(not line.startswith('Remv '),line)
+            if re.match(r'^Inst \S+ \[',line) and backup.protected_package(line.split()[1]):
+                raise ValueError(line)
+    except (backup.Failure,ValueError) as error:
+        report.update(phase='blocked',failed='simulation')
+        report['missing']=sorted(set(missing+re.findall(r'(?:Depends: |Conflicts: |Unable to locate package )([a-z0-9][a-z0-9+.:_-]*)',str(error))))
+        view_update(job,apt=report)
+        raise
+    report.update(phase='blocked' if missing else 'checked')
+    view_update(job,apt=report)
+    backup.component_check(not missing,'PACKAGE',','.join(missing))
+    (job/'apt-preview').write_text(preview)
+    if preflight or (not pinned and not dkms):return
     added = job/'apt-added.json'
     new = {line.split()[1] for line in preview.splitlines() if line.startswith('Inst ') and
            not re.match(r'^Inst \S+ \[',line)}
     backup.atomic_json(added,sorted(new | (set(json.loads(added.read_text())) if added.exists() else set())))
-    (job/'apt-preview').write_text(preview)
     # A private mount namespace keeps the system policy intact on interruption.
     policy = job/'deny-start'
     policy.write_text('#!/bin/sh\nexit 101\n')
@@ -1953,7 +2106,7 @@ def install_packages(job,src,dst):
     if created:
         marker.touch(exist_ok=False)
     try:
-        run(['unshare','--mount','--propagation','private','sh','-ec',
+        if pinned:run(['unshare','--mount','--propagation','private','sh','-ec',
              'mount --bind "$1" /usr/sbin/policy-rc.d; shift; exec "$@"','rfs',str(policy),
              *flags,'-y','install',*pinned],timeout=5400)
     finally:
@@ -2108,9 +2261,7 @@ def worker(ident,operation):
             continue
         if name.startswith(('/etc/apt/','/usr/share/keyrings/','/usr/src/'))!=prepare:
             continue
-        if src.get('portable') and name.startswith('/etc/apt/sources.list.d/'):
-            portable_repo(job,src,dst,name)
-            continue
+        if name.startswith(('/etc/apt/','/usr/share/keyrings/')):continue
         path = Path(name)
         require(path.parent.resolve()==path.parent,name)
         staged = job/'stage'/name[1:]
@@ -2156,14 +2307,6 @@ def worker(ident,operation):
         copy_tree(staged,path,[] if store else mapping,exact=store or name in (
             '/var/lib/mysql','/var/lib/postgresql','/var/lib/redis','/var/lib/mongodb'))
     if prepare:
-        extra = [line for line in src.get('legacy','').splitlines() if
-                 line.strip().startswith('deb ') and line not in dst.get('sources','') and
-                 not re.search(r'(?:ubuntu\.com|/ubuntu/?\s)',line)]
-        if extra and not src.get('portable'):
-            dest = Path('/etc/apt/sources.list.d/rfs-'+ident+'.list')
-            checkpoint(job,dest)
-            dest.write_text('\n'.join(extra)+'\n')
-            dest.chmod(0o644)
         install_packages(job,src,dst)
         return
     if s.get('releasing'):return
@@ -3522,7 +3665,6 @@ def main(lang,automatic=None,choice=None,api=None):
                 src['manual']=remote('apt-mark','showmanual').splitlines()
                 src['logical']=sql_catalog(src,remote)
                 backup.component_check(not src['logical'] or not set(dst['dirs']) & {'/var/lib/mysql','/var/lib/postgresql'},'SQL','destination')
-                backup.component_check(not any(line.strip().startswith('deb ') and 'ubuntu.com' not in line and '/ubuntu ' not in line for line in src['legacy'].splitlines()),'REPO','sources.list')
             if s.get('previous'):
                 require(src['machine']==s['machine'],'Repeat source changed')
                 prior = json.loads((root/s['previous']/'target.json').read_text())
@@ -3636,6 +3778,10 @@ def main(lang,automatic=None,choice=None,api=None):
             print(tr('Очистка завершена. На целевом сервере могли сохраниться изменения пакетов, ядра и системы.',
                      'Cleanup finished. Target package, kernel and system changes may remain.'))
             return
+        # Retry preparation independently of the payload manifest. Older
+        # operations never staged disabled repositories or their keyrings.
+        if s['phase'] in ('initial','prepare') and not (s['phase']=='initial' and (job/'cancel-request').exists() and not (api and api['op']=='resume')):
+            prepare_apt(job,src,dst,remote)
         if s['phase']=='initial':
             # A request queued against a previous Worker must never delete
             # staging when the operator explicitly resumes that operation.
