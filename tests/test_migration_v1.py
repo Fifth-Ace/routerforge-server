@@ -16,6 +16,37 @@ import migration as m
 
 
 class MigrationPresentation(unittest.TestCase):
+    def test_stream_records_and_silent_cancel(self):
+        import backup
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        with tempfile.TemporaryDirectory() as tmp,ThreadPoolExecutor(1) as pool:
+            job=Path(tmp)
+            backup.atomic_json(job/'sync.json',dict(run='abc',actions=['stop']))
+            script=r"""import os,time
+os.write(1,b'\r  1,024  50% ')
+os.write(1,b'1.75MB/s   0:00:02 (xfr#2, to-chk=4/10)\r')
+time.sleep(1.5)
+os.write(2,b'  1,536  75%  1.50MB/s  0:00:01\r')
+time.sleep(12)"""
+            work=pool.submit(m.api_transfer,[sys.executable,'-c',script],job,2048)
+            values=set()
+            for _ in range(60):
+                row=m.api_read(job/'stream.json')
+                values.add(row.get('bytes'))
+                if 1536 in values:break
+                time.sleep(.1)
+            m.request_sync(job,'abc','stop')
+            with self.assertRaises(m.TransferStopped):work.result(timeout=8)
+            self.assertTrue({1024,1536}<=values)
+            self.assertEqual((row['processed'],row['files']),(6,2))
+            self.assertEqual(m.api_read(job/'stream.json')['mode'],'cancelled')
+            with patch.object(m,'resume_timer'):
+                (job/'stage').mkdir()
+                (job/'stage/partial').touch()
+                m.clear_initial(job)
+                self.assertFalse((job/'stage').exists())
+
     def test_platform_pair_and_legacy_error(self):
         def host(os_id,version,arch):
             def cmd(*args):
@@ -100,6 +131,7 @@ class MigrationAPI(unittest.TestCase):
             self.assertIn(action,m.api_actions(dict(phase=phase)))
         self.assertNotIn('start',m.api_actions(dict(phase='inventory')))
         self.assertEqual(m.api_progress('  1,024  50%  1.75MB/s   0:00:02'),dict(bytes=1024,percent=50,speed='1.75MB/s'))
+        self.assertEqual(m.api_progress('1,024B  50% 1.75MB/s   0:00:02')['bytes'],1024)
         self.assertIsNone(m.api_progress('not progress'))
 
     def test_status_and_ssh(self):
@@ -859,7 +891,13 @@ class Planner(unittest.TestCase):
         self.assertEqual(phases,['recovering','retry'])
         self.assertTrue(state['source_live'])
 
+    def test_final_pause_restores_source(self):
+        self.exercise_cutover(True)
+
     def test_disconnect_resume_and_undo(self):
+        self.exercise_cutover(False)
+
+    def exercise_cutover(self,pause):
         import contextlib
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
@@ -925,6 +963,16 @@ class Planner(unittest.TestCase):
             stack.enter_context(patch('builtins.print'))
             old = os.umask(0o077)
             stack.callback(os.umask,old)
+            if pause:
+                with patch.object(m,'sync',side_effect=[None,m.TransferStopped('pause')]),self.assertRaises(m.TransferStopped):
+                    m.main('en')
+                after=json.loads(state.read_text())
+                self.assertEqual(after['phase'],'retry')
+                self.assertTrue(after['source_live'])
+                self.assertFalse(after['fenced'])
+                self.assertEqual(active,dict(src=True,dst=False))
+                self.assertEqual(phases,['prepare'])
+                return
             with self.assertRaises(KeyboardInterrupt):
                 m.main('en')
             self.assertEqual(json.loads(state.read_text())['phase'],'final')

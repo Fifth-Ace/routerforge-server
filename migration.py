@@ -133,7 +133,7 @@ def view_result(state,task,view,active,reboot):
         return 'failed',['check']+(['cancel'] if phase=='inventory' else [])
     if (error or '').startswith('COMPAT_') and phase=='ready':
         return 'failed',['cancel']
-    if error=='MIGRATION_INTERRUPTED' or (reboot and error in (None,'MIGRATION_NOT_READY')):return 'paused',actions
+    if task.get('paused') or error=='MIGRATION_INTERRUPTED' or (reboot and error in (None,'MIGRATION_NOT_READY')):return 'paused',actions
     if error or task.get('cleanup'):
         partial=bool(task.get('cleanup') or state.get('published') or phase in ('done','start','resume-source','publish','recovering','retry','returned'))
         return ('partial' if partial else 'failed'),actions
@@ -2140,7 +2140,10 @@ def follow(e,run):
 def migration_lock(root):
     import fcntl
     lock = (root/'migration.lock').open('a')
-    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        raise
     return lock
 
 
@@ -2203,7 +2206,45 @@ def stop_containers(cmd):
     require(not cmd('docker','ps','-q').strip(),'Docker writers still running')
 
 
+class TransferStopped(Exception):
+    pass
+
+
+def sync_lock(job):
+    import fcntl
+    lock=(job/'sync.lock').open('a')
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    return lock
+
+
+def request_sync(job,run,command):
+    import backup
+    with sync_lock(job):
+        control=api_read(job/'sync.json')
+        require(run and run==control.get('run') and command in control.get('actions',[]),'MIGRATION_STALE')
+        require(control.get('request',command)==command,'MIGRATION_BUSY')
+        backup.atomic_json(job/'sync.json',dict(control,request=command))
+
+
 def sync(ssh,peer,stage,paths,final,repair=False):
+    import backup
+    job=stage.parent
+    state=api_read(job.parent/'current.json')
+    run=state.get('apiRun') if state.get('id')==job.name and '-F' in ssh else None
+    if not run:return sync_pass(ssh,peer,stage,paths,final,repair)
+    actions=['pause','stop'] if state['phase']=='initial' else ['pause'] if final else []
+    with sync_lock(job):
+        backup.atomic_json(job/'sync.json',dict(run=run,actions=actions))
+    try:
+        sync_pass(ssh,peer,stage,paths,final,repair)
+    finally:
+        with sync_lock(job):
+            request=api_read(job/'sync.json').get('request')
+            backup.atomic_json(job/'sync.json',{})
+    if request:raise TransferStopped(request)
+
+
+def sync_pass(ssh,peer,stage,paths,final,repair=False):
     # Rebuild the manifest for the cold pass so vanished files are not replayed.
     manifest = stage.parent/('repair-manifest' if repair else 'manifest')
     manifest.write_text(''.join(p[1:]+'\n' for p in paths))
@@ -2217,25 +2258,36 @@ def sync(ssh,peer,stage,paths,final,repair=False):
                  '--exclude=/etc/ssl/private/ssl-cert-snakeoil.key','--exclude=/home/*/.gnupg'])
     if final:
         args.append('--checksum')
-    args.extend(['--timeout=120','--stats','--human-readable','--outbuf=L'])
+    streaming='-F' in ssh and '/dev/null' in ssh
+    args.extend(['--timeout=120','--stats','--outbuf=N' if streaming else '--outbuf=L'])
+    if not streaming:args.append('--human-readable')
     pending=None
     if not final and repair!='missing':
         import shutil
         def estimate():
+            if streaming:
+                result=api_transfer([*args,'--dry-run','--info=progress0,flist2',peer+':/',str(stage)+'/'],stage.parent,None,scan=True)
+                result.check_returncode()
+                return result.stdout
             return subprocess.check_output([*(x for x in args if x!='--human-readable'),'--dry-run','--info=progress0',
                 peer+':/',str(stage)+'/'],text=True,env={**os.environ,'LC_ALL':'C'})
         stats = retry(estimate,(10,12,30,35,255))
-        match = re.search(r'Total transferred file size: ([0-9,]+)',stats)
-        if match:
-            pending = int(match[1].replace(',',''))
+        if streaming:pending=stats.get('Total transferred file size')
+        else:
+            match = re.search(r'Total transferred file size: ([0-9,]+)',stats)
+            if match:pending=int(match[1].replace(',',''))
+        if pending is not None:
             print(f'Staging: {pending//2**20} MiB pending',flush=True)
             require(shutil.disk_usage(stage).free>pending+256*2**20,'Insufficient staging space')
     def transfer():
         argv=[*args,peer+':/',str(stage)+'/']
-        if '-F' in ssh and '/dev/null' in ssh:
+        if streaming:
             job=stage.parent
-            if not repair and not final and pending is not None:view_update(job,planned=pending)
-            result=api_transfer([arg for arg in argv if arg!='--human-readable'],job,pending)
+            if not repair and not final and pending is not None:
+                # A resume estimates only files still needed, not the original plan.
+                previous=api_read(job/'presentation.json').get('planned',0)
+                view_update(job,planned=max(previous,pending))
+            result=api_transfer(argv,job,pending)
         else:
             result=subprocess.run(argv)
         if final or result.returncode!=24:
@@ -2447,18 +2499,39 @@ def api_status():
     rows=view_timing(view,active)
     view.pop('steps',None)
     view.pop('run',None)
-    cancellable=active and task.get('running') and phase in ('inventory','initial') and task.get('op') in ('prepare','resume')
-    return dict(id=ident,phase=phase or 'idle',active=active,actions=['stop'] if cancellable else actions,
+    run=task.get('run')
+    control=api_read(ROOT/ident/'sync.json') if ident and active else {}
+    transfer=api_read(ROOT/ident/'stream.json') if ident else {}
+    events=transfer.pop('events',[])
+    request=None
+    if run and control.get('run')==run:
+        actions=control['actions']
+        request=control.get('request')
+    if active and not task.get('streaming'):
+        transfer=api_read(ROOT/'progress.json')
+        if phase in ('inventory','initial') and task.get('op') in ('prepare','resume'):actions=['stop']
+    elif transfer.get('run')!=run or not run:transfer={}
+    if transfer:
+        transfer['age']=max(0,int(time.time()-(transfer.get('lastActivity') or transfer.get('started') or time.time())))
+        if not active:transfer.update(eta=None,speed=None)
+        if active and transfer['age']>=15 and transfer.get('mode') in ('waiting','transfer'):
+            transfer.update(mode='idle',eta=None,speed=None)
+    if not active and phase=='initial' and task.get('streaming') and 'cancel' in actions:
+        actions=['resume','stop']
+    before=phase in ('inventory','initial','prepare','ready')
+    source='unchanged' if before else 'unknown'
+    destination='staging' if before and phase!='inventory' else 'unchanged' if before else 'unverified'
+    return dict(id=ident,phase=phase or 'idle',active=active,actions=actions,requested=request,events=events,
                 outcome=outcome,supported=SUPPORTED,summary=view,steps=rows,
                 workSeconds=round(sum(x['seconds'] or 0 for x in rows),1),
                 host=state.get('host',''),user=state.get('user','root'),port=state.get('port',22),
                 source=state.get('api_source',''),mode=state.get('api_mode','ssh'),
                 sourceState='stopped' if state.get('sourceStopped') and state.get('fenced') else
-                    'stopping' if state.get('fenced') else 'restored' if state.get('source_live') or state.get('source_recovered') else 'unknown',
-                destinationState='verified' if phase=='done' and view.get('accepted') else ('stopped' if phase=='returned' else 'unverified'),
+                    'stopping' if state.get('fenced') else 'restored' if state.get('source_live') or state.get('source_recovered') else source,
+                destinationState='verified' if phase=='done' and view.get('accepted') else ('stopped' if phase in ('returned','retry') else destination),
                 reboot=reboot,log=log[-60:],
                 elapsed=max(0,int(task.get('ended',time.time())-task.get('started',time.time()))),
-                task=task,transfer=api_read(ROOT/'progress.json') if active and task else {})
+                task=task,transfer=transfer)
 
 
 def api_issue():
@@ -2739,7 +2812,7 @@ def api_queue(req,op):
                 backup.atomic_json(ROOT/'progress.json',{})
                 raise
         backup.atomic_json(folder/'request.json',spec)
-        task=dict(run=run,op=op,started=started,running=True,host=host,mode=spec['mode'],source=source,port=port,user=user)
+        task=dict(run=run,op=op,started=started,streaming=True,running=True,host=host,mode=spec['mode'],source=source,port=port,user=user)
         backup.atomic_json(ROOT/'api.json',task)
         backup.atomic_json(ROOT/'progress.json',{})
         call('systemd-run','--collect','--quiet','--unit=rfs-mig-'+run,'--property=Type=exec',
@@ -2750,6 +2823,14 @@ def api_queue(req,op):
     except Exception:
         shutil.rmtree(folder,ignore_errors=True)
         raise
+
+
+def clear_initial(job):
+    import shutil
+    resume_timer(job.name,False)
+    for name in ('stage','builds'):
+        folder=job/name
+        if folder.exists():shutil.rmtree(folder)
 
 
 def api_rpc(req):
@@ -2771,10 +2852,24 @@ def api_rpc(req):
         require(isinstance(ticket,str) and API_ID.fullmatch(ticket),'MIGRATION_TICKET')
         if (API_RUN/ticket/'key').is_file():api_expire(ticket)
         return {'discarded':True}
-    if op=='stop':
+    if op in ('pause','stop'):
         status=api_status()
-        require('stop' in status['actions'] and req.get('id')==status['id'],'MIGRATION_STALE')
-        (ROOT/status['id']/'cancel-request').touch(mode=0o600)
+        require(op in status['actions'] and req.get('id')==status['id'],'MIGRATION_STALE')
+        job=ROOT/status['id']
+        task=status['task']
+        if task.get('streaming'):
+            require(req.get('run')==task['run'],'MIGRATION_STALE')
+            if status['active']:request_sync(job,task['run'],op)
+            else:
+                with migration_lock(ROOT):
+                    state=api_read(ROOT/'current.json')
+                    require(op=='stop' and state.get('phase')=='initial' and state.get('id')==job.name and
+                            api_read(ROOT/'api.json').get('run')==task['run'] and not api_status_unlocked(),'MIGRATION_STALE')
+                    clear_initial(job)
+                    backup.atomic_json(ROOT/'current.json',dict(state,phase='cancelled'))
+                    task.pop('error',None)
+                    backup.atomic_json(ROOT/'api.json',dict(task,paused=False,cancelled=True))
+        else:(job/'cancel-request').touch(mode=0o600)
         return {'requested':True}
     require(op in API_ACTIONS or op=='check','MIGRATION_ACTION')
     with migration_lock(ROOT):
@@ -2791,7 +2886,7 @@ def api_status_unlocked():
 def api_transport(spec):
     folder=API_RUN/spec['run']
     known=folder/'known' if spec['lease'] else ROOT/'known_hosts'
-    ssh=['ssh','-F','/dev/null','-p',str(spec['port']),'-o','ControlMaster=auto','-o','ControlPersist=60',
+    ssh=['ssh','-F','/dev/null','-p',str(spec['port']),'-o','ControlMaster=auto','-o','ControlPersist=60','-o','Compression=no',
          '-S',str(folder/'socket'),'-o','ConnectTimeout=15','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3',
          '-o','UserKnownHostsFile='+str(known),'-o','GlobalKnownHostsFile=/dev/null','-o','NumberOfPasswordPrompts=1']
     if spec['lease']:ssh.extend(['-4','-o','HostKeyAlias=rfs-peer','-o','StrictHostKeyChecking=yes'])
@@ -2838,6 +2933,9 @@ def api_run(run):
                 if stage.exists():shutil.rmtree(stage)
             elif op=='return':require(state.get('phase')=='returned','MIGRATION_NOT_RETURNED')
             else:require(state.get('phase') in ('done','ready'),'MIGRATION_INCOMPLETE')
+    except TransferStopped as exc:
+        require(exc.args[0]=='pause','MIGRATION_STALE')
+        task.update(paused=True,phase=api_read(ROOT/'current.json').get('phase'))
     except Exception as exc:
         if isinstance(exc,subprocess.CalledProcessError):
             task['error']='MIGRATION_SSH_FAILED' if exc.returncode==255 else 'MIGRATION_COMMAND_RC_'+str(exc.returncode)
@@ -2854,39 +2952,124 @@ def api_run(run):
         shutil.rmtree(folder,ignore_errors=True)
         state=api_read(ROOT/'current.json')
         if state.get('apiRun')==run:
-            result='paused' if (ROOT/state['id']/'reboot').exists() and task.get('error')=='MIGRATION_NOT_READY' else 'failed' if task.get('error') else 'success'
+            result='paused' if task.get('paused') or (ROOT/state['id']/'reboot').exists() and task.get('error')=='MIGRATION_NOT_READY' else 'failed' if task.get('error') else 'success'
             view_step(ROOT/state['id'],run,outcome=result)
         task.update(running=False,ended=time.time())
         backup.atomic_json(ROOT/'api.json',task)
 
 
 def api_progress(line):
-    match=re.match(r'^\s*([\d,]+)\s+(\d+)%\s+([\d.]+\w*/s)',line)
+    match=re.match(r'^\s*([\d,]+)\s*B?\s+(\d+)%\s+([\d.,]+\s*[kMGTP]?i?B/s)',line,re.I)
     if not match:return None
     return dict(bytes=int(match[1].replace(',','')),percent=int(match[2]),speed=match[3])
 
 
-def api_transfer(argv,job,pending):
-    import backup
-    path=ROOT/'progress.json'
-    data=api_read(job/'presentation.json')
-    latest={}
-    total={}
-    backup.atomic_json(path,{'total':pending})
-    with subprocess.Popen(argv,stdout=subprocess.PIPE,text=True,errors='replace',env={**os.environ,'LC_ALL':'C'}) as proc:
-        for line in proc.stdout:
-            progress=api_progress(line)
-            if progress:
-                latest=dict(progress,total=pending)
-                backup.atomic_json(path,latest)
-            match=re.match(r'(Total bytes received|Total transferred file size): ([0-9,]+)',line)
-            if match:total[match[1]]=int(match[2].replace(',',''))
-        code=proc.wait()
-        if 'Total bytes received' in total:
-            view_update(job,received=data.get('received',0)+total['Total bytes received'],
-                        transferred=data.get('transferred',0)+total.get('Total transferred file size',0))
-        backup.atomic_json(path,{})
-        return subprocess.CompletedProcess(argv,code)
+def stop_group(proc):
+    import signal
+    # Give rsync's cleanup handler time to rename the partial file before
+    # escalating. The multiplexed master and lease are outside this group.
+    for sig,timeout in ((signal.SIGINT,4),(signal.SIGTERM,2),(signal.SIGKILL,2)):
+        try:os.killpg(proc.pid,sig)
+        except ProcessLookupError:break
+        try:proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:continue
+        try:os.killpg(proc.pid,0)
+        except ProcessLookupError:break
+    proc.wait()
+
+
+def api_transfer(argv,job,pending,scan=False):
+    import backup,selectors
+    path=job/'stream.json'
+    control=api_read(job/'sync.json')
+    started=time.monotonic()
+    stage='scan' if scan else 'verify' if '--checksum' in argv else 'waiting'
+    live=dict(run=control.get('run'),mode=stage,total=pending,started=time.time(),lastActivity=None)
+    totals={}
+    history=api_read(path).get('events',[])
+    last_write=last_log=0
+    dirty=True
+
+    def publish(force=False):
+        nonlocal last_write,last_log,dirty
+        now=time.monotonic()
+        if not force and (not dirty or now-last_write<1):return
+        if force or now-last_log>=10:
+            history.append({k:live[k] for k in ('mode','bytes','speed','files') if k in live}|dict(at=time.time()))
+            del history[:-48]
+            last_log=now
+        backup.atomic_json(path,dict(live,events=history))
+        last_write=now
+        dirty=False
+
+    def consume(raw):
+        nonlocal dirty
+        line=raw.decode('ascii','replace').strip()
+        if not line:return
+        stat=re.match(r'^(Total bytes received|Total transferred file size|Number of regular files transferred|Literal data|Matched data): ([0-9,]+)',line)
+        if stat:
+            totals[stat[1]]=int(stat[2].replace(',',''))
+        progress=api_progress(line)
+        if progress and not scan:
+            size=progress['bytes']
+            # progress2's denominator includes skipped files. Prefer the
+            # measured dry-run delta. Do not invent a total for cold checksum.
+            total=live['total']
+            if total is not None and size>total:total=None
+            elapsed=time.monotonic()-started
+            average=int(size/elapsed) if elapsed>0 else None
+            percent=round(100*size/total,2) if total else None
+            eta=round((total-size)/average) if total and average else None
+            live.setdefault('files',0)
+            live.update(mode='transfer',bytes=size,total=total,percent=percent,speed=progress['speed'],
+                        average=average,eta=eta)
+            count=re.search(r'xfr#([\d,]+)',line)
+            if count:live['files']=int(count[1].replace(',',''))
+            checked=re.search(r'to-chk=([\d,]+)/([\d,]+)',line)
+            if checked:
+                left,all_files=(int(s.replace(',','')) for s in checked.groups())
+                live['processed']=all_files-left
+                live['entries']=all_files
+        elif 'file list' not in line and not stat:return
+        live['lastActivity']=time.time()
+        dirty=True
+
+    publish(True)
+    with selectors.DefaultSelector() as selector, subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+            bufsize=0,start_new_session=True,env={**os.environ,'LC_ALL':'C'}) as proc:
+        try:
+            for stream in (proc.stdout,proc.stderr):selector.register(stream,selectors.EVENT_READ,b'')
+            checked_at=0
+            while selector.get_map() or proc.poll() is None:
+                now=time.monotonic()
+                if now-checked_at>=.2:
+                    checked_at=now
+                    request=api_read(job/'sync.json').get('request')
+                    if request:
+                        stop_group(proc)
+                        live.update(mode='paused' if request=='pause' else 'cancelled')
+                        publish(True)
+                        raise TransferStopped(request)
+                for key,_ in selector.select(.2):
+                    chunk=os.read(key.fd,65536)
+                    parts=re.split(b'[\r\n]',key.data+chunk)
+                    if chunk:selector.modify(key.fileobj,key.events,parts.pop()[-4096:])
+                    else:selector.unregister(key.fileobj)
+                    for line in parts:consume(line)
+                publish()
+            code=proc.wait()
+        finally:
+            if proc.poll() is None:stop_group(proc)
+    if not scan and 'Total bytes received' in totals:
+        data=api_read(job/'presentation.json')
+        view_update(job,received=data.get('received',0)+totals['Total bytes received'],
+                    transferred=data.get('transferred',0)+totals.get('Total transferred file size',0))
+    if not scan and 'Total transferred file size' in totals:
+        live.update(bytes=totals['Total transferred file size'],files=totals.get('Number of regular files transferred',live.get('files')))
+    live.update(mode='complete' if code==0 else 'interrupted',lastActivity=time.time())
+    publish(True)
+    return subprocess.CompletedProcess(argv,code,stdout=totals)
+
 
 def main(lang,automatic=None,choice=None,api=None):
     import backup
@@ -3156,11 +3339,17 @@ def main(lang,automatic=None,choice=None,api=None):
                      'Cleanup finished. Target package, kernel and system changes may remain.'))
             return
         if s['phase']=='initial':
-            if not (api and (job/'cancel-request').exists()):
-                sync(ssh,peer,stage,s['paths'],False)
-            if api and (job/'cancel-request').exists():
-                import shutil
-                shutil.rmtree(stage)
+            # A request queued against a previous Worker must never delete
+            # staging when the operator explicitly resumes that operation.
+            if api and api['op']=='resume':(job/'cancel-request').unlink(missing_ok=True)
+            cancel=api and (job/'cancel-request').exists()
+            if not cancel:
+                try:sync(ssh,peer,stage,s['paths'],False)
+                except TransferStopped as exc:
+                    if exc.args[0]!='stop':raise
+                    cancel=True
+            if cancel:
+                clear_initial(job)
                 phase('cancelled')
                 return
             phase('prepare')

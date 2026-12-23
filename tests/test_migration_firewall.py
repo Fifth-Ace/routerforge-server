@@ -108,6 +108,120 @@ class RestrictedTransport(unittest.TestCase):
         m.api_revoke(grant['lease'])
         self.clean(grant)
 
+    def test_stream_pause_resume(self):
+        import backup
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        import hashlib
+        ident='a'*32
+        job=self.root/ident
+        stage=job/'stage'
+        stage.mkdir(parents=True)
+        data=self.root/'payload'
+        # Distinct blocks prevent an all-zero sparse fixture from matching
+        # almost the whole file against a tiny retained prefix on resume.
+        with data.open('wb') as f:
+            for _ in range(512):f.write(os.urandom(4*1024**2))
+        dest=stage/str(data)[1:]
+        size=data.stat().st_size
+        self.assertEqual(size,2**31)
+        print(m.call('rsync','--version').splitlines()[0],flush=True)
+        parse=m.api_progress
+        samples_seen=[]
+        def record(line):
+            if '%' in line and len(samples_seen)<4:
+                samples_seen.append(line[:160])
+                print('RSYNC SAMPLE',repr(line[:160]),flush=True)
+            return parse(line)
+        original=m.api_transfer
+        results=[]
+        def limited(argv,*args,**kwargs):
+            result=original([argv[0],'--bwlimit=32768',*argv[1:]],*args,**kwargs)
+            if not kwargs.get('scan'):results.append(result.stdout)
+            return result
+        with patch.object(m,'api_progress',record),patch.object(m,'ROOT',self.root),patch.object(m,'API_RUN',backup.private_dir(self.root/'run')),patch.object(m,'api_transfer',limited),ThreadPoolExecutor(1) as pool:
+            for attempt in range(2):
+                grant,ssh,peer,folder=self.grant(ttl=300)
+                owner=m.hold_lease(ssh,peer,grant['lease'])
+                run=folder.name
+                task=dict(run=run,op='resume',started=time.time(),streaming=True,running=True)
+                backup.atomic_json(self.root/'api.json',task)
+                backup.atomic_json(self.root/'current.json',dict(apiRun=run,phase='initial',id=ident))
+                work=None
+                try:
+                    with m.migration_lock(self.root):
+                        work=pool.submit(m.sync,ssh,peer,stage,[str(data)],False)
+                        samples=set()
+                        for _ in range(160):
+                            if work.done():work.result();self.fail('No progress before exit')
+                            status=m.api_rpc(dict(action='migration-status'))
+                            row=status['transfer']
+                            if row.get('bytes') and row.get('eta') and row.get('speed'):
+                                samples.add(row['bytes'])
+                                if len(samples)>=2 and row['bytes']>64*1024**2:break
+                            time.sleep(.2)
+                        self.assertGreaterEqual(len(samples),2,row)
+                        self.assertEqual(row['total'],size)
+                        self.assertGreater(row['average'],0)
+                        self.assertGreater(row['percent'],0)
+                        self.assertTrue(status['events'])
+                        print('LIVE',attempt,row,flush=True)
+                        if not attempt:
+                            before=time.monotonic()
+                            with self.assertRaisesRegex(ValueError,'STALE'):
+                                m.request_sync(job,'b'*32,'pause')
+                            m.api_rpc(dict(action='migration-pause',id=ident,run=run))
+                            with self.assertRaises(m.TransferStopped):work.result(timeout=10)
+                            print('PAUSE seconds',time.monotonic()-before,flush=True)
+                            self.assertLess(time.monotonic()-before,10)
+                            partial=dest.stat().st_size
+                            self.assertTrue(0<partial<size)
+                        else:work.result(timeout=200)
+                finally:
+                    if work is not None and not work.done():
+                        try:m.request_sync(job,run,'pause')
+                        except ValueError:pass
+                        work.exception(timeout=12)
+                    released=m.release_lease(owner)
+                    if sys.exc_info()[0] is None:self.assertTrue(released)
+                    self.clean(grant)
+                    m.api_expire(run)
+                    self.assertFalse((folder/'identity').exists())
+                if not attempt:
+                    backup.atomic_json(self.root/'api.json',dict(task,running=False,paused=True))
+                    self.assertEqual(m.api_status()['outcome'],'paused')
+            print('VERIFY partial',partial,'stats',results,flush=True)
+            self.assertGreater(results[0]['Matched data'],partial//2)
+            self.assertLess(results[0]['Literal data'],size-partial//2)
+            for path in (data,dest):
+                with path.open('rb') as f:
+                    digest=hashlib.file_digest(f,'sha256').digest()
+                    if path==data:expected=digest
+                    else:self.assertEqual(digest,expected)
+            dest.unlink()
+            grant,ssh,peer,folder=self.grant()
+            owner=m.hold_lease(ssh,peer,grant['lease'])
+            run=folder.name
+            backup.atomic_json(self.root/'api.json',dict(task,run=run,started=time.time()))
+            backup.atomic_json(self.root/'current.json',dict(apiRun=run,phase='initial',id=ident))
+            try:
+                with m.migration_lock(self.root):
+                    work=pool.submit(m.sync,ssh,peer,stage,[str(data)],False)
+                    for _ in range(100):
+                        current=m.api_status()['transfer']
+                        if current.get('bytes'):break
+                        time.sleep(.2)
+                    self.assertTrue(current.get('bytes'))
+                    m.api_rpc(dict(action='migration-stop',id=ident,run=run))
+                    with self.assertRaisesRegex(m.TransferStopped,'stop'):work.result(timeout=10)
+                    m.clear_initial(job)
+                    self.assertFalse(stage.exists())
+                    self.assertEqual(data.stat().st_size,size)
+            finally:
+                self.assertTrue(m.release_lease(owner))
+                self.clean(grant)
+                m.api_expire(run)
+
     def test_worker_disconnect(self):
         grant,ssh,peer,_=self.grant()
         owner=m.hold_lease(ssh,peer,grant['lease'])
