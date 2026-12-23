@@ -171,7 +171,22 @@ def exercise_saved_prepare(root,release,source_apt):
         stack.enter_context(patch.object(b,'runs',return_value=[]))
         m.main('en',choice='2',api=api)
         assert m.api_read(m.ROOT/'current.json')['phase']=='ready'
-        m.main('en',choice='2',api=dict(api,op='start',run='b'*32))
+        # Re-open a legacy rollback checkpoint without replaying either
+        # primary transfer or successful package installation.
+        ready=m.api_read(m.ROOT/'current.json')
+        added=m.api_read(job/'apt-added.json')
+        assert 'containerd.io' in added and 'bind9-dnsutils' in added
+        (job/'apt-preview').write_text('')
+        ready.pop('action',None)
+        ready.update(phase='undo',undo_stop=False)
+        b.atomic_json(m.ROOT/'current.json',ready)
+        with patch.object(m,'prepare_apt',side_effect=AssertionError('repeated package preparation')),patch.object(
+                m,'undo_packages',side_effect=AssertionError('unexpected package removal')):
+            m.main('en',choice='2',api=dict(api,op='retry',run='d'*32))
+            assert m.api_read(m.ROOT/'current.json')['phase']=='ready'
+            m.main('en',choice='2',api=dict(api,op='start',run='b'*32))
+        assert m.api_read(job/'apt-added.json')==added
+        print('LEGACY APT REUSE PASS',len(added),flush=True)
     result=m.api_read(m.ROOT/'current.json')
     view=m.api_read(job/'presentation.json')
     assert result['phase']=='deferred' and result['source_live'] and passes==[True]

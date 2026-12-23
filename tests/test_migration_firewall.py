@@ -76,6 +76,110 @@ class RestrictedTransport(unittest.TestCase):
         self.assertEqual(self.original,self.inside('nft','list','table','inet','fixture'))
         self.assertTrue(m.api_revoke(grant['lease'])['revoked'])
 
+    def test_ready_undo_resume_token(self):
+        import backup,contextlib
+        from unittest.mock import patch
+        ident=uuid.uuid4().hex
+        root=self.root/'migration'
+        job=backup.private_dir(root/ident)
+        root.chmod(0o700)
+        stage=backup.private_dir(job/'stage')
+        payload=self.root/'payload'
+        payload.mkdir()
+        (payload/'retained').write_bytes(os.urandom(65536))
+        path=str(payload)
+        staged=stage/path[1:]
+        staged.mkdir(parents=True)
+        (staged/'retained').write_bytes((payload/'retained').read_bytes())
+        inode=(staged/'retained').stat().st_ino
+        target=self.root/'destination'
+        name='rfs-resume-'+ident+'.service'
+        unit=Path('/run/systemd/system')/name
+        unit.write_text('[Service]\nExecStart=/usr/bin/sleep infinity\n')
+        def cleanup():
+            subprocess.run(['systemctl','stop',name])
+            unit.unlink(missing_ok=True)
+            (Path('/etc/systemd/system')/(name+'.d')/('90-rfs-'+ident+'.conf')).unlink(missing_ok=True)
+            m.call('systemctl','daemon-reload')
+        self.addCleanup(cleanup)
+        m.call('systemctl','daemon-reload')
+        m.call('systemctl','start',name)
+        machine=m.call('cat','/etc/machine-id')
+        common=dict(enabled='',apps=[],docker=[],route='',dirs=[],mounts=[],users='',groups='',dkms='',machine=machine,packages='')
+        backup.atomic_json(job/'source.json',dict(common,apps=[name]))
+        backup.atomic_json(job/'target.json',common)
+        backup.atomic_json(root/'current.json',dict(id=ident,phase='ready',paths=[path],units=[name],
+            machine=machine,host=self.host,port=2222,key='',defer=True,api_mode='token',api_source='fixture'))
+        (job/'operation.log').write_text('1 prepare\n2 prepare\n3 ready\n')
+        (job/'manifest').write_text(path[1:]+'\n')
+        backup.atomic_json(job/'dependencies.json',dict(roots=[path],mandatory={path:['dir']},required={}))
+        backup.atomic_json(job/'presentation.json',dict(prepared=True,repairRequired=['Python / editable']))
+        (job/'apt-preview').touch()
+        lib=m.call('dpkg-query','-W',r'-f=${binary:Package}','libpopt0').strip()
+        backup.atomic_json(job/'apt-added.json',[lib])
+        original=m.call
+        def local(*args):
+            if args[0]=='systemctl' and name in args:return 'inactive' if 'ActiveState' in args else 'not-found'
+            return original(*args)
+        def run(action):
+            grant,ssh,peer,folder=self.grant()
+            spec=dict(op=action,run=folder.name,host=self.host,user='root',id=ident,source='fixture',
+                      port=grant['port'],lease=grant['lease'],mode='token',defer=True)
+            backup.atomic_json(folder/'request.json',spec)
+            backup.atomic_json(root/'api.json',dict(op=action,run=folder.name,started=time.time(),running=True,streaming=True))
+            try:m.api_run(folder.name)
+            finally:self.clean(grant)
+        def dispatch(s):
+            if s['phase']=='undo':
+                with patch.object(backup,'deploy_command',side_effect=AssertionError('unexpected removal')):
+                    m.worker(ident,'undo')
+            else:m.worker(ident,s['phase'])
+        def broken(*args):
+            original('sh','-c','echo "fixture command failed" >&2; exit 42')
+        def expect(phase):
+            self.assertEqual(m.api_read(root/'current.json')['phase'],phase)
+            self.assertEqual((staged/'retained').stat().st_ino,inode)
+            self.assertEqual(original('systemctl','is-active',name).strip(),'active')
+            self.assertEqual(original('dpkg-query','-W',r'-f=${db:Status-Abbrev}',lib).strip(),'ii')
+        copy=m.copy_tree
+        def deploy(src,dst,*args,**kwargs):
+            self.assertEqual(dst,payload)
+            copy(src,target,*args,**kwargs)
+        sync=m.sync
+        def transfer(*args,**kw):
+            self.assertTrue(args[4] or kw.get('repair'))
+            if args[4]:
+                self.assertEqual(original('systemctl','show','--value','-p','ActiveState',name).strip(),'inactive')
+            sync(*args,**kw)
+        with contextlib.ExitStack() as stack:
+            for field,value in dict(ROOT=root,UNIT_DIR=backup.private_dir(self.root/'units'),call=local,
+                    dispatch=dispatch,copy_tree=deploy,sync=transfer,refresh_manifest=lambda *a:[path],
+                    source_checks=lambda *a:[]).items():stack.enter_context(patch.object(m,field,value))
+            for field in ('prepare_runtime','resume_timer','verify_firewall_stage','checkpoint'):
+                stack.enter_context(patch.object(m,field))
+            stack.enter_context(patch.object(backup,'runs',return_value=[]))
+            with patch.object(m,'prepare_runtime',side_effect=broken),self.assertRaises(subprocess.CalledProcessError):run('start')
+            expect('ready')
+            with self.assertRaisesRegex(ValueError,'Remv'):run('cancel')
+            expect('undo')
+            report=m.api_read(job/'presentation.json')
+            self.assertEqual(report['originalError']['rc'],42)
+            self.assertIn('fixture command failed',report['originalError']['detail'])
+            self.assertIn('Remv',report['rollbackError']['detail'])
+            self.assertIn('retry',m.api_status()['actions'])
+            run('retry')
+            expect('ready')
+            with patch.object(m,'sync',side_effect=broken),self.assertRaises(subprocess.CalledProcessError):run('start')
+            expect('retry')
+            (payload/'changed').write_text('cold')
+            run('retry')
+            expect('deferred')
+            self.assertEqual((target/'changed').read_text(),'cold')
+            self.assertTrue(m.api_read(root/'current.json')['source_live'])
+            self.assertEqual(m.api_status()['outcome'],'partial')
+            self.assertTrue((self.root/'units'/(name+'.d')/('90-rfs-'+ident+'.conf')).exists())
+            print('READY UNDO PASS / renewed SSH / APT retained / source restored / deferred',flush=True)
+
     def test_scoped_transfer_retry_and_cancel(self):
         grant,ssh,peer,folder=self.grant()
         m.transport_probe(ssh,peer)

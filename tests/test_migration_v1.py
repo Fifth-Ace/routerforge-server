@@ -746,6 +746,17 @@ class Planner(unittest.TestCase):
             return struct.pack('<IHHIHHI',2,2,a,991,2,b,992)
         self.assertEqual(m.mapped_acl(encode(4,6),{2:{991:992,992:991}}),encode(6,4))
 
+    def test_narrow_replacement(self):
+        import backup
+        self.assertEqual(m.native_package('libavdevice62:amd64'),'libavdevice62')
+        self.assertEqual(m.native_package('libavdevice62:i386'),'libavdevice62:i386')
+        with patch.object(m,'call',return_value='optional'):
+            plan='Remv dnsutils [1]\nInst bind9-dnsutils (2 Ubuntu)\n'
+            self.assertNotIn('--no-remove',m.replacement_flags(plan,set()))
+            self.assertIn('--no-remove',backup.APT_RECOVERY_FLAGS)
+            for extra,owned in [('',{'dnsutils'}),('Remv openssh-server [1]',set()),('Remv libavdevice62 [1]',set())]:
+                with self.assertRaises(ValueError):m.replacement_flags(plan+extra,owned)
+
     def test_partial_apt(self):
         import backup
         def run(argv,**kw):

@@ -40,7 +40,7 @@ def validate(names, units):
 
 
 def call(*args):
-    return subprocess.check_output(args, text=True)
+    return subprocess.check_output(args, text=True,stderr=subprocess.PIPE,errors='replace')
 
 
 
@@ -131,9 +131,6 @@ def view_result(state,task,view,active,reboot):
     if active:return 'running',[]
     if incompatible and phase in ('inventory',None,'cancelled'):
         return 'failed',['check']+(['cancel'] if phase=='inventory' else [])
-    if (error or '').startswith('COMPAT_') and phase=='ready' and not error.startswith(
-            ('COMPAT_VENV','COMPAT_WHEEL','COMPAT_ELF','COMPAT_LIBRARY','COMPAT_GLIBC','COMPAT_ARCH')):
-        return 'failed',['cancel']
     if task.get('paused') or error=='MIGRATION_INTERRUPTED' or (reboot and error in (None,'MIGRATION_NOT_READY')):return 'paused',actions
     if error or task.get('cleanup'):
         partial=bool(task.get('cleanup') or state.get('published') or phase in ('done','start','resume-source','publish','recovering','retry','returned'))
@@ -1453,7 +1450,7 @@ def retry(action, transient=(255,)):
             return action()
         except subprocess.CalledProcessError as error:
             if error.returncode not in transient or attempt==2:
-                raise RuntimeError(f'Transport/command failed (rc={error.returncode})') from None
+                raise RuntimeError(f'Transport/command failed (rc={error.returncode})') from error
             print(f'Connection interrupted. Retry {attempt+1}/2',flush=True)
             time.sleep(2**(attempt+1))
 
@@ -1823,7 +1820,7 @@ def recover_source(s,src,remote,phase):
             print('Target firewall rollback incomplete:',type(error).__name__,flush=True)
     if not s.get('source_live'):
         restore_source(s,src,remote)
-    s.update(fenced=False,docker_frozen=False,source_recovered=True,source_live=True)
+    s.update(fenced=False,docker_frozen=False,sourceStopped=False,quiescing=False,source_recovered=True,source_live=True)
     phase('retry')
     print('Source restored. Target fenced. Staging retained. Target packages and system changes remain.')
 
@@ -2142,10 +2139,38 @@ def prepare_apt(job,src,dst,remote):
     install_packages(job,src,dst,report,activate)
 
 
-def simulate_packages(run,names,critical):
+def native_package(name):
+    # All supported destinations are amd64. Preserve foreign multiarch names.
+    return name.removesuffix(':amd64')
+
+
+def replacement_flags(preview,owned):
+    import backup
+    flags=backup.APT_RECOVERY_FLAGS
+    removed={native_package(row.split()[1]) for row in preview.splitlines() if row.startswith(('Remv ','Purg '))}
+    if not removed:return flags
+    installing={native_package(row.split()[1]) for row in preview.splitlines() if row.startswith('Inst ')}
+    for old in removed:
+        replacement={'dnsutils':'bind9-dnsutils','libgl1-mesa-glx':'libgl1'}.get(old)
+        if old.startswith('lib') and old+'t64' in installing:replacement=old+'t64'
+        require(replacement in installing and old not in owned and not backup.protected_package(old),
+                'Unexpected package removal: '+old)
+        priority=call('dpkg-query','-W',r'-f=${Essential} ${Protected} ${Priority}',old)
+        require(not set(priority.split()) & {'yes','required','important'},'Protected package: '+old)
+    return [arg for arg in flags if arg!='--no-remove']
+
+
+def simulate_packages(run,names,critical,owned=()):
     import backup
     def preview(batch):
-        return run([*backup.APT_RECOVERY_FLAGS,'-s','install',*batch],timeout=240) if batch else ''
+        if not batch:return ''
+        flags=backup.APT_RECOVERY_FLAGS
+        try:return run([*flags,'-s','install',*batch],timeout=240)
+        except backup.Failure as error:
+            if not re.search('without removing|removal is disabled|Packages need to be removed',str(error),re.I):raise
+            plan=run([*[x for x in flags if x!='--no-remove'],'-s','install',*batch],timeout=240)
+            replacement_flags(plan,owned)
+            return plan
     def attempt(batch):
         try:return preview(batch)
         except backup.Failure as error:
@@ -2220,11 +2245,12 @@ def install_packages(job,src,dst,report=None,activate=None):
     pinned=[n for n in names if n not in installed]
     flags=backup.APT_RECOVERY_FLAGS
     try:
-        pinned,conflicts,preview=simulate_packages(run,pinned,critical if src.get('portable') else set(pinned))
+        owned={native_package(n) for n in api_read(job/'apt-added.json')}
+        pinned,conflicts,preview=simulate_packages(run,pinned,critical if src.get('portable') else set(pinned),owned)
+        flags=replacement_flags(preview,owned)
         names=[n for n in names if n not in conflicts]
         report['available']-=len(conflicts)
         for line in preview.splitlines():
-            require(not line.startswith('Remv '),line)
             if re.match(r'^Inst \S+ \[',line) and backup.protected_package(line.split()[1]):
                 raise ValueError(line)
     except (backup.Failure,ValueError) as error:
@@ -2236,7 +2262,20 @@ def install_packages(job,src,dst,report=None,activate=None):
     report.update(phase='blocked' if missing else 'checked')
     view_update(job,apt=report)
     backup.component_check(not missing,'PACKAGE',','.join(missing))
-    (job/'apt-preview').write_text(preview)
+    plan=job/'apt-plan.json'
+    if preflight:
+        backup.atomic_json(plan,dict(packages=names,preview=preview))
+    elif plan.exists():
+        saved=api_read(plan)
+        required={native_package(n) for n in saved['packages']}
+        current={native_package(n) for n in names}
+        present={native_package(n) for n in installed}
+        require(required-present==current-present,'APT dependency plan changed')
+        if pinned:
+            def changes(text):
+                return sorted(row for row in text.splitlines() if row.startswith(('Inst ','Remv ','Purg ')))
+            require(changes(saved['preview'])==changes(preview),'APT transaction changed')
+    if preview or not (job/'apt-preview').exists():(job/'apt-preview').write_text(preview)
     if preflight or (not pinned and not dkms):return
     added = job/'apt-added.json'
     new = {line.split()[1] for line in preview.splitlines() if line.startswith('Inst ') and
@@ -2260,7 +2299,7 @@ def install_packages(job,src,dst,report=None,activate=None):
     installed = packages(call('dpkg-query','-W',r'-f=${binary:Package}\t${Version}\n'))
     for package in names:
         if package=='linux-headers-'+release and Path('/lib/modules',release,'build/Makefile').exists():continue
-        require(package in installed or package.split(':')[0] in installed,'Missing package '+package)
+        require(native_package(package) in {native_package(n) for n in installed},'Missing package '+package)
     backup.atomic_json(job/'version-differences.json',{n:[v,installed.get(n)] for n,v in versions.items()
                         if not backup.protected_package(n) and installed.get(n)!=v})
     if dkms:
@@ -2283,15 +2322,17 @@ def undo_packages(job,dst):
     added = job/'apt-added.json'
     if not added.exists():
         return
-    original = set(packages(dst['packages']))
+    original = {native_package(n) for n in packages(dst['packages'])}
     installed = set(call('dpkg-query','-W',r'-f=${db:Status-Abbrev}${binary:Package}\n').splitlines())
-    remove = sorted(n for n in json.loads(added.read_text()) if n not in original and
-                    not backup.protected_package(n) and 'ii '+n in installed)
+    present={native_package(row[3:]) for row in installed if row.startswith('ii ')}
+    remove=sorted({native_package(n) for n in json.loads(added.read_text())} & present - original)
+    remove=[n for n in remove if not backup.protected_package(n)]
     if remove:
         preview = call('apt-get','-s','remove',*remove)
         for line in preview.splitlines():
             if line.startswith(('Remv ','Purg ')):
-                require(line.split()[1] in remove,line)
+                name=line.split()[1]
+                require(native_package(name) in remove,'Rollback apt-get -s remove / '+line)
             require(not line.startswith('Inst '),line)
         backup.deploy_command(['apt-get','-y','remove',*remove],timeout=3600)
 
@@ -2356,6 +2397,8 @@ def worker(ident,operation):
     job = ROOT/ident
     src,dst = [json.loads((job/(name+'.json')).read_text()) for name in ('source','target')]
     if operation=='undo':
+        require(s.get('action','cancel')=='cancel','Explicit cancellation required')
+        undo_packages(job,dst)
         restore_files(job)
         accounts = job/'accounts.json'
         if accounts.exists():
@@ -2365,7 +2408,6 @@ def worker(ident,operation):
                 created = {row[0] for row in rows(src[key])} - {row[0] for row in rows(before[kind])}
                 for name in sorted(current & created):
                     call(command,'--',name)
-        undo_packages(job,dst)
         call('systemctl','daemon-reload')
         return
     prepare = operation=='prepare'
@@ -2986,7 +3028,7 @@ def parallel_notice(s,lang):
 
 def resume_source(s,src,remote,phase,next_phase):
     restore_source(s,src,remote)
-    s.update(fenced=False,docker_frozen=False,source_recovered=True,source_live=True)
+    s.update(fenced=False,docker_frozen=False,sourceStopped=False,quiescing=False,source_recovered=True,source_live=True)
     phase(next_phase)
 
 
@@ -3026,7 +3068,7 @@ def api_actions(state):
     if phase=='returned':return ['retry','cancel']
     if phase=='ready':return ['start','cancel']
     if phase=='retry':return ['retry','cancel']
-    if phase in ('undo','restart-source'):return ['cancel']
+    if phase in ('undo','restart-source'):return ['retry','cancel']
     if phase=='returning':return ['return']
     if phase=='legacy-source':return ['source']
     return ['resume','cancel']
@@ -3089,6 +3131,11 @@ def api_status():
             transfer.update(mode='idle',eta=None,speed=None,current=None)
     if not active and phase=='initial' and task.get('streaming') and 'cancel' in actions:
         actions=['resume','stop']
+    for key in ('originalError','rollbackError'):
+        failure=view.get(key)
+        if failure:
+            log.append(' / '.join(str(x) for x in (key,failure['phase'],failure.get('op'),failure.get('command'),
+                       'rc='+str(failure['rc']) if failure.get('rc') is not None else '',failure['detail']) if x))
     before=phase in ('inventory','initial','prepare','ready')
     source='unchanged' if before else 'unknown'
     destination='staging' if before and phase!='inventory' else 'unchanged' if before else 'unverified'
@@ -3097,7 +3144,7 @@ def api_status():
                 workSeconds=round(sum(x['seconds'] or 0 for x in rows),1),
                 host=state.get('host',''),user=state.get('user','root'),port=state.get('port',22),
                 source=state.get('api_source',''),mode=state.get('api_mode','ssh'),
-                sourceState='stopped' if state.get('sourceStopped') and state.get('fenced') else
+                sourceState='unknown' if phase in ('undo','restart-source') and not state.get('verifiedUndo') else 'stopped' if state.get('sourceStopped') and state.get('fenced') else
                     'stopping' if state.get('fenced') else 'restored' if state.get('source_live') or state.get('source_recovered') else source,
                 destinationState='deferred' if phase=='deferred' else 'verified' if phase=='done' and view.get('accepted') else ('stopped' if phase in ('returned','retry') else destination),
                 reboot=reboot,log=log[-60:],
@@ -3308,7 +3355,8 @@ def transport_probe(ssh,peer):
         result=subprocess.run([*probe,peer,'id -u'],stdin=subprocess.DEVNULL,capture_output=True,text=True,
                               timeout=20,env={**os.environ,'LC_ALL':'C'})
     except subprocess.TimeoutExpired:raise ValueError('MIGRATION_SSH_TIMEOUT') from None
-    require(result.returncode==0,ssh_failure(result.stderr))
+    if result.returncode:
+        raise ValueError(ssh_failure(result.stderr)) from subprocess.CalledProcessError(result.returncode,[*probe,peer,'id -u'],stderr=result.stderr)
     require(result.stdout.strip()=='0','MIGRATION_ROOT_REQUIRED')
 
 
@@ -3358,6 +3406,8 @@ def api_queue(req,op):
     if op not in ('prepare','check') or op=='check' and state.get('phase')=='inventory':
         require(host==state['host'] and user==state.get('user','root') and source==state.get('api_source','') and
                 (ticket or port==state['port']),'MIGRATION_SOURCE_CHANGED')
+    if state.get('phase') in ('undo','restart-source') and old.get('error') and not view.get('rollbackError'):
+        remember_failure(ROOT/state['id'],dict(state,action=old.get('op'),apiRun=old.get('run')),ValueError(old['error']),True)
     started=time.time()
     run=uuid.uuid4().hex
     folder=backup.private_dir(API_RUN/run)
@@ -3476,6 +3526,72 @@ def api_transport(spec):
     return ssh,spec['user']+'@'+spec['host']
 
 
+def failure_info(error,phase,op,run):
+    cause=error.__cause__ if isinstance(error.__cause__,subprocess.CalledProcessError) else error
+    command=getattr(cause,'cmd',None)
+    label=''
+    if isinstance(command,(list,tuple)) and command:
+        label=Path(str(command[0])).name
+        # Do not log SSH credentials, script bodies, repository URLs or argv values.
+        if label=='ssh':
+            remote=str(command[-1]).partition(' ')[0]
+            if re.fullmatch(r'[/\w.-]+',remote):label+=' '+remote
+        elif label in ('apt-get','systemctl','dpkg-query','ip','ss','docker'):
+            label+=' '+' '.join(str(x) for x in command[1:5] if re.fullmatch(r'[\w.+@:-]+',str(x)))
+    detail=getattr(cause,'stderr',None) or (type(error).__name__ if command else str(error))
+    if isinstance(detail,bytes):detail=detail.decode(errors='replace')
+    detail=re.sub(r'(?i)\S+://\S+|(?:password|authorization|token|secret|bearer)[\s:=]+\S+','[redacted]',detail)
+    return dict(phase=phase,op=op,run=run,command=label.strip(),rc=getattr(cause,'returncode',None),
+                detail=' '.join(detail.split())[-640:])
+
+
+def remember_failure(job,s,error,rollback=False):
+    key='rollbackError' if rollback else 'originalError'
+    info=failure_info(error,s.get('phase'),s.get('action'),s.get('apiRun'))
+    if not info['command'] and 'apt-get -s remove' in info['detail']:
+        info.update(command='apt-get -s remove',rc=0)
+    view_update(job,**{key:info})
+    with (job/'failures.jsonl').open('a') as log:
+        print(json.dumps({key:info}),file=log)
+
+
+def resume_undo(job,s,src,dst,remote,phase):
+    """Recover a cancelled worker, never continue deletion on resume."""
+    import backup
+    require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+    require((job/'stage').is_dir() and s.get('paths') is not None,'Staging unavailable')
+    view=api_read(job/'presentation.json')
+    require(view.get('prepared') or s.get('undo_from') in ('ready','retry','deferred','publish','start','done') or
+            (job/'apt-added.json').is_file() and (job/'apt-preview').exists(),'No prepared checkpoint')
+    late=bool(s.get('undo_stop') or s.get('published') or s.get('fenced') or s.get('sourceStopped'))
+    s.pop('verifiedUndo',None)
+    backup.atomic_json(ROOT/'current.json',s)
+    if late:stop_destination(s,src)
+    # Verify a pre-cutover source without starting or restarting anything.
+    restore_source(s,src,remote,start=bool(s.get('fenced') or s.get('sourceStopped')))
+    s.update(fenced=False,sourceStopped=False,source_live=True,source_recovered=True,docker_frozen=False,verifiedUndo=True)
+    s.pop('releasing',None)
+    backup.atomic_json(ROOT/'current.json',s)
+    # Legacy undo restored files before simulating package removal. Rebuild
+    # only missing APT configuration, without discarding the prepared payload.
+    journal=api_read(job/'original.json')
+    if any(n.startswith(('/etc/apt/','/usr/share/keyrings/')) and not exists(Path(n)) for n in journal):
+        release=dst.get('release') or backup.recovery_os(Path('/etc/os-release').read_text())
+        enable=apt_environment(job,remote,release['VERSION_CODENAME'],dict(warnings=[]))
+        enable(api_read(job/'apt-added.json'))
+    added=api_read(job/'apt-added.json')
+    present=set(call('dpkg-query','-W',r'-f=${db:Status-Abbrev}${binary:Package}\n').splitlines())
+    installed={native_package(row[3:]) for row in present if row.startswith(('ii ','hi '))}
+    missing={native_package(n) for n in added}-installed
+    call('apt-get','-s','check')
+    if missing or not view.get('prepared') or s.get('undo_from')=='prepare':
+        # A completed removal needs package repair, never a new initial sync.
+        phase('prepare')
+        return
+    view_update(job,prepared=True,accepted=False,reportReady=False)
+    phase('retry' if late else 'ready')
+
+
 def api_run(run):
     import backup,shutil
     require(API_ID.fullmatch(run),'MIGRATION_TICKET')
@@ -3486,6 +3602,7 @@ def api_run(run):
     op=spec['op']
     ssh=None;owner=None
     try:
+        require(task.get('op')==op,'MIGRATION_STALE')
         ssh,peer=api_transport(spec)
         if spec['lease']:owner=hold_lease(ssh,peer,spec['lease'])
         spec['transport']=ssh
@@ -3506,11 +3623,17 @@ def api_run(run):
                 stage=ROOT/state['id']/'stage'
                 if stage.exists():shutil.rmtree(stage)
             elif op=='return':require(state.get('phase')=='returned','MIGRATION_NOT_RETURNED')
+            elif op=='retry' and state.get('phase')=='retry' and state.get('source_live'):pass
             else:require(state.get('phase') in ('done','ready','deferred'),'MIGRATION_INCOMPLETE')
     except TransferStopped as exc:
         require(exc.args[0]=='pause','MIGRATION_STALE')
         task.update(paused=True,phase=api_read(ROOT/'current.json').get('phase'))
     except Exception as exc:
+        current=api_read(ROOT/'current.json')
+        if current.get('id') and current.get('id')==spec.get('id') and op!='check':
+            job=ROOT/current['id']
+            if job.is_dir() and not getattr(exc,'recorded',False):
+                remember_failure(job,dict(current,action=op,apiRun=run),exc,op=='cancel' or current.get('phase') in ('recovering','restart-source'))
         if isinstance(exc,subprocess.CalledProcessError):
             task['error']='MIGRATION_SSH_FAILED' if exc.returncode==255 else 'MIGRATION_COMMAND_RC_'+str(exc.returncode)
         else:
@@ -3617,6 +3740,7 @@ def api_transfer(argv,job,pending,scan=False,payloads=None,lane=None,reconcile=F
         live['lastActivity']=time.time()
         dirty=True
 
+    stderr=b''
     publish(True)
     with selectors.DefaultSelector() as selector, subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
             bufsize=0,start_new_session=True,env={**os.environ,'LC_ALL':'C'}) as proc:
@@ -3640,6 +3764,7 @@ def api_transfer(argv,job,pending,scan=False,payloads=None,lane=None,reconcile=F
                         raise TransferStopped(request)
                 for key,_ in selector.select(.2):
                     chunk=os.read(key.fd,65536)
+                    if key.fileobj is proc.stderr:stderr=(stderr+chunk)[-4096:]
                     parts=re.split(b'[\r\n]',key.data+chunk)
                     if chunk:selector.modify(key.fileobj,key.events,parts.pop()[-4096:])
                     else:selector.unregister(key.fileobj)
@@ -3656,14 +3781,14 @@ def api_transfer(argv,job,pending,scan=False,payloads=None,lane=None,reconcile=F
         live.update(bytes=totals['Total transferred file size'],files=totals.get('Number of regular files transferred',live.get('files')))
     live.update(mode='complete' if code==0 else 'interrupted',workers=0,lastActivity=time.time())
     publish(True)
-    return subprocess.CompletedProcess(argv,code,stdout=totals)
+    return subprocess.CompletedProcess(argv,code,stdout=totals,stderr=stderr)
 
 
 def main(lang,automatic=None,choice=None,api=None):
     import backup
     import software_inventory
     os.umask(0o077)
-    root = backup.private_dir(Path('/var/lib/routerforge-server/migration'))
+    root = backup.private_dir(ROOT)
     state = root / 'current.json'
     def tr(ru,en):
         return en if lang=='en' else ru
@@ -3692,7 +3817,8 @@ def main(lang,automatic=None,choice=None,api=None):
         return
     with migration_lock(root):
         s = json.loads(state.read_text()) if state.exists() else {}
-        if api:require(s.get('id')==api['id'] and api['op'] in api_actions(s),'MIGRATION_STALE')
+        if api:
+            require(s.get('id')==api['id'] and api['op'] in api_actions(s) and API_ACTIONS[api['op']]==choice,'MIGRATION_STALE')
         if automatic and s.get('api_mode'):
             resume_timer(automatic,False)
             return
@@ -3714,6 +3840,7 @@ def main(lang,automatic=None,choice=None,api=None):
                     if prior.get('profile')!=s.get('id'):
                         raise
         s = json.loads(state.read_text()) if state.exists() else {}
+        if api:require(s.get('id')==api['id'] and api['op'] in api_actions(s),'MIGRATION_STALE')
         if choice == '1':
             require(not s or s['phase']=='cancelled', 'Existing operation')
             print(styled(tr('Подключение к источнику','Source connection')))
@@ -3738,7 +3865,7 @@ def main(lang,automatic=None,choice=None,api=None):
         if api:
             if s['phase'] in ('inventory','initial','prepare','ready','retry'):
                 s.update(speed=api.get('speed','auto'),defer=api.get('defer',True))
-            s.update(api_mode=api['mode'],api_source=api['source'],user=api['user'],port=api['port'],apiRun=api['run'])
+            s.update(action=api['op'],api_mode=api['mode'],api_source=api['source'],user=api['user'],port=api['port'],apiRun=api['run'])
         if not automatic:
             s['resume_count']=0
         job = backup.private_dir(root / s['id'])
@@ -3783,6 +3910,9 @@ def main(lang,automatic=None,choice=None,api=None):
             if value in ('done','deferred','cancelled','retry','returned'):
                 resume_timer(s['id'],False)
 
+        if api:
+            with (job/'actions.jsonl').open('a') as trace:
+                print(json.dumps(dict(at=backup.utc(),run=api['run'],op=api['op'],phase=s['phase'])),file=trace)
         phase(s['phase'])
         if choice=='3' and s['phase'] in ('inventory','initial'):
             phase('cancelled')
@@ -3898,11 +4028,19 @@ def main(lang,automatic=None,choice=None,api=None):
             recover_source(s,src,remote,phase)
             if automatic or choice!='2':
                 return
-        if choice=='3' or s['phase'] in ('undo','restart-source'):
+        if s['phase'] in ('undo','restart-source') and choice!='3':
+            require(choice=='2' and not automatic,'Explicit retry required')
+            resume_undo(job,s,src,dst,remote,phase)
+            if s['phase']!='prepare':return
+        if choice=='3':
+            s['action']='cancel'
+            require(not api or api['op']=='cancel','Explicit cancellation required')
             if prompt('Отбросить изменения на цели и вернуть службы на источник?','Discard target writes and restart source?','ROLLBACK')!='ROLLBACK':
                 return
             if s['phase']!='restart-source':
                 if s['phase']!='undo':
+                    s.pop('verifiedUndo',None)
+                    s['undo_from']=s['phase']
                     s['undo_stop']=s['phase'] in ('start','deferred','done','publish','retry','returned')
                     phase('undo')
                 if s.get('undo_stop'):
@@ -3976,7 +4114,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 import shutil
                 view_update(job,free=shutil.disk_usage(stage).free,prepared=True)
             phase('ready')
-            if api and api['op'] in ('prepare','resume'):return
+            if api and api['op'] in ('prepare','resume','retry'):return
         if s['phase'] in ('ready','retry'):
             if automatic:
                 return
@@ -4020,13 +4158,16 @@ def main(lang,automatic=None,choice=None,api=None):
             print(tr('Будут остановлены:','Stop:'),*units)
             if prompt('Остановить прикладные службы на источнике?','Stop application services on source?','STOP')!='STOP':
                 return
+            require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
             resume_timer(s['id'],True)
-            s.update(fenced=True,source_live=False,sourceStopped=False)
+            s.update(fenced=True,source_live=False,sourceStopped=False,quiescing=False)
             phase('final')
         try:
             if s['phase'] in ('final','publish','start'):
                 require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
             if s['phase']=='final':
+                s['quiescing']=True
+                backup.atomic_json(state,s)
                 if 'docker_store' in src and remote('systemctl','show','--value','-p','ActiveState','docker').strip()=='active':
                     if not s.get('docker_frozen'):
                         freeze_docker(src,job,remote)
@@ -4111,8 +4252,15 @@ def main(lang,automatic=None,choice=None,api=None):
                 with (job/'operation.log').open('a') as log:
                     detail = str(error) if isinstance(error,ValueError) else type(error).__name__
                     print(backup.utc(),s['phase'],detail,file=log)
-                if s['phase']!='resume-source':
-                    recover_source(s,src,remote,phase)
+                remember_failure(job,s,error)
+                error.recorded=True
+                if s['phase']=='final' and s.get('quiescing') is False:
+                    s.update(fenced=False,source_recovered=False)
+                    phase('ready')
+                elif s['phase']!='resume-source':
+                    try:recover_source(s,src,remote,phase)
+                    except Exception as recovery_error:
+                        remember_failure(job,s,recovery_error,True)
             raise
         report = dns_report(src,dst)+'\n'+parallel_notice(s,lang)
         review = job/'review.json'
