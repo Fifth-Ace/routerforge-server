@@ -2500,7 +2500,144 @@ def recovery_scan(stream,index=None):
         name,manifest=full[0]; inventory=inventories[name]
         require(set(manifest['scope'].get('sources',[]))<=set(meta['paths']),'RECOVERY_SCOPE_MISMATCH')
         require(all(nodes.get('payload/'+x)=='dir' for x in ('etc','usr','var')),'RECOVERY_OS_TREE_INCOMPLETE')
-        return {'snapshot':meta,'manifest_path':name[8:]+'/manifest.json','source_os':recovery_os(inventory.get('os_release','')),'source_host':inventory.get('host',''), 'entries':len(nodes),'indexed_files':indexed,'logical_bytes':logical,'estimated_data_bytes':allocated,'device_nodes':device_nodes,'database_dumps':len(manifest.get('databases',[])), 'sources':manifest['scope']['sources'],'atomic_snapshot':False}
+        return {'snapshot':meta,'manifest_path':name[8:]+'/manifest.json','source_arch':inventory.get('machine'),'source_os':recovery_os(inventory.get('os_release','')),'source_host':inventory.get('host',''), 'entries':len(nodes),'indexed_files':indexed,'logical_bytes':logical,'estimated_data_bytes':allocated,'device_nodes':device_nodes,'database_dumps':len(manifest.get('databases',[])), 'sources':manifest['scope']['sources'],'atomic_snapshot':False}
+
+
+# Both recovery paths keep the destination system and resolve application
+# dependencies against its distribution. Release eligibility is not acceptance.
+UBUNTU_RELEASES={'24.04':'noble','26.04':'resolute'}
+
+
+def ubuntu_host(release,arch):
+    version=release.get('VERSION_ID')
+    return (release.get('ID')=='ubuntu' and arch=='x86_64' and version in UBUNTU_RELEASES
+            and release.get('VERSION_CODENAME',UBUNTU_RELEASES[version])==UBUNTU_RELEASES[version])
+
+
+def ubuntu_pair(source,target,machine):
+    return ubuntu_host(source,machine) and ubuntu_host(target,os.uname().machine)
+
+
+def target_package(name):
+    # Versioned interpreter modules must be resolved for the target Python.
+    return re.sub(r'^python3\.\d+(?=$|-(?:dev|venv|full)$)','python3',name)
+
+
+def component_check(ok,reason,component):
+    if not ok:
+        label=re.sub(r'[^A-Za-z0-9._+@:/-]','_',str(component))[:156]
+        raise Failure('COMPAT_'+reason+' / '+label)
+
+
+def venv_lock(folder):
+    # Read metadata only; never run the archived interpreter, pip or .pth files.
+    cfg=folder/'pyvenv.cfg'
+    component_check(cfg.is_file() and not cfg.is_symlink() and cfg.stat().st_size<=65536,'VENV',folder.name)
+    text=cfg.read_text()
+    version=re.search(r'(?m)^version\s*=\s*(3\.\d+)',text)
+    component_check(version and re.search(r'(?mi)^include-system-site-packages\s*=\s*false\s*$',text),'VENV',folder.name)
+    site=folder/'lib'/('python'+version[1])/'site-packages'
+    component_check(site.is_dir() and site.resolve()==site,'VENV',folder.name)
+    pins={}
+    for info in site.iterdir():
+        component_check(not info.name.endswith(('.egg-link','.egg-info','.egg','.pth')) or info.name=='distutils-precedence.pth','VENV_LOCAL',info.name)
+        if not info.name.endswith('.dist-info'):continue
+        meta=info/'METADATA'
+        component_check(not info.is_symlink() and meta.is_file() and not meta.is_symlink() and meta.stat().st_size<=8388608,'VENV',info.name)
+        component_check(not (info/'direct_url.json').exists(),'VENV_LOCAL',info.name)
+        headers=meta.read_bytes().split(b'\n\n',1)[0].decode('utf8')
+        name=re.search(r'(?mi)^Name: ([a-z0-9][a-z0-9._-]{0,150})\r?$',headers)
+        value=re.search(r'(?mi)^Version: ([a-z0-9][a-z0-9.!+_-]{0,120})\r?$',headers)
+        component_check(name and value,'VENV',info.name)
+        key=re.sub('[-_.]+','-',name[1].lower())
+        component_check(key not in pins,'VENV',key)
+        pins[key]=value[1]
+    return sorted(k+'=='+v for k,v in pins.items() if k!='pip')
+
+
+def target_venv(folder,dest,cache,apply=False):
+    """Build once before fencing. Reuse only an identical dependency plan."""
+    pins=venv_lock(folder)
+    component_check(re.fullmatch(r'/[\w./@+-]+',str(dest)) and '..' not in dest.parts,'VENV',folder.name)
+    digest=hashlib.sha256(json.dumps([str(dest),sys.version,os.uname().release,pins]).encode()).hexdigest()
+    template=cache/digest
+    if apply and not template.exists():
+        # A first build may have resolved extra dependencies for the new Python.
+        alias=cache/('resolved-'+digest)
+        if alias.is_file():template=cache/alias.read_text()
+    if not template.exists():
+        component_check(not apply,'CHANGED',dest)
+        cache.mkdir(mode=0o700,parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            new=Path(tmp)/'env'
+            def build(args,reason):
+                result=subprocess.run(args,env={'PATH':'/usr/bin:/bin','HOME':tmp,'LC_ALL':'C.UTF-8','PIP_CONFIG_FILE':'/dev/null'},
+                    cwd=tmp,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=900)
+                missing=re.search(rb'(?:No matching distribution found for|satisfies the requirement) ([\w.+=!-]+)',result.stdout)
+                component_check(result.returncode==0,reason,missing[1].decode() if missing else dest)
+            build(['/usr/bin/python3','-I','-m','venv',str(new)],'VENV')
+            if pins:
+                build([str(new/'bin/python'),'-I','-m','pip','--isolated','--disable-pip-version-check','install',
+                       '--no-input','--only-binary=:all:','--no-cache-dir','--no-compile',*pins],'WHEEL')
+            # Only relocate text entry points generated in the fresh environment.
+            for path in [new/'pyvenv.cfg',*(new/'bin').iterdir()]:
+                if path.is_symlink() or not path.is_file():continue
+                data=path.read_bytes()
+                if b'\0' not in data and os.fsencode(new) in data:
+                    path.write_bytes(data.replace(os.fsencode(new),os.fsencode(dest)))
+            resolved=venv_lock(new)
+            normalized=hashlib.sha256(json.dumps([str(dest),sys.version,os.uname().release,resolved]).encode()).hexdigest()
+            new.rename(template)
+            if normalized!=digest:(cache/('resolved-'+normalized)).write_text(digest)
+    if not apply:return
+    # Swap the entire runtime atomically in private staging. A killed worker
+    # sees either a complete old environment or a complete target environment.
+    import ctypes
+    owner=folder.stat()
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        replacement=Path(tmp)/'replacement'
+        shutil.copytree(template,replacement,symlinks=True)
+        for p in replacement.rglob('*'):
+            os.chown(p,owner.st_uid,owner.st_gid,follow_symlinks=False)
+        excluded=['--exclude=/'+part.name for part in template.iterdir()]
+        deploy_command(['rsync','-aHAX','--numeric-ids',*excluded,'--',str(folder)+'/',str(replacement)+'/'],timeout=1800)
+        fn=getattr(ctypes.CDLL(None,use_errno=True),'renameat2',None)
+        component_check(fn and fn(-100,os.fsencode(replacement),-100,os.fsencode(folder),2)==0,'VENV',dest)
+
+
+def portable_tree(tree,dest,cache,apply=False):
+    """Inspect application ELF dependencies without invoking source binaries."""
+    if tree.is_symlink():return
+    libs=None
+    def entries():
+        if tree.is_file():
+            yield tree.parent,[],[tree.name]
+        else:
+            for base,dirs,files in os.walk(tree,followlinks=False):
+                yield Path(base),dirs,files
+    for folder,dirs,files in entries():
+        if 'pyvenv.cfg' in files and tree.is_dir():
+            target_venv(folder,dest/folder.relative_to(tree),cache,apply)
+            dirs.clear()
+            continue
+        if apply:continue
+        for name in files:
+            path=folder/name
+            if path.is_symlink() or not path.is_file() or not (path.stat().st_mode&0o111 or '.so' in name):continue
+            with path.open('rb') as f:header=f.read(20)
+            if header[:4]!=b'\x7fELF':continue
+            component_check(header[4:6]==b'\x02\x01' and header[18:20]==b'>\0','ARCH',name)
+            if libs is None:
+                libs=set(re.findall(r'(?m)^\s+(\S+) ',subprocess.check_output(['/sbin/ldconfig','-p'],text=True)))
+            component_check(shutil.which('readelf'),'PACKAGE','binutils')
+            info=subprocess.run(['readelf','-WdV',str(path)],capture_output=True,env={'LC_ALL':'C','PATH':'/usr/bin:/bin'},timeout=30)
+            component_check(info.returncode==0,'ELF',name)
+            text=info.stdout.decode(errors='replace')
+            for lib in re.findall(r'\(NEEDED\).*?\[(.*?)\]',text):
+                component_check(lib in libs,'LIBRARY',name+':'+lib)
+            libc=tuple(map(int,os.confstr('CS_GNU_LIBC_VERSION').split()[-1].split('.')))
+            for version in re.findall(r'Name: GLIBC_(\d+\.\d+)',text):
+                component_check(tuple(map(int,version.split('.')))<=libc,'GLIBC',name+':'+version)
 
 
 def recovery_os(text):
@@ -2545,7 +2682,8 @@ def recovery_prepare(engine, ident, storage, key, extract=False, locked=False):
             require(plan['snapshot']==meta['snapshot'],'RECOVERY_CATALOG_MISMATCH')
             print('RECOVERY DEVICE NODES / '+json.dumps(plan['device_nodes'],sort_keys=True),flush=True)
             target=recovery_os(Path('/etc/os-release').read_text())
-            same_os=all(plan['source_os'].get(k)==target.get(k) for k in ('ID','VERSION_ID'))
+            same_os=ubuntu_pair(plan['source_os'],target,plan.get('source_arch')) if target.get('ID')=='ubuntu' else (
+                all(plan['source_os'].get(k)==target.get(k) for k in ('ID','VERSION_ID')) and plan.get('source_arch')==os.uname().machine)
             plan['integrity_notes']=[]
             for field in ('live_changes','sparse_excluded'):
                 count=meta.get(field,0)
@@ -2630,6 +2768,9 @@ def deploy_stage(e, ident):
     for key in ('_destination','_ip_review'):inventory.pop(key,None)
     inventory['_deploy_capture']={'base':'/'+manifest.rsplit('/',1)[0],'databases':capture.get('databases',[])}
     inventory['_capture_warnings']=meta.get('integrity_notes',[])+capture.get('capture_warnings',[])
+    inventory.pop('_portable',None)
+    if meta['source_os'].get('ID')=='ubuntu' and meta['target_os'].get('ID')=='ubuntu':
+        inventory['_portable']=meta['source_os'].get('VERSION_ID')!=meta['target_os'].get('VERSION_ID') or meta['source_os'].get('VERSION_ID')=='26.04'
     return root,meta,inventory
 
 
@@ -3012,7 +3153,8 @@ def prepare_application(tree,inventory):
             interpreter=folder/'bin/python'
             compatible=version and version[1]=='.'.join(map(str,sys.version_info[:2])) and inventory.get('machine')==os.uname().machine
             compatible=compatible and inventory.get('python_abi',sys.implementation.cache_tag)==sys.implementation.cache_tag
-            if compatible and inventory.get('libc')!=os.confstr('CS_GNU_LIBC_VERSION'):
+            if inventory.get('_portable'):compatible=bool(version and version[1]=='.'.join(map(str,sys.version_info[:2])))
+            if compatible and not inventory.get('_portable') and inventory.get('libc')!=os.confstr('CS_GNU_LIBC_VERSION'):
                 compatible=not any(p.name.endswith('.so') or '.so.' in p.name for p in folder.rglob('*'))
             need(compatible and interpreter.is_file() and interpreter.resolve()==Path(sys.executable).resolve(),
                  'DEPLOY_VENV_REBUILD_REQUIRED / '+str(folder.relative_to(tree)))
@@ -3414,6 +3556,11 @@ def deploy_copy_item(root,item,target=Path('/'),call=deploy_command,account_crea
         staging=Path(tmp)/'data';staging.mkdir(mode=0o700)
         deploy_rsync(source,staging,call,home=item['name'].startswith('/home/'))
         count=deploy_sqlite(root,inventory or {},item['name'],staging)
+        if (inventory or {}).get('_portable') and target==Path('/'):
+            with tempfile.TemporaryDirectory(dir=tmp) as work:
+                cache=Path(work)/'builds'
+                portable_tree(staging,dest,cache)
+                portable_tree(staging,dest,cache,apply=True)
         prepare_application(staging,inventory or {})
         deploy_rename_new(staging,dest)
     need(dest.is_dir() and not dest.is_symlink(),'DEPLOY_COPY_VERIFY_FAILED')
@@ -3734,6 +3881,9 @@ def final_health(chosen,report,incomplete,call,observe=False):
 def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=deploy_create_account,account_state=deploy_account_state):
     progress=RFFProgress(False);progress.phases=DEPLOY_PHASES;progress.begin('deploy-preflight')
     root,_,inventory=deploy_stage(e,data['snapshot']);plan=deploy_plan(e,data['snapshot'],target,account_state)
+    if target==Path('/') and inventory.get('_portable'):
+        actual=recovery_os(Path('/etc/os-release').read_text())
+        component_check(ubuntu_pair(plan['source_os'],actual,inventory.get('machine')) and actual==plan['target_os'],'ARCH','Ubuntu')
     chosen=deploy_selection(plan,data['deploy_digest'],data['deploy_items'])
     report={'stage':data['snapshot'],'mode':'server-environment','whole_system':False,'items':[],'not_migrated':plan['not_migrated'],'not_migrated_count':plan['not_migrated_count']}
     unavailable=[]
@@ -3778,6 +3928,8 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
         for vendor in (x for x in chosen if x['kind']=='apt-source'):
             env_apt_install(vendor,target,call)
             report['items'].append(dict(id=vendor['id'],kind='apt-source',name=vendor['name'],state='success'));persist()
+        if inventory.get('_portable') and native_runtime and target==Path('/') and any(x['kind']=='data' for x in chosen):
+            env_apt_apply(['python3-venv','binutils'],call)
         deploy_dependencies(chosen,call)
         for row in package_rows:row['state']='success';row['version']=call(['dpkg-query','-W','-f=${Version}',row['name']],capture=True,timeout=20).strip()
     except Exception as exc:
@@ -3944,6 +4096,9 @@ def env_packages(root,target,inventory,completed):
         name=name.strip();row=source.get(name)
         if not ENV_PACKAGE.fullmatch(name) or not row:continue
         if row.get('Essential')=='yes' or row.get('Priority') in ('required','important') or protected_package(name):continue
+        if inventory.get('_portable'):
+            name=target_package(name)
+            if any(item['name']==name for item in selected):continue
         if name in current:continue
         if name=='mtr' and 'mtr-tiny' in current:
             omitted.append('APT: mtr — сохранён установленный mtr-tiny (CLI)')

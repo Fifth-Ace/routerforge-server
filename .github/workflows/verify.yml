@@ -104,3 +104,30 @@ jobs:
           sudo systemctl start postgresql.service mariadb.service
       - name: Real logical PostgreSQL and MariaDB recovery
         run: sudo env RFS_REQUIRE_SQL=1 /usr/bin/python3 -B tests/test_environment_recovery.py RealDatabase -v
+      - name: Migration logical dump, restore and resume
+        run: sudo env RFS_REQUIRE_SQL=1 /usr/bin/python3 -B tests/test_platform.py DatabaseTransfer -v
+  platform:
+    name: Ubuntu application compatibility ${{ matrix.source }} to ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ['24.04', '26.04']
+        target: ['24.04', '26.04']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise target packages, Python ABI, native binaries and SQLite
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/fixture"
+          for role in source target; do
+            release="${{ matrix.source }}"
+            if [ "$role" = target ]; then release="${{ matrix.target }}"; fi
+            docker run --rm -v "$PWD:/code:ro" -v "$RUNNER_TEMP/fixture:/fixture" \
+              -e DEBIAN_FRONTEND=noninteractive -e ROLE="$role" -e RELEASE="$release" \
+              "ubuntu:$release" bash -ec '
+                apt-get -o Acquire::Retries=3 update -qq
+                apt-get install -y --no-install-recommends python3-venv binutils ca-certificates rsync
+                /usr/bin/python3 -B /code/tests/test_platform.py
+              '
+          done

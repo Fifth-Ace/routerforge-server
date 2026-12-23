@@ -45,18 +45,18 @@ def call(*args):
 
 
 PLATFORM_ERROR='Ubuntu 24.04 x86_64 required'
-SUPPORTED={'os':'ubuntu','version':'24.04','arch':'x86_64'}
+SUPPORTED={'os':'ubuntu','versions':['24.04','26.04'],'arch':'x86_64'}
 
 
 def platform_info(cmd):
-    from backup import recovery_os
+    from backup import recovery_os,ubuntu_host
     try:release=recovery_os(cmd('cat','/etc/os-release'))
     except ValueError:release={}
     def field(value):
         return value if re.fullmatch(r'[A-Za-z0-9._+-]{1,100}',value) else None
     data=dict(os=field(release.get('ID','')),version=field(release.get('VERSION_ID','')),
               arch=field(cmd('uname','-m').strip()),kernel=field(cmd('uname','-r').strip()))
-    data['compatible']=all(data[k]==v for k,v in SUPPORTED.items())
+    data['compatible']=ubuntu_host(release,data['arch'])
     return data
 
 
@@ -131,6 +131,8 @@ def view_result(state,task,view,active,reboot):
     if active:return 'running',[]
     if incompatible and phase in ('inventory',None,'cancelled'):
         return 'failed',['check']+(['cancel'] if phase=='inventory' else [])
+    if (error or '').startswith('COMPAT_') and phase=='ready':
+        return 'failed',['cancel']
     if error=='MIGRATION_INTERRUPTED' or (reboot and error in (None,'MIGRATION_NOT_READY')):return 'paused',actions
     if error or task.get('cleanup'):
         partial=bool(task.get('cleanup') or state.get('published') or phase in ('done','start','resume-source','publish','recovering','retry','returned'))
@@ -158,7 +160,7 @@ def view_timing(view,active):
 
 
 def inventory(cmd,platform=None):
-    require((platform or platform_info(cmd))['compatible'],PLATFORM_ERROR)
+    require((platform or platform_info(cmd))['compatible'],'Ubuntu 24.04 / 26.04 x86_64 required')
     return {key: cmd(*args.split()) for key,args in {
         'machine':'cat /etc/machine-id', 'kernel':'uname -r', 'packages':'dpkg-query -W',
         'users':'getent passwd', 'groups':'getent group', 'rules':'ip rule',
@@ -184,17 +186,136 @@ def packages(text):
     return dict(line.split('\t',1) for line in text.splitlines() if '\t' in line)
 
 
+SQL_PATHS=('/etc/mysql','/etc/postgresql','/etc/postgresql-common','/var/lib/mysql','/var/lib/postgresql')
+SQL_UNIT=re.compile(r'^(?:postgresql(?:@[^.]+)?|mysql|mariadb)\.service$')
+
+
+def portable_paths(paths):
+    import backup
+    for name in paths:
+        if any(name==p or name.startswith(p+'/') for p in SQL_PATHS):continue
+        if name.startswith(('/etc/apt/trusted.gpg.d/','/etc/apt/keyrings/','/usr/share/keyrings/','/usr/lib/systemd/system/')):continue
+        if name.startswith('/etc/systemd/system/') and SQL_UNIT.fullmatch(Path(name).name.removesuffix('.d')):continue
+        if name.startswith(('/var/lib/mysql-','/var/lib/postgresql-','/etc/mysql-','/etc/postgresql-')):continue
+        if name.startswith('/etc/apt/sources.list.d/') and not name.endswith(('.list','.sources')):continue
+        if name.startswith(('/usr/local/lib/python','/usr/local/lib64/python')):
+            backup.component_check(False,'VENV_LOCAL',name)
+        backup.component_check(name not in ('/var/lib/mongodb','/var/lib/redis') and not name.startswith('/var/lib/mongodb/'),'SQL',name)
+        yield name
+
+
+def sql_catalog(src,cmd):
+    import backup
+    result=[]
+    for kind,folder in [('postgresql','/var/lib/postgresql'),('mysql','/var/lib/mysql')]:
+        if folder not in src['dirs']:continue
+        pg=kind=='postgresql'
+        package='postgresql' if pg else ('mariadb-server' if 'mariadb-server' in src['packages'] else 'mysql-server')
+        try:
+            if pg:
+                clusters=cmd('pg_lsclusters','-h').splitlines()
+                backup.component_check(len(clusters)==1 and clusters[0].split()[1:4]==['main','5432','online'],'SQL',kind)
+                args=['runuser','-u','postgres','--','psql','-X','-w','-At','-d','postgres','-c']
+                names=cmd(*args,"SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'").splitlines()
+                backup.component_check(cmd(*args,"SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema')").strip()=='0','SQL','postgres')
+            else:
+                names=cmd('mysql','--protocol=socket','-NBe','SHOW DATABASES').splitlines()
+                names=[n for n in names if n not in ('mysql','sys','performance_schema','information_schema')]
+            backup.component_check(names,'SQL',kind)
+            for name in sorted(names):
+                backup.component_check(backup.ENV_DB.fullmatch(name),'SQL',kind)
+                result.append(dict(kind=kind,name=name,package=package,file=kind+'-'+name+'.dump'))
+        except subprocess.CalledProcessError:
+            backup.component_check(False,'SQL',kind)
+    return result
+
+
+def sql_snapshot(job,src,ssh,peer,probe):
+    """Stream through the existing authenticated SSH connection. No remote files."""
+    import backup
+    folder=job/'logical'
+    folder.mkdir(mode=0o700,exist_ok=True)
+    for item in src.get('logical',[]):
+        name=item['name']
+        pg=item['kind']=='postgresql'
+        command=(['runuser','-u','postgres','--','pg_dump','-w','-Fc','--dbname',name] if pg else
+                 ['mariadb-dump' if item['package']=='mariadb-server' else 'mysqldump','--single-transaction',
+                  '--quick','--routines','--events','--triggers','--databases','--',name])
+        path=folder/item['file']
+        temp=path.with_suffix('.partial')
+        with temp.open('wb') as out:
+            result=subprocess.run([*ssh,peer,shlex.join(command)],stdin=subprocess.DEVNULL,stdout=out,timeout=3600)
+        backup.component_check(result.returncode==0 and temp.stat().st_size>0,'SQL',name)
+        if pg:
+            backup.component_check(subprocess.run(['pg_restore','--list',str(temp)],stdout=subprocess.DEVNULL).returncode==0,'SQL',name)
+        if probe:temp.unlink()
+        else:temp.replace(path)
+
+
+def import_logical(job,src):
+    import backup
+    for item in src.get('logical',[]):
+        marker=job/'logical'/(item['file']+'.json')
+        if marker.exists():continue
+        try:
+            restored=backup.env_database_restore(job,item,{'_deploy_capture':{'base':'/logical'}})
+        except (backup.Failure,subprocess.CalledProcessError):
+            backup.component_check(False,'SQL',item['name'])
+        backup.atomic_json(marker,restored)
+
+
+def portable_apps(job,paths,apply=False):
+    import backup
+    for name in paths:
+        if name.startswith(('/opt/','/srv/','/home/','/root/','/var/www/','/usr/local/','/mnt/','/media/','/data/')):
+            tree=job/'stage'/name[1:]
+            backup.component_check(tree.parent.resolve()==tree.parent,'CHANGED',name)
+            if name in ('/usr/local/lib','/usr/local/lib64') and not tree.is_symlink():
+                for site in tree.glob('python*/**/dist-packages'):
+                    backup.component_check(site.resolve()==site and not any(site.iterdir()),'VENV_LOCAL',site.parent.name)
+            backup.portable_tree(tree,Path(name),job/'builds',apply)
+
+
+def portable_repo(job,src,dst,name):
+    import backup
+    stage=job/'stage'
+    try:
+        # Trust remains anchored in a destination-owned, scoped signing key.
+        body=backup.env_apt_recipe(stage,Path('/'),name,src['release'],dst['release'])
+        path=Path(name)
+        if path.exists():
+            backup.component_check(backup.env_apt_recipe(Path('/'),Path('/'),name,dst['release'],dst['release'])==body,'REPO',path.name)
+            return
+        dest=path.with_suffix('.sources')
+        if dest.exists():
+            backup.component_check(dest.read_text()==body,'REPO',path.name)
+            return
+        checkpoint(job,dest)
+        with dest.open('x') as out:out.write(body)
+        dest.chmod(0o644)
+    except (backup.Failure,OSError,UnicodeError):
+        backup.component_check(False,'REPO',Path(name).name)
+
+
 def package_plan(src,dst,protected):
     installed = packages(dst['packages'])
     names = []
     alternatives = ({'mtr','mtr-tiny'},{'inetutils-ping','iputils-ping'},{'inetutils-traceroute','traceroute'})
     for name in packages(src['packages']):
+        if src.get('portable'):
+            import backup
+            if name not in src['manual'] and not name.endswith('-dkms'):continue
+            if re.match(r'^(?:lib(?!reoffice)|gcc-\d|postgresql-\d|postgresql-client-\d|mysql-server-\d)',name):continue
+            name=backup.target_package(name)
         if name in installed or protected(name):
             continue
         if any(name in pair and installed.keys() & pair for pair in alternatives):
             continue
         names.append(name)
-    return sorted(names)
+    if src.get('portable'):
+        names.extend(item['package'] for item in src['logical'])
+        names.extend(['python3-venv','binutils'])
+    return sorted(set(names))
 
 
 def app_units(text):
@@ -1196,7 +1317,7 @@ def discover(src,dst,remote,protected=None):
     if protected is None:
         from backup import protected_package
         protected = protected_package
-    missing = package_plan(src,dst,protected)
+    missing = [] if src.get('portable') else package_plan(src,dst,protected)
     files = remote('sh','-c',r"""
 find /opt /srv /usr/local /var/www /home /etc/apt/keyrings /etc/apt/sources.list.d /etc/apt/trusted.gpg.d /etc/cron.d /var/spool/cron/crontabs -mindepth 1 -maxdepth 1 -print 2>/dev/null
 find /etc/systemd/system -maxdepth 1 \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.d' \) -print
@@ -1253,7 +1374,7 @@ true''').splitlines())
     for path in extra_paths(src):
         if not covered(path,set(safe)):
             safe.append(path)
-    return safe
+    return list(portable_paths(safe)) if src.get('portable') else safe
 
 
 
@@ -1774,7 +1895,10 @@ def install_packages(job,src,dst):
             print('APT / '+argv[0],flush=True)
             kwargs['capture']=True
         return backup.deploy_command(argv,**kwargs)
-    run(['apt-get','update'],timeout=600)
+    if src.get('portable'):
+        try:run(['apt-get','-o','APT::Update::Error-Mode=any','update'],timeout=600)
+        except backup.Failure:backup.component_check(False,'REPO','apt-get')
+    else:run(['apt-get','update'],timeout=600)
     # Pin versions that the target repositories still publish.
     available = {}
     for i in range(0,len(names),100):
@@ -1787,10 +1911,18 @@ def install_packages(job,src,dst):
             if available.get(name) and versions.get(name) not in available[name]:
                 print('APT candidate differs:',name,flush=True)
     if dkms and not available.get('linux-headers-'+release) and not Path('/lib/modules',release,'build/Makefile').exists():
+        backup.component_check(not src.get('portable'),'DKMS','linux-headers-'+release)
         run([*backup.APT_RECOVERY_FLAGS,'-y','install','linux-generic','linux-headers-generic'],timeout=3600)
         (job/'reboot').write_text(release)
         return
     pinned = [n+'='+versions[n] if versions.get(n) in available.get(n,()) else n for n in names]
+    if src.get('portable'):
+        pinned=[]
+        installed=packages(dst['packages'])
+        for name in sorted(set(names)):
+            if name in installed or (name=='linux-headers-'+release and Path('/lib/modules',release,'build/Makefile').exists()):continue
+            backup.component_check(available.get(name),'PACKAGE',name)
+            pinned.append(name)
     flags = backup.APT_RECOVERY_FLAGS
     try:
         preview = run([*flags,'-s','install',*pinned],capture=True,timeout=240)
@@ -1825,6 +1957,7 @@ def install_packages(job,src,dst):
             marker.unlink()
     installed = packages(call('dpkg-query','-W',r'-f=${binary:Package}\t${Version}\n'))
     for package in names:
+        if package=='linux-headers-'+release and Path('/lib/modules',release,'build/Makefile').exists():continue
         require(package in installed or package.split(':')[0] in installed,'Missing package '+package)
     backup.atomic_json(job/'version-differences.json',{n:[v,installed.get(n)] for n,v in versions.items()
                         if not backup.protected_package(n) and installed.get(n)!=v})
@@ -1833,7 +1966,12 @@ def install_packages(job,src,dst):
         for mod,version in re.findall(r'(?m)^([\w.-]+)/([\w.+~-]+)',src['dkms']):
             if Path('/usr/src',mod+'-'+version,'dkms.conf').exists() and not Path('/var/lib/dkms',mod,version).exists():
                 run(['dkms','add','-m',mod,'-v',version],timeout=120)
-        run(['dkms','autoinstall','-k',release],timeout=1800)
+        try:run(['dkms','autoinstall','-k',release],timeout=1800)
+        except backup.Failure:backup.component_check(False,'DKMS',release)
+        if src.get('portable'):
+            status=call('dkms','status','-k',release)
+            for mod in re.findall(r'(?m)^([\w.-]+)[/,]',src['dkms']):
+                backup.component_check(re.search(r'(?m)^'+re.escape(mod)+r'[/,].*: installed',status),'DKMS',mod)
         if 'amneziawg' in src['dkms'].lower() or 'amneziawg-dkms' in versions:
             backup.prepare_awg(backup.awg_action(),run)
 
@@ -1889,6 +2027,8 @@ def worker(ident,operation):
         if not account_file.exists():
             backup.atomic_json(account_file,{k:call('getent',k) for k in ('passwd','group')})
         mapping = identities(src)
+        if src.get('portable'):
+            portable_apps(job,s['paths'],True)
     if not prepare:
         for unit in s['units']:
             state = call('systemctl','show','-p','ActiveState','--value',unit).strip()
@@ -1903,6 +2043,9 @@ def worker(ident,operation):
         if name in FIREWALL_FILES or name in src.get('awg_tools',[]):
             continue
         if name.startswith(('/etc/apt/','/usr/share/keyrings/','/usr/src/'))!=prepare:
+            continue
+        if src.get('portable') and name.startswith('/etc/apt/sources.list.d/'):
+            portable_repo(job,src,dst,name)
             continue
         path = Path(name)
         require(path.parent.resolve()==path.parent,name)
@@ -1951,7 +2094,7 @@ def worker(ident,operation):
         extra = [line for line in src.get('legacy','').splitlines() if
                  line.strip().startswith('deb ') and line not in dst.get('sources','') and
                  not re.search(r'(?:ubuntu\.com|/ubuntu/?\s)',line)]
-        if extra:
+        if extra and not src.get('portable'):
             dest = Path('/etc/apt/sources.list.d/rfs-'+ident+'.list')
             checkpoint(job,dest)
             dest.write_text('\n'.join(extra)+'\n')
@@ -2699,7 +2842,7 @@ def api_run(run):
         if isinstance(exc,subprocess.CalledProcessError):
             task['error']='MIGRATION_SSH_FAILED' if exc.returncode==255 else 'MIGRATION_COMMAND_RC_'+str(exc.returncode)
         else:
-            task['error']=str(exc)[:240] if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__
+            task['error']=str(exc)[:240] if isinstance(exc,(ValueError,RuntimeError,backup.Failure)) else type(exc).__name__
         raise
     finally:
         if ssh:
@@ -2888,14 +3031,22 @@ def main(lang,automatic=None,choice=None,api=None):
         remote.create_container = lambda name,body:remote_create(ssh,peer,name,body)
         if s['phase']=='inventory':
             import shutil
+            platforms=platform_pair(remote,call)
             if api:
-                platforms=platform_pair(remote,call)
                 view_update(job,hosts=platforms)
                 require(all(h['compatible'] for h in platforms.values()),'MIGRATION_PLATFORM')
             if not shutil.which('rsync'):
                 backup.env_apt_apply(['rsync'])
-            if api:src,dst=inspect_host(remote,platforms['source']),inspect_host(call,platforms['destination'])
-            else:src,dst=inspect_host(remote),inspect_host(call)
+            src,dst=inspect_host(remote,platforms['source']),inspect_host(call,platforms['destination'])
+            for side,host in (('source',src),('destination',dst)):
+                version=platforms[side]['version']
+                host['release']=dict(ID='ubuntu',VERSION_ID=version,VERSION_CODENAME=backup.UBUNTU_RELEASES[version])
+            if '26.04' in (src['release']['VERSION_ID'],dst['release']['VERSION_ID']):
+                src['portable']=True
+                src['manual']=remote('apt-mark','showmanual').splitlines()
+                src['logical']=sql_catalog(src,remote)
+                backup.component_check(not src['logical'] or not set(dst['dirs']) & {'/var/lib/mysql','/var/lib/postgresql'},'SQL','destination')
+                backup.component_check(not any(line.strip().startswith('deb ') and 'ubuntu.com' not in line and '/ubuntu ' not in line for line in src['legacy'].splitlines()),'REPO','sources.list')
             if s.get('previous'):
                 require(src['machine']==s['machine'],'Repeat source changed')
                 prior = json.loads((root/s['previous']/'target.json').read_text())
@@ -2934,6 +3085,7 @@ def main(lang,automatic=None,choice=None,api=None):
             require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
         src,dst = [json.loads((job/(name+'.json')).read_text()) for name in ('source','target')]
         units = s['units']
+        sql_units=[u for u in units if SQL_UNIT.fullmatch(u)] if src.get('logical') else []
         enabled = sorted(set(app_units(src['enabled']))-set(app_units(dst['enabled'])))
         original = sorted(set(dst['apps']) & set(units))
 
@@ -3014,7 +3166,7 @@ def main(lang,automatic=None,choice=None,api=None):
             phase('prepare')
         if s['phase']=='prepare':
             # Keep newly installed services gated across maintainer scripts and reboots.
-            for unit in set(units)-set(dst['apps']):
+            for unit in set(units)-set(dst['apps'])-set(sql_units):
                 guard = UNIT_DIR/(unit+'.d')/('90-rfs-'+s['id']+'.conf')
                 guard.parent.mkdir(mode=0o755,exist_ok=True)
                 guard.write_text('[Unit]\nConditionPathExists=/run/rfs-'+s['id']+'\n')
@@ -3028,6 +3180,10 @@ def main(lang,automatic=None,choice=None,api=None):
                 if not automatic and prompt('Перезагрузить цель и затем продолжить миграцию?','Reboot target, then resume migration?','REBOOT')=='REBOOT':
                     call('systemctl','reboot')
                 return
+            if src.get('portable'):
+                portable_apps(job,s['paths'])
+                sql_snapshot(job,src,ssh,peer,True)
+                if api:view_update(job,logicalDatabases=[x['name'] for x in src['logical']])
             if api:
                 import shutil
                 view_update(job,free=shutil.disk_usage(stage).free,prepared=True)
@@ -3045,12 +3201,20 @@ def main(lang,automatic=None,choice=None,api=None):
             if s['phase']=='retry' and s['paths']:
                 # Refresh changed files, not only missing descendants.
                 sync(ssh,peer,stage,s['paths'],False,repair='refresh')
+            if src.get('portable'):
+                pair=platform_pair(remote,call)
+                for side,host in (('source',src),('destination',dst)):
+                    backup.component_check(pair[side]['compatible'] and pair[side]['version']==host['release']['VERSION_ID'] and pair[side]['kernel'].strip()==host['kernel'].strip(),'CHANGED',side)
+                backup.component_check(sql_catalog(src,remote)==src['logical'],'CHANGED','SQL')
+                backup.component_check(not src['logical'] or not any((job/'logical').glob('*.json')),'SQL','retry')
+                portable_apps(job,s['paths'])
             prepare_tools(job,src)
             verify_firewall_stage(job,src,dst)
             backup.atomic_json(state,s)
             (job/'manifest').write_text(''.join(p[1:]+'\n' for p in s['paths']))
             for unit in units:
                 require(UNIT.fullmatch(unit) and not SYSTEM.match(unit),unit)
+                if unit in sql_units and unit.startswith('postgresql@'):continue
                 if call('systemctl','show','-p','LoadState','--value',unit).strip()!='loaded':
                     template = re.sub(r'@[^.]+\.', '@.',unit)
                     require(any((stage/folder/name).is_file() for name in (unit,template)
@@ -3080,7 +3244,8 @@ def main(lang,automatic=None,choice=None,api=None):
                         s['docker_frozen']=True
                         backup.atomic_json(state,s)
                     stop_containers(remote)
-                control(remote,units,True,s['id'])
+                control(remote,[u for u in units if u not in sql_units],True,s['id'])
+                if src.get('logical'):sql_snapshot(job,src,ssh,peer,False)
                 if api:
                     s['sourceStopped']=True
                     backup.atomic_json(state,s)
@@ -3098,10 +3263,14 @@ def main(lang,automatic=None,choice=None,api=None):
                 sqlite_count=verify_sqlite(stage,s['paths'])
                 if api:view_update(job,sqlite=sqlite_count)
                 dispatch(s)
+                import_logical(job,src)
                 s['published']=True
                 s.setdefault('enabled',[])
                 phase('start')
             if s['phase']=='start':
+                if sql_units:
+                    units=[u for u in units if u not in sql_units]
+                    enabled=[u for u in enabled if u not in sql_units]
                 for unit in enabled:
                     if unit not in s['enabled'] and call('systemctl','show','-p','LoadState','--value',unit).strip()=='loaded':
                         call('systemctl','enable',unit)
@@ -3142,7 +3311,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 if schedules:
                     control(call,schedules,False,s['id'])
                 if api:
-                    checked='runtime' in src
+                    checked='runtime' in src and not src.get('logical')
                     restored_apps=sorted({row['name'] for row in src.get('software',{}).get('rows',[])
                         if row.get('kind')=='application' and re.fullmatch(r'[\w@. +:/-]{1,96}',row.get('name',''),re.ASCII)
                         and any(service.get('name') in units for service in row.get('services',[]))})

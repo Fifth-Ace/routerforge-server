@@ -179,7 +179,7 @@ class LiveInventory(unittest.TestCase):
             (job/'stage/partial').write_text('kept')
             state = root/'current.json'
             state.write_text(json.dumps(dict(id=ident,phase='inventory',host='example.test',port=11122,key='')))
-            backup = SimpleNamespace(Engine=lambda:None,runs=lambda e:[],utc=lambda:'test',
+            backup = SimpleNamespace(UBUNTU_RELEASES={'24.04':'noble'},Engine=lambda:None,runs=lambda e:[],utc=lambda:'test',
                 private_dir=lambda p:root if p.name=='migration' else p,
                 atomic_json=lambda p,data:p.write_text(json.dumps(data)))
             stack.enter_context(patch.dict(sys.modules,backup=backup))
@@ -194,6 +194,7 @@ class LiveInventory(unittest.TestCase):
             stack.enter_context(patch.object(m,'sync',side_effect=KeyboardInterrupt))
             host = dict(apps=[],enabled='',docker=[],sources='',legacy='')
             stack.enter_context(patch.object(m,'runtime_snapshot',return_value={}))
+            stack.enter_context(patch.object(m,'platform_pair',return_value={k:dict(version='24.04',compatible=True) for k in ('source','destination')}))
             stack.enter_context(patch.object(m,'inspect_host',side_effect=[
                 dict(host,machine='source'),dict(host,machine='target')]))
             probe = stack.enter_context(patch.object(m.subprocess,'check_output',return_value=b'{}'))

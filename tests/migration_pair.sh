@@ -14,7 +14,7 @@ before=$(cat /etc/machine-id)
 [[ ! -e /opt/rfs-sample && ! -e /var/lib/routerforge-server/migration/current.json ]]
 echo GATES
 for host in local remote; do
-  check='set -e; . /etc/os-release; test "$ID:$VERSION_ID:$(uname -m)" = ubuntu:24.04:x86_64'
+  check='set -e; . /etc/os-release; case "$ID:$VERSION_ID:$(uname -m)" in ubuntu:24.04:x86_64|ubuntu:26.04:x86_64) ;; *) exit 1 ;; esac'
   if [[ $host == local ]]; then bash -c "$check"; else "${peer[@]}" "$check"; fi
 done
 echo ACTION

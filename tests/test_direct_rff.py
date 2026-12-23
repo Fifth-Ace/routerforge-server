@@ -386,7 +386,7 @@ class DirectRFF(unittest.TestCase):
             plan=b.recovery_prepare(self.e,ident,self.storage,None,True)
         self.assertFalse(plan['format']['encrypted']);self.assertFalse(plan['live_apply'])
         self.assertTrue((Path(plan['stage'])/'etc/app.conf').is_file())
-        self.assertEqual(plan['os_compatible'],plan['target_os'].get('ID')=='ubuntu' and plan['target_os'].get('VERSION_ID')=='24.04')
+        self.assertFalse(plan['os_compatible'])  # Legacy fixture has no architecture evidence.
 
     def test_recovery_remote_read_only(self):
         import shlex
