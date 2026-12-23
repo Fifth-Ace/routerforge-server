@@ -807,6 +807,26 @@ class Planner(unittest.TestCase):
         self.assertEqual(set(paths),{'/root/.acme.sh','/root/cert','/srv/bind','/etc/odd/app.cfg',
             '/var/lib/containerd','/var/lib/docker','/etc/systemd/system/AntiScan.service.d'})
 
+    def test_transport_scope(self):
+        names=['rfs-source-old.service','rfs-mig-x.service','rfs-expire-1.timer',
+               'rfs-migration-a.service','rfs-migration-a.timer','rfs-backup-'+'f'*32+'.service']
+        self.assertEqual(m.app_units('routerforge-app.service\nrouterforge-management-native.socket'),['routerforge-app.service'])
+        self.assertTrue(m.transport_endpoint(['sshd']))
+        self.assertFalse(m.transport_endpoint(['zapret']))
+        apps=['rfs-backup-daily.service','rfs-app.service','zapret.service']
+        self.assertEqual(m.app_units('\n'.join(names+apps)),sorted(apps))
+        m.control(self.fail,names,True,'a'*32)
+        with tempfile.TemporaryDirectory() as work:
+            job=Path(work)
+            listing='zapret.service loaded active running\nrfs-app.service loaded inactive dead'
+            plan=m.source_plan(lambda *a:listing,names+apps+['gone.service'],{'transient':['gone.service']},job)
+            self.assertEqual(plan,['zapret.service'])
+            self.assertEqual(m.api_read(job/'presentation.json')['repairRequired'],['rfs-backup-daily.service'])
+        def refused(*args):
+            if args[:2]==('systemctl','stop'):raise subprocess.CalledProcessError(5,args)
+            return ''
+        with self.assertRaises(subprocess.CalledProcessError):m.control(refused,['zapret.service'],True,'a'*32)
+
     def test_dynamic_units(self):
         self.assertEqual(m.app_units('ssh.service x\nAntiScan.service x\ncustom.timer x\n'
                                      'routerforge-monitor.service x\nsystemd-networkd.service x'),
@@ -983,6 +1003,8 @@ class Planner(unittest.TestCase):
             active = {'src':True,'dst':False}
             def cmd(*args):
                 if args[0]=='ssh':
+                    if args[-1].startswith('systemctl list-units'):
+                        return '\n'.join(u+' loaded active running' for u in ('demo.service','demo.timer','cron.service'))
                     if args[-1].startswith('find '):
                         return ''
                     if 'systemctl start' in args[-1]:

@@ -121,8 +121,17 @@ class RestrictedTransport(unittest.TestCase):
         def local(*args):
             if args[0]=='systemctl' and name in args:return 'inactive' if 'ActiveState' in args else 'not-found'
             return original(*args)
+        leases=[]
+        initial=[]
         def run(action):
             grant,ssh,peer,folder=self.grant()
+            leases.append('rfs-source-'+grant['lease']+'.service')
+            if action=='resume':
+                def remote(*args):return original(*ssh,peer,m.shlex.join(args))
+                self.assertEqual(remote('systemctl','is-active',leases[-1]).strip(),'active')
+                inventory=m.inventory(remote,dict(compatible=True))
+                self.assertIn(name,inventory['units'])
+                self.assertNotIn(leases[-1],inventory['units'])
             spec=dict(op=action,run=folder.name,host=self.host,user='root',id=ident,source='fixture',
                       port=grant['port'],lease=grant['lease'],mode='token',defer=True)
             backup.atomic_json(folder/'request.json',spec)
@@ -147,10 +156,12 @@ class RestrictedTransport(unittest.TestCase):
             copy(src,target,*args,**kwargs)
         sync=m.sync
         def transfer(*args,**kw):
-            self.assertTrue(args[4] or kw.get('repair'))
+            if not args[4] and not kw.get('repair'):initial.append(leases[-1])
+            self.assertEqual(original('systemctl','is-active',leases[-1]).strip(),'active')
             if args[4]:
                 self.assertEqual(original('systemctl','show','--value','-p','ActiveState',name).strip(),'inactive')
             sync(*args,**kw)
+            self.assertEqual(original('systemctl','is-active',leases[-1]).strip(),'active')
         with contextlib.ExitStack() as stack:
             for field,value in dict(ROOT=root,UNIT_DIR=backup.private_dir(self.root/'units'),call=local,
                     dispatch=dispatch,copy_tree=deploy,sync=transfer,refresh_manifest=lambda *a:[path],
@@ -158,6 +169,14 @@ class RestrictedTransport(unittest.TestCase):
             for field in ('prepare_runtime','resume_timer','verify_firewall_stage','checkpoint'):
                 stack.enter_context(patch.object(m,field))
             stack.enter_context(patch.object(backup,'runs',return_value=[]))
+            state=m.api_read(root/'current.json')
+            (payload/'initial').write_text('warm')
+            backup.atomic_json(root/'current.json',dict(state,phase='initial'))
+            with patch.object(m,'prepare_apt'):
+                run('resume')
+            inode=(staged/'retained').stat().st_ino
+            expect('ready')
+            self.assertEqual((staged/'initial').read_text(),'warm')
             with patch.object(m,'prepare_runtime',side_effect=broken),self.assertRaises(subprocess.CalledProcessError):run('start')
             expect('ready')
             with self.assertRaisesRegex(ValueError,'Remv'):run('cancel')
@@ -171,6 +190,19 @@ class RestrictedTransport(unittest.TestCase):
             expect('ready')
             with patch.object(m,'sync',side_effect=broken),self.assertRaises(subprocess.CalledProcessError):run('start')
             expect('retry')
+            # Legacy inventory still names the listener from the first lease.
+            stale=leases[0]
+            self.assertNotEqual(subprocess.run(['systemctl','is-active','--quiet',stale]).returncode,0)
+            state=m.api_read(root/'current.json')
+            path_old='/etc/systemd/system/'+stale
+            state['units'].append(stale)
+            if 'plannedUnits' in state:state['plannedUnits'].append(stale)
+            state['paths'].append(path_old)
+            backup.atomic_json(root/'current.json',state)
+            backup.atomic_json(job/'source.json',dict(common,apps=[name,stale],enabled=stale+' enabled'))
+            backup.atomic_json(job/'dependencies.json',dict(roots=[path,path_old],mandatory={path:['dir'],path_old:['file',12]},required={path_old:stale}))
+            (job/'manifest').write_text(path[1:]+'\n'+path_old[1:]+'\n')
+            backup.atomic_json(job/'application-repairs.json',dict(units=[stale],python=['Python / editable'],packages=['Zapret']))
             (payload/'changed').write_text('cold')
             run('retry')
             expect('deferred')
@@ -178,6 +210,14 @@ class RestrictedTransport(unittest.TestCase):
             self.assertTrue(m.api_read(root/'current.json')['source_live'])
             self.assertEqual(m.api_status()['outcome'],'partial')
             self.assertTrue((self.root/'units'/(name+'.d')/('90-rfs-'+ident+'.conf')).exists())
+            self.assertEqual(initial,[stale])
+            self.assertIn('Python / editable',m.api_status()['summary']['repairRequired'])
+            self.assertIn('Zapret',m.api_status()['summary']['repairRequired'])
+            for item in ('manifest','dependencies.json','source.json','application-repairs.json','presentation.json'):
+                self.assertNotIn(stale,(job/item).read_text())
+            self.assertNotIn(stale,(root/'current.json').read_text())
+            self.assertFalse((self.root/'units'/(stale+'.d')).exists())
+            print('TRANSPORT LIFECYCLE PASS',len(leases),'leases / initial once / expired listener excluded',flush=True)
             print('READY UNDO PASS / renewed SSH / APT retained / source restored / deferred',flush=True)
 
     def test_scoped_transfer_retry_and_cancel(self):

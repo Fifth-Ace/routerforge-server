@@ -80,7 +80,7 @@ def api_hosts(src,dst,remote,stage,platforms):
         containers=optional('docker ps -a --format "{{.Names}}"') if 'docker_store' in data else None
         software=data.get('software',{}).get('rows',[])
         apps=names(row.get('name') for row in software if row.get('kind')=='application')
-        services=names(data.get('apps',[]))
+        services=names(workloads(data.get('apps',[])))
         dbs=names(x for x in apps+services+(containers or []) if re.search('postgres|mariadb|mysql|redis|mongo|clickhouse',x,re.I))
         result[side]=dict(platforms[side],ipv4=data.get('public_ipv4',[])[:12],ipv6=data.get('public_ipv6',[])[:12],
             memory=sizes,applications=apps,services=services,serviceCount=len(data['apps']),
@@ -160,18 +160,19 @@ def view_timing(view,active):
 
 def inventory(cmd,platform=None):
     require((platform or platform_info(cmd))['compatible'],'Ubuntu 24.04 / 26.04 x86_64 required')
-    return {key: cmd(*args.split()) for key,args in {
+    data={key: cmd(*args.split()) for key,args in {
         'machine':'cat /etc/machine-id', 'kernel':'uname -r', 'packages':'dpkg-query -W',
         'users':'getent passwd', 'groups':'getent group', 'rules':'ip rule',
         'routes':'ip route show table all',
         'units':'systemctl list-units --type=service,timer,socket --state=active --plain --no-pager'
     }.items()}
-
+    clean_host(data)
+    return data
 
 
 UNIT_DIR = Path('/etc/systemd/system')
 ROOT = Path('/var/lib/routerforge-server/migration')
-SYSTEM = re.compile(r'^(?:ssh|sshd|systemd|network|NetworkManager|ufw|routerforge|dbus|cloud|console|getty|serial-getty|polkit|rsyslog|snapd|apt|unattended-upgrades|accounts-daemon|irqbalance|multipathd|udisks2|ModemManager|qemu-guest-agent|waagent|google|amazon|user|init|lvm2|grub|fwupd|motd|dpkg|fstrim|logrotate|man-db|e2scrub|uuidd|apport|update-notifier|ua|esm|sysstat|rescue|emergency|mount|rpcbind|rpc|nfs|open-vm-tools|tuned|chrony|sssd|auditd|acpid|dhcpcd|netplan|nftables|iptables|console-setup|keyboard-setup|plymouth|setvtrgb|apparmor|kmod|procps|finalrd|ubuntu|wpa_supplicant|zfs)(?:[.@-]|$)')
+SYSTEM = re.compile(r'^(?:ssh|sshd|systemd|network|NetworkManager|ufw|routerforge-(?:monitor|management(?:-native|-stream)?)(?=[.@])|dbus|cloud|console|getty|serial-getty|polkit|rsyslog|snapd|apt|unattended-upgrades|accounts-daemon|irqbalance|multipathd|udisks2|ModemManager|qemu-guest-agent|waagent|google|amazon|user|init|lvm2|grub|fwupd|motd|dpkg|fstrim|logrotate|man-db|e2scrub|uuidd|apport|update-notifier|ua|esm|sysstat|rescue|emergency|mount|rpcbind|rpc|nfs|open-vm-tools|tuned|chrony|sssd|auditd|acpid|dhcpcd|netplan|nftables|iptables|console-setup|keyboard-setup|plymouth|setvtrgb|apparmor|kmod|procps|finalrd|ubuntu|wpa_supplicant|zfs)(?:[.@-]|$)')
 UNIT = re.compile(r'[A-Za-z0-9][\w.@:-]*\.(service|timer|socket)')
 EXCLUDE = ['.ssh','authorized_keys','routerforge-server','routerforge','lost+found',
            '90-rfs-*.conf','*.sock','*.pid','/var/lib/docker/overlay2/*/merged/***']
@@ -191,7 +192,7 @@ SQL_UNIT=re.compile(r'^(?:postgresql(?:@[^.]+)?|mysql|mariadb)\.service$')
 
 def portable_paths(paths):
     import backup
-    for name in paths:
+    for name in workloads(paths):
         if any(name==p or name.startswith(p+'/') for p in SQL_PATHS):continue
         if name.startswith(('/etc/apt/trusted.gpg.d/','/etc/apt/keyrings/','/usr/share/keyrings/','/usr/lib/systemd/system/')):continue
         if name.startswith('/etc/systemd/system/') and SQL_UNIT.fullmatch(Path(name).name.removesuffix('.d')):continue
@@ -272,6 +273,7 @@ def host_advisories(job,required,foreign):
     libs=None
     stage=job/'stage'
     for name,owner in sorted(required.items()):
+        if infrastructure(owner) or infrastructure(name):continue
         if not owner.endswith(' executable') or not name.startswith('/') or '..' in Path(name).parts:continue
         path=stage/name[1:]
         try:
@@ -305,7 +307,10 @@ def application_report(job,**updates):
     """Keep deployment readiness separate from acceptance after explicit activation."""
     import backup
     issues=api_read(job/'application-repairs.json')
-    issues.update(updates)
+    if not issues:
+        legacy=workloads(api_read(job/'presentation.json').get('repairRequired',[]))
+        if legacy:issues['legacy']=legacy
+    issues.update({k:workloads(v) for k,v in updates.items()})
     backup.atomic_json(job/'application-repairs.json',issues)
     pending=sorted({item for values in issues.values() for item in values})
     view_update(job,repairRequired=pending)
@@ -387,9 +392,111 @@ def package_plan(src,dst,protected):
     return sorted(set(names))
 
 
+# Names allocated by api_grant, api_issue, api_queue, resume_timer and the
+# detached backup worker. Do not blanket-match rfs-* application units.
+INTERNAL_UNIT=re.compile(r'(?<![\w.@:-])(?:rfs-(?:(?:source|expire|mig|migration)-[\w.@:-]+|backup-[0-9a-f]{32})'
+                         r'|routerforge-(?:software|package)-update-[0-9a-f]{32})\.(?:service|socket|timer)\b')
+INTERNAL_PATH=re.compile(r'^(?:/?run/(?:routerforge-migration|rfs-source-[\w-]+)(?:/|$)|'
+                         r'/?var/lib/routerforge-server/migration(?:/|$))')
+
+
+def infrastructure(value):
+    return isinstance(value,str) and bool(INTERNAL_UNIT.search(value) or INTERNAL_PATH.match(value))
+
+
+def workloads(items):
+    return [item for item in items if not infrastructure(item)]
+
+
+def transport_endpoint(owners):
+    return bool(owners) and all(x in ('sshd','sshd-session') or infrastructure(x) for x in owners)
+
+
+def clean_host(host):
+    runtime=host.get('runtime') or {}
+    if 'ports' in runtime:
+        runtime['ports']=[row for row in runtime['ports'] if not transport_endpoint(row[4])]
+    for key in ('apps','masked','mounts','transient'):
+        if key in host:host[key]=workloads(host[key])
+    for key in ('units','active','enabled','definitions'):
+        if isinstance(host.get(key),str):
+            host[key]=''.join(line for line in host[key].splitlines(True) if not infrastructure(line))
+    for row in host.get('software',{}).get('rows',[]):
+        if 'services' in row:
+            row['services']=[v for v in row['services'] if not infrastructure(v.get('name') if isinstance(v,dict) else v)]
+    software=host.get('software',{})
+    if 'rows' in software:software['rows']=[r for r in software['rows'] if not infrastructure(r.get('name'))]
+
+
+def sanitize_operation(job,state,src,dst):
+    import backup
+    for key in ('units','enabled','guarded','paths','affected','plannedUnits'):
+        if key in state:state[key]=workloads(state[key])
+    for name,host in [('source',src),('target',dst)]:
+        clean_host(host)
+        backup.atomic_json(job/(name+'.json'),host)
+    for name in ('manifest','repair-manifest'):
+        path=job/name
+        if path.is_file():
+            lines=path.read_text().splitlines(True)
+            cleaned=workloads(lines)
+            if cleaned!=lines:
+                tmp=job/(name+'.clean')
+                tmp.write_text(''.join(cleaned))
+                tmp.replace(path)
+    path=job/'dependencies.json'
+    if path.is_file():
+        data=api_read(path)
+        for key in ('roots','errors'):
+            if key in data:data[key]=workloads(data[key])
+        for key in ('entries','mandatory','required','optional','skipped'):
+            if key in data:
+                data[key]={k:v for k,v in data[key].items() if not infrastructure(k) and not infrastructure(v)}
+        backup.atomic_json(path,data)
+    path=job/'application-repairs.json'
+    if path.is_file():
+        backup.atomic_json(path,{k:workloads(v) for k,v in api_read(path).items()})
+    path=job/'presentation.json'
+    if path.is_file():
+        view=api_read(path)
+        for key in ('repairRequired','abiWarnings','restored','restoredApps'):
+            if key in view:view[key]=workloads(view[key])
+        for host in view.get('hosts',{}).values():
+            for key in ('services','applications','userUnits'):
+                if isinstance(host.get(key),list):
+                    clean=workloads(host[key])
+                    if key=='services':host['serviceCount']=host.get('serviceCount',len(host[key]))-len(host[key])+len(clean)
+                    host[key]=clean
+        backup.atomic_json(path,view)
+    backup.atomic_json(job.parent/'current.json',state)
+
+
+def source_plan(remote,units,src,job):
+    """Refresh active services in one call. Missing units are not generic rc=5 successes."""
+    units=workloads(units)
+    if not units:return []
+    listing=remote('systemctl','list-units','--all','--type=service,socket,timer','--plain','--no-legend','--no-pager')
+    rows={parts[0]:parts[1:3] for line in listing.splitlines() if len(parts:=line.split())>=3}
+    installed=set()
+    if any(u not in rows and u not in src.get('transient',[]) for u in units):
+        files=remote('systemctl','list-unit-files','--no-legend','--no-pager')
+        installed={line.split()[0] for line in files.splitlines() if line.split()}
+    active=[]
+    missing=[]
+    for unit in units:
+        if unit not in rows and unit in installed:continue
+        load,status=rows.get(unit,('not-found','inactive'))
+        if load!='loaded' or status=='failed':
+            if unit not in src.get('transient',[]):missing.append(unit)
+        elif status in ('active','activating','reloading'):active.append(unit)
+        elif status!='inactive':raise ValueError(unit+' '+status)
+    application_report(job,sourceUnits=missing)
+    return active
+
+
 def app_units(text):
     return sorted({line.split()[0] for line in text.splitlines() if line.split()
-                   and UNIT.fullmatch(line.split()[0]) and not SYSTEM.match(line.split()[0])})
+                   and UNIT.fullmatch(line.split()[0]) and not infrastructure(line.split()[0]) and not SYSTEM.match(line.split()[0])})
 
 
 def docker_store(cmd):
@@ -860,7 +967,7 @@ def runtime_snapshot(cmd,src):
         for proto,address,port,owners in live_ports(cmd,family):
             if proto=='udp' and owners and (proto,address,port,owners) in automatic:
                 continue
-            if any(x in ('sshd','sshd-session','systemd','systemd-resolve','systemd-network','chronyd') for x in owners):
+            if transport_endpoint(owners) or any(x in ('sshd','sshd-session','systemd','systemd-resolve','systemd-network','chronyd') for x in owners):
                 continue
             if address not in ('*','0.0.0.0','::',*src.get('public_ipv4',[]),*src.get('public_ipv6',[])):
                 continue
@@ -1004,7 +1111,7 @@ def runtime_errors(src,dst,cmd=None):
             errors.append('route '+table+'/'+dev)
         if policy and not re.search(r'\blookup '+re.escape(table)+r'\b',rules):
             errors.append('policy '+table)
-    endpoints = {f:live_ports(cmd,f) for f in (4,6)}
+    endpoints = {f:[row for row in live_ports(cmd,f) if not transport_endpoint(row[3])] for f in (4,6)}
     if expected.get('fixed_bindings'):
         for family,rows in endpoints.items():
             automatic = live_ports(cmd,family,True)
@@ -1018,6 +1125,7 @@ def runtime_errors(src,dst,cmd=None):
                 and row[0]=='udp' and row[3] and not any(
                     f==family and p=='udp' and n==row[2] for f,p,_,n,_ in expected['ports'])]
     for family,proto,addr,port,owners in expected['ports']:
+        if transport_endpoint(owners):continue
         target = mapping.get(addr,addr)
         if family==6 and addr in src.get('public_ipv6',[]) and len(dst.get('public_ipv6',[]))==1:
             target = dst['public_ipv6'][0]
@@ -1193,6 +1301,8 @@ def inspect_host(cmd,platform=None):
                         ('nft','nft list tables')]:
         data[key] = cmd('sh','-c',command+' 2>/dev/null || true')
     data['nat'] = cmd('sh','-c','if command -v iptables-save >/dev/null; then iptables-save -t nat; fi')
+    data['transient']=app_units(cmd('systemctl','list-unit-files','--state=transient','--no-legend','--no-pager'))
+    clean_host(data)
     data['apps'] = app_units(data['active'])
     data['apps'].extend(u for u in app_units(data['units']) if u not in data['apps'] and
                         u.startswith(('awg-quick@','wg-quick@','openvpn@','openvpn-client@','AntiScan','antiscan')))
@@ -1205,6 +1315,7 @@ def inspect_host(cmd,platform=None):
 # Re-read live dependency evidence on resume. Legacy snapshots flattened Docker
 # mounts from every container and cannot distinguish active from retired binds.
 def dependency_inputs(remote,units):
+    units=workloads(units)
     required,optional = {},{}
     mounts = []
     definitions = ''
@@ -1415,6 +1526,7 @@ true''').splitlines())
         '/var/lib/docker','/var/lib/containerd','/etc/postgresql','/etc/mysql','/var/lib/mysql','/var/lib/postgresql')]
     safe = []
     for path in sorted(set(files),key=lambda x:(len(x),x)):
+        if infrastructure(path):continue
         p = PurePosixPath(path)
         if '..' in p.parts or not re.fullmatch(r'/[\w+./@:-]+',path) or str(p)!=path:
             continue
@@ -1678,7 +1790,7 @@ def docker_ready(cmd):
 
 
 def stop_destination(s,src):
-    units = sorted(set(s['units'])|set(s.get('enabled',[])))
+    units = workloads(sorted(set(s['units'])|set(s.get('enabled',[]))))
     loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
     # Stop activation sources first so that the shutdown cannot enqueue new writers.
     triggers = [u for u in loaded if u.endswith(('.timer','.socket')) and u!='docker.socket']
@@ -1687,7 +1799,7 @@ def stop_destination(s,src):
         for trigger in triggers:
             for service in call('systemctl','show','--value','-p','Triggers',trigger).split():
                 if (service.endswith('.service') and UNIT.fullmatch(service) and
-                        not SYSTEM.match(service) and service not in units):
+                        not SYSTEM.match(service) and not infrastructure(service) and service not in units):
                     call('systemctl','stop',service)
                     units.append(service)
     docker = src.get('docker') or 'docker.service' in loaded
@@ -1748,7 +1860,7 @@ def source_checks(src,remote):
 
 def restore_source(s,src,remote,start=True):
     require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
-    units = s['units']
+    units = workloads(s.get('affected',s['units']) if start else s['units'])
     remove_guards(remote,s['id'],start)
     failures = {}
     def attempt(label,action):
@@ -1936,6 +2048,7 @@ def restore_files(job):
     if not journal.exists():
         return
     for name,had in reversed(list(json.loads(journal.read_text()).items())):
+        if infrastructure(name):continue
         path = Path(name)
         require(path.parent.resolve()==path.parent,name)
         if path.is_symlink():
@@ -2348,7 +2461,7 @@ def delayed_path(name):
 def activation_guards(state,enabled,install):
     # Persistent, scoped conditions survive a reboot and are removed only
     # by explicit activation or rollback. Existing unrelated units stay live.
-    for unit in sorted(set(state['units'])|set(enabled)):
+    for unit in workloads(sorted(set(state['units'])|set(enabled))):
         require(UNIT.fullmatch(unit) and not SYSTEM.match(unit),'Invalid activation unit')
         folder=UNIT_DIR/(unit+'.d')
         require(folder.resolve()==folder,'Invalid unit directory')
@@ -2363,6 +2476,8 @@ def activation_guards(state,enabled,install):
 
 def publish_workloads(s,src,enabled,job,phase,api):
     import backup
+    enabled=workloads(enabled)
+    s['units']=workloads(s['units'])
     if not s.get('releasing') and src.get('portable'):
         portable_apps(job,s['paths'],True)
     if not s.get('releasing') and api_read(job/'presentation.json').get('repairRequired'):
@@ -2396,6 +2511,7 @@ def worker(ident,operation):
     require(s['id']==ident and s['phase']==operation,'Stale operation')
     job = ROOT/ident
     src,dst = [json.loads((job/(name+'.json')).read_text()) for name in ('source','target')]
+    sanitize_operation(job,s,src,dst)
     if operation=='undo':
         require(s.get('action','cancel')=='cancel','Explicit cancellation required')
         undo_packages(job,dst)
@@ -2549,6 +2665,7 @@ def migration_lock(root):
 
 
 def startup_groups(units):
+    units=workloads(units)
     groups = [[],[],[]]
     for unit in units:
         index = 0 if 'antiscan' in unit.lower() or unit.startswith('ipset') else (
@@ -2567,6 +2684,7 @@ def successful_oneshot(cmd,unit):
 
 
 def control(cmd,units,stop,ident):
+    units=workloads(units)
     if not units:
         return
     for unit in units:
@@ -3966,6 +4084,8 @@ def main(lang,automatic=None,choice=None,api=None):
             remote('sh','-c','command -v rsync >/dev/null || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get --no-remove -y install rsync)')
             dst['software'] = software_inventory.scan()
             src['software'] = remote_inventory(ssh,peer)
+            clean_host(src)
+            clean_host(dst)
             if api:view_update(job,hosts=api_hosts(src,dst,remote,stage,platforms))
             # Persist dependency paths without credentials, command arguments or repository URLs.
             for host_data in (src,dst):
@@ -3987,6 +4107,7 @@ def main(lang,automatic=None,choice=None,api=None):
         if s['phase'] not in ('final','publish','start','recovering'):
             require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
         src,dst = [json.loads((job/(name+'.json')).read_text()) for name in ('source','target')]
+        sanitize_operation(job,s,src,dst)
         units = s['units']
         sql_units=[u for u in units if SQL_UNIT.fullmatch(u)] if src.get('logical') else []
         enabled = sorted(set(app_units(src['enabled']))-set(app_units(dst['enabled'])))
@@ -4118,7 +4239,11 @@ def main(lang,automatic=None,choice=None,api=None):
         if s['phase'] in ('ready','retry'):
             if automatic:
                 return
+            planned=s.setdefault('plannedUnits',list(units))
+            units=source_plan(remote,planned,src,job)
             prepare_runtime(src,dst,remote,job,units)
+            planned.extend(u for u in units if u not in planned)
+            s['units']=src['apps']=units
             original = sorted(set(dst['apps']) & set(units))
             backup.atomic_json(job/'target.json',dst)
             def repair(paths):
@@ -4159,6 +4284,12 @@ def main(lang,automatic=None,choice=None,api=None):
             if prompt('Остановить прикладные службы на источнике?','Stop application services on source?','STOP')!='STOP':
                 return
             require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
+            # Recheck after the potentially long repair pass, before fencing.
+            active=source_plan(remote,planned,src,job)
+            require(set(active)<=set(units),'Source service started during preparation, retry')
+            units=s['units']=active
+            sql_units=[u for u in units if SQL_UNIT.fullmatch(u)] if src.get('logical') else []
+            s['affected']=[]
             resume_timer(s['id'],True)
             s.update(fenced=True,source_live=False,sourceStopped=False,quiescing=False)
             phase('final')
@@ -4175,7 +4306,9 @@ def main(lang,automatic=None,choice=None,api=None):
                         s['docker_frozen']=True
                         backup.atomic_json(state,s)
                     stop_containers(remote)
-                control(remote,[u for u in units if u not in sql_units],True,s['id'])
+                s['affected']=[u for u in units if u not in sql_units]
+                backup.atomic_json(state,s)
+                control(remote,s['affected'],True,s['id'])
                 if src.get('logical'):sql_snapshot(job,src,ssh,peer,False)
                 if api:
                     s['sourceStopped']=True
