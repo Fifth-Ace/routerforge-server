@@ -97,6 +97,103 @@ class DatabaseTransfer(unittest.TestCase):
                 finally:m.call(*admin,'DROP DATABASE IF EXISTS '+name)
 
 
+def exercise_saved_prepare(root,release,source_apt):
+    """Disposable Resolute target, Noble fixture. Replace VPS boundaries only."""
+    import contextlib,json
+    ident='c'*32
+    job=m.ROOT/ident
+    stage=job/'stage'
+    for directory in (m.ROOT.parent,m.ROOT,job,stage):b.private_dir(directory)
+    tree=stage/'opt/legacy'
+    tree.mkdir(parents=True)
+    subprocess.run(['apt-get','install','-y','--no-install-recommends','clang','lld','acl'],check=True)
+    from test_migration_v1 import mixed_binaries
+    mixed_binaries(job,tree)
+    env=tree/'env'
+    shutil.copytree(root/'app/venv',env,symlinks=True)
+    site=env/'lib/python3.12/site-packages'
+    assert site.is_dir()
+    (site/'editable.pth').write_text('/opt/legacy/project\n')
+    (tree/'project').mkdir()
+    (tree/'project/module.py').write_text('value=42\n')
+    (site/'local.dist-info').mkdir()
+    (site/'local.dist-info/direct_url.json').write_text('{"dir_info":{"editable":true}}')
+    missing='/opt/not-installed/bin/python3.12'
+    (env/'bin/python').unlink()
+    (env/'bin/python').symlink_to(missing)
+    local=stage/'usr/local/lib/python3.12/dist-packages'
+    local.mkdir(parents=True)
+    (local/'legacy.py').write_text('data=42\n')
+    roots=['/opt/legacy','/usr/local/lib']
+    inode=(site/'editable.pth').stat().st_ino
+    manifest=dict(roots=roots,mandatory={p:['dir'] for p in roots},required={})
+    state=dict(id=ident,phase='prepare',paths=roots,units=['legacy.service'],machine='src',host='source',port=22,key='',defer=True)
+    common=dict(enabled='',apps=[],docker=[],route='',dirs=[],mounts=[],users='',groups='',dkms='',release=release,kernel=os.uname().release)
+    packages=['dnsutils','containerd.io','rfs-local-unavailable']
+    src=dict(common,machine='src',logical=[],portable=True,manual=packages,packages=''.join(n+'\t1\n' for n in packages))
+    dst=dict(common,machine='dst',packages='')
+    b.atomic_json(m.ROOT/'current.json',state)
+    b.atomic_json(job/'source.json',src)
+    b.atomic_json(job/'target.json',dst)
+    b.atomic_json(job/'dependencies.json',manifest)
+    (job/'manifest').write_text('opt/legacy\nusr/local/lib\n')
+    actual=m.call
+    deploy=b.deploy_command
+    def command(*args):
+        if args[0]=='ssh':
+            if 'dpkg-query' in args[-1]:return source_apt()
+            return 'src'
+        if args[0]=='systemctl':return 'inactive'
+        if args[0]=='cat' and args[1]=='/etc/machine-id':return 'dst'
+        return actual(*args)
+    def isolated(argv,**kw):
+        # Docker has a private root, no systemd and no CAP_SYS_ADMIN.
+        if argv[0]=='unshare':argv=argv[argv.index('apt-get'):]
+        return deploy(argv,**kw)
+    passes=[]
+    def final(ssh,peer,folder,paths,cold,**kwargs):
+        assert cold and paths==roots
+        passes.append(cold)
+    def refresh(src,dst,remote,job,repair,save):
+        assert m.api_read(job/'dependencies.json')==manifest
+        assert not m.stage_gaps(stage,manifest['mandatory'])
+        return list(m.portable_paths(roots))
+    def dispatch(s):m.worker(ident,s['phase'])
+    api=dict(id=ident,op='resume',run='a'*32,transport=['ssh'],mode='token',source='fixture',user='root',port=22,defer=True)
+    platform=dict(compatible=True,kernel=os.uname().release,version='26.04')
+    with contextlib.ExitStack() as stack:
+        for name,val in dict(call=command,dispatch=dispatch,sync=final,refresh_manifest=refresh,
+                platform_pair=lambda *a:dict(source=platform,destination=platform)).items():
+            stack.enter_context(patch.object(m,name,val))
+        for name in ('transport_probe','prepare_runtime','control','restore_source','resume_timer','verify_firewall_stage'):
+            stack.enter_context(patch.object(m,name))
+        stack.enter_context(patch.object(b,'deploy_command',isolated))
+        stack.enter_context(patch.object(b,'runs',return_value=[]))
+        m.main('en',choice='2',api=api)
+        assert m.api_read(m.ROOT/'current.json')['phase']=='ready'
+        m.main('en',choice='2',api=dict(api,op='start',run='b'*32))
+    result=m.api_read(m.ROOT/'current.json')
+    view=m.api_read(job/'presentation.json')
+    assert result['phase']=='deferred' and result['source_live'] and passes==[True]
+    assert not view['accepted'] and m.view_result(result,{},view,False,False)[0]=='partial'
+    assert 'dnsutils → bind9-dnsutils' in view['apt']['replacements']
+    assert m.call('dpkg-query','-W','containerd.io','bind9-dnsutils')
+    assert (Path('/etc/apt/rfs-saved')/ident/'etc/apt/sources.list.d/docker.list.disabled').is_file()
+    assert any('download.docker.com' in p.read_text() and 'Suites: resolute' in p.read_text()
+               for p in Path('/etc/apt/sources.list.d').glob('*.sources'))
+    assert (job/'stage/opt/legacy/env/lib/python3.12/site-packages/editable.pth').stat().st_ino==inode
+    assert Path('/usr/local/lib/python3.12/dist-packages/legacy.py').read_text()=='data=42\n'
+    assert os.readlink('/opt/legacy/env/bin/python')==missing
+    assert (m.UNIT_DIR/'legacy.service.d'/('90-rfs-'+ident+'.conf')).exists()
+    for path in tree.rglob('*'):
+        target=Path('/opt/legacy')/path.relative_to(tree)
+        if path.is_symlink():assert os.readlink(path)==os.readlink(target)
+        elif path.is_file():assert path.read_bytes()==target.read_bytes(),path
+    assert any('legacy/env' in issue for issue in view['repairRequired'])
+    assert any('dist-packages' in issue for issue in view['repairRequired'])
+    print('SAVED PREPARE PASS',result['phase'],view['repairRequired'],flush=True)
+
+
 def exercise_apt(root,original,release):
     import base64,json
     from urllib.request import urlopen
@@ -116,13 +213,14 @@ def exercise_apt(root,original,release):
         return json.dumps(dict(files={k:base64.b64encode(v).decode() for k,v in files.items()},transitional={'rfs-old-tool':['jq']}))
     src=dict(portable=True,logical=[],manual=names,packages=''.join(n+'\t1\n' for n in names),dkms='')
     dst=dict(release=release)
-    try:m.prepare_apt(job,src,dst,remote)
-    except b.Failure as error:
-        print('APT report',m.api_read(job/'presentation.json')['apt'],flush=True)
-        assert 'COMPAT_PACKAGE' in str(error),str(error)
-    else:raise AssertionError('missing packages accepted')
-    result=m.api_read(job/'presentation.json')['apt']
-    assert result['missing']==['rfs-absent-one','rfs-absent-two'],result
+    if docker and original['VERSION_ID']=='24.04':
+        exercise_saved_prepare(root,release,remote)
+        return
+    m.prepare_apt(job,src,dst,remote)
+    view=m.api_read(job/'presentation.json')
+    result=view['apt']
+    assert view['repairRequired']==['APT / rfs-absent-one','APT / rfs-absent-two'],view
+    print('APT report',view,flush=True)
     assert 'rfs-old-tool → jq' in result['replacements'],result
     assert 'dnsutils → bind9-dnsutils' in result['replacements'],result
     assert Path('/etc/apt/rfs-saved/prepare/etc/apt/sources.list.d/saved.list.distUpgrade').read_bytes()==files['/etc/apt/sources.list.d/saved.list.distUpgrade']
@@ -164,7 +262,7 @@ def exercise():
         print('Blocked incompatible native dependency:',error)
         (app/'binary').unlink()
     else:subprocess.run([app/'binary'],check=True)
-    # Run the production Recovery copy and the staged migration rebuild independently.
+    # Run the production Recovery copy and the non-mutating migration pass independently.
     b.deploy_copy_item(root,{'name':'/app'},inventory={'_portable':True})
     subprocess.run(['/app/venv/bin/python','-c',"import packaging; assert packaging.__version__=='25.0'"],check=True)
     assert Path('/app/venv/state.txt').read_text()=='retained'
@@ -178,7 +276,11 @@ def exercise():
     app.parent.mkdir(exist_ok=True)
     shutil.copytree(job/'stage/opt/app',app,symlinks=True)
     assert (app/'venv/state.txt').read_text()=='retained'
-    subprocess.run([app/'venv/bin/python','-c',"import packaging,sys; assert packaging.__version__=='25.0' and sys.version_info[:2]=="+repr(sys.version_info[:2])],check=True)
+    if original['VERSION_ID']==release['VERSION_ID']:
+        subprocess.run([app/'venv/bin/python','-c',"import packaging; assert packaging.__version__=='25.0'"],check=True)
+    else:
+        assert m.api_read(job/'presentation.json')['repairRequired']
+        assert (app/'venv/pyvenv.cfg').read_bytes()==(job/'stage/opt/app/venv/pyvenv.cfg').read_bytes()
     with sqlite3.connect(app/'db') as db:
         assert db.execute('select * from t').fetchone()==(42,)
     print('APPLICATION PASS',original['VERSION_ID'],'->',release['VERSION_ID'],sys.version)

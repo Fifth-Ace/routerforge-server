@@ -746,6 +746,15 @@ class Planner(unittest.TestCase):
             return struct.pack('<IHHIHHI',2,2,a,991,2,b,992)
         self.assertEqual(m.mapped_acl(encode(4,6),{2:{991:992,992:991}}),encode(6,4))
 
+    def test_partial_apt(self):
+        import backup
+        def run(argv,**kw):
+            if 'optional' in argv:raise backup.Failure('Depends: absent')
+            return 'ok'
+        self.assertEqual(m.simulate_packages(run,['base','optional','other'],{'base'}),(['base','other'],['optional'],'ok'))
+        with self.assertRaises(backup.Failure):m.simulate_packages(run,['optional'],{'optional'})
+        with self.assertRaises(backup.Failure):m.simulate_packages(lambda *a,**kw:(_ for _ in ()).throw(backup.Failure('disk full')),['optional'],set())
+
     def test_apt_virtual_and_missing(self):
         def query(kind,*names):
             if kind=='showpkg':return 'Package: mail-agent\nReverse Provides:\npostfix 1\nexim4 2\n'
@@ -1074,6 +1083,33 @@ class Planner(unittest.TestCase):
             self.assertEqual(json.loads(state.read_text())['phase'],'cancelled')
 
 
+def mixed_binaries(job,tree):
+    source=job/'entry.c'
+    source.write_text('void entry(void){for(;;){}}')
+    def build(name,target,*args):
+        path=tree/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        subprocess.run(['clang','--target='+target,'-fuse-ld=lld','-nostdlib','-fno-stack-protector',
+                        str(source),'-o',str(path),*args],check=True)
+    bsd='x86_64-unknown-freebsd11.4'
+    # The foreign executable must actually request a non-Linux SONAME.
+    source.write_text('void foreign_entry(void){}')
+    subprocess.run(['clang','--target='+bsd,'-fuse-ld=lld','-nostdlib','-shared',source,
+                    '-Wl,-soname,libthr.so.3','-o',job/'foreign.so'],check=True)
+    source.write_text('extern void foreign_entry(void); void entry(void){foreign_entry();}')
+    build('freebsd/mdig',bsd,'-Wl,-e,entry,--dynamic-linker,/libexec/ld-elf.so.1',str(job/'foreign.so'))
+    assert 'libthr.so.3' in m.call('readelf','-Wd',str(tree/'freebsd/mdig'))
+    source.write_text('void entry(void){for(;;){}}')
+    build('android/mdig','x86_64-linux-android24','-Wl,-e,entry,--dynamic-linker,/system/bin/linker64')
+    build('arm/mdig','arm-linux-gnueabi','-Wl,-e,entry')
+    build('mips/mdig','mips-linux-gnu','-Wl,-e,entry')
+    build('mac/mdig','x86_64-apple-macos11','-Wl,-e,_entry')
+    build('linux/mdig','x86_64-linux-gnu','-static','-Wl,-e,entry')
+    for name in ('nfqws','tpws','ip2net','nfqws2'):
+        shutil.copy2(tree/'linux/mdig',tree/'linux'/name)
+    return source
+
+
 @unittest.skipUnless(sys.platform=='linux' and os.geteuid()==0,'Linux root fixture')
 class Linux(unittest.TestCase):
     def test_mixed_application_tree(self):
@@ -1083,29 +1119,7 @@ class Linux(unittest.TestCase):
             job=Path(work)
             tree=job/'stage/opt/bundle'
             tree.mkdir(parents=True)
-            source=job/'entry.c'
-            source.write_text('void entry(void){for(;;){}}')
-            def build(name,target,*args):
-                path=tree/name
-                path.parent.mkdir(parents=True,exist_ok=True)
-                subprocess.run(['clang','--target='+target,'-fuse-ld=lld','-nostdlib','-fno-stack-protector',
-                                str(source),'-o',str(path),*args],check=True)
-            bsd='x86_64-unknown-freebsd11.4'
-            # The foreign executable must actually request a non-Linux SONAME.
-            source.write_text('void foreign_entry(void){}')
-            subprocess.run(['clang','--target='+bsd,'-fuse-ld=lld','-nostdlib','-shared',source,
-                            '-Wl,-soname,libthr.so.3','-o',job/'foreign.so'],check=True)
-            source.write_text('extern void foreign_entry(void); void entry(void){foreign_entry();}')
-            build('freebsd/mdig',bsd,'-Wl,-e,entry,--dynamic-linker,/libexec/ld-elf.so.1',str(job/'foreign.so'))
-            self.assertIn('libthr.so.3',m.call('readelf','-Wd',str(tree/'freebsd/mdig')))
-            source.write_text('void entry(void){for(;;){}}')
-            build('android/mdig','x86_64-linux-android24','-Wl,-e,entry,--dynamic-linker,/system/bin/linker64')
-            build('arm/mdig','arm-linux-gnueabi','-Wl,-e,entry')
-            build('mips/mdig','mips-linux-gnu','-Wl,-e,entry')
-            build('mac/mdig','x86_64-apple-macos11','-Wl,-e,_entry')
-            build('linux/mdig','x86_64-linux-gnu','-static','-Wl,-e,entry')
-            for name in ('nfqws','tpws','ip2net','nfqws2'):
-                shutil.copy2(tree/'linux/mdig',tree/'linux'/name)
+            source=mixed_binaries(job,tree)
             source.write_text('int test(void){return 0;}')
             lib=job/'libmissingrfs.so'
             subprocess.run(['cc','-shared','-fPIC',source,'-o',lib],check=True)
@@ -1118,6 +1132,8 @@ class Linux(unittest.TestCase):
             site=local/'lib/python3.12/site-packages'
             site.mkdir(parents=True)
             (local/'pyvenv.cfg').write_text('version = 3.12.2\ninclude-system-site-packages = false\n')
+            (local/'bin').mkdir()
+            (local/'bin/python').symlink_to('/usr/bin/python3.12')
             (site/'private.egg-link').write_text('/opt/bundle/project')
             shutil.copy2(tree/'needed',tree/'unused')
             required={'/opt/bundle/'+str(p.relative_to(tree)):p.parent.name+'.service executable'
@@ -1128,7 +1144,10 @@ class Linux(unittest.TestCase):
             original=digest()
             for apply in (False,False,True):m.portable_apps(job,['/opt/bundle'],apply)
             self.assertEqual(original,digest())
-            self.assertEqual(m.api_read(job/'presentation.json')['abiWarnings'],['bundle.service / libmissingrfs.so','COMPAT_VENV_LOCAL / /opt/bundle/localenv'])
+            warnings=m.api_read(job/'presentation.json')['abiWarnings']
+            self.assertIn('bundle.service / libmissingrfs.so',warnings)
+            self.assertEqual(len(warnings),2)
+            self.assertIn('COMPAT_VENV_LOCAL / /opt/bundle/localenv',warnings[1])
             result=subprocess.run([tree/'needed'],capture_output=True)
             self.assertNotEqual(result.returncode,0)
             self.assertIn(b'libmissingrfs.so',result.stderr)

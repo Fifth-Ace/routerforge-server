@@ -131,7 +131,8 @@ def view_result(state,task,view,active,reboot):
     if active:return 'running',[]
     if incompatible and phase in ('inventory',None,'cancelled'):
         return 'failed',['check']+(['cancel'] if phase=='inventory' else [])
-    if (error or '').startswith('COMPAT_') and phase=='ready':
+    if (error or '').startswith('COMPAT_') and phase=='ready' and not error.startswith(
+            ('COMPAT_VENV','COMPAT_WHEEL','COMPAT_ELF','COMPAT_LIBRARY','COMPAT_GLIBC','COMPAT_ARCH')):
         return 'failed',['cancel']
     if task.get('paused') or error=='MIGRATION_INTERRUPTED' or (reboot and error in (None,'MIGRATION_NOT_READY')):return 'paused',actions
     if error or task.get('cleanup'):
@@ -139,7 +140,7 @@ def view_result(state,task,view,active,reboot):
         return ('partial' if partial else 'failed'),actions
     if task.get('op')=='check' and task.get('connected'):return 'connected',actions
     if phase=='cancelled':return 'cancelled',actions
-    if phase=='deferred':return 'deferred',actions
+    if phase=='deferred':return ('partial' if view.get('repairRequired') else 'deferred'),actions
     if phase=='ready':return 'ready',actions
     if phase=='returned':return 'returned',actions
     if phase=='done':
@@ -199,8 +200,6 @@ def portable_paths(paths):
         if name.startswith('/etc/systemd/system/') and SQL_UNIT.fullmatch(Path(name).name.removesuffix('.d')):continue
         if name.startswith(('/var/lib/mysql-','/var/lib/postgresql-','/etc/mysql-','/etc/postgresql-')):continue
         if name.startswith('/etc/apt/sources.list.d/') and not name.endswith(('.list','.sources')):continue
-        if name.startswith(('/usr/local/lib/python','/usr/local/lib64/python')):
-            backup.component_check(False,'VENV_LOCAL',name)
         backup.component_check(name not in ('/var/lib/mongodb','/var/lib/redis') and not name.startswith('/var/lib/mongodb/'),'SQL',name)
         yield name
 
@@ -305,11 +304,26 @@ def host_advisories(job,required,foreign):
     return sorted(set(warnings))
 
 
-def portable_apps(job,paths,apply=False):
+def application_report(job,**updates):
+    """Keep deployment readiness separate from acceptance after explicit activation."""
     import backup
+    issues=api_read(job/'application-repairs.json')
+    issues.update(updates)
+    backup.atomic_json(job/'application-repairs.json',issues)
+    pending=sorted({item for values in issues.values() for item in values})
+    view_update(job,repairRequired=pending)
+    return pending
+
+
+def portable_apps(job,paths,apply=False):
+    import backup,sys
     required=api_read(job/'dependencies.json').get('required',{})
     foreign={job/'stage'/name[1:] for name,owner in required.items() if owner=='Docker root'}
-    preserved=api_read(job/'preserved-venvs.json') if apply else {}
+    preserved={}
+    repair=[]
+    runtime='python%d.%d'%sys.version_info[:2]
+    # The final pass can introduce new environments. Never rewrite a staged
+    # interpreter, editable link, wheel or shebang, even on a legacy retry.
     for name in paths:
         if not name.startswith(('/opt/','/srv/','/home/','/root/','/var/www/','/usr/local/','/mnt/','/media/','/data/')):continue
         tree=job/'stage'/name[1:]
@@ -317,30 +331,42 @@ def portable_apps(job,paths,apply=False):
         if tree.is_symlink() or any(p in foreign for p in tree.parents):continue
         for base,dirs,files in os.walk(tree,followlinks=False):
             folder=Path(base)
+            dest='/'+str(folder.relative_to(job/'stage'))
             if application_rootfs(folder,dirs,foreign):
                 foreign.add(folder)
                 dirs.clear()
             elif 'pyvenv.cfg' in files:
                 foreign.add(folder)
                 dirs.clear()
-                dest=Path(name)/folder.relative_to(tree)
-                if str(dest) in preserved:continue
+                reason='UNVERIFIED'
                 try:
-                    backup.target_venv(folder,dest,job/'builds',apply)
-                except backup.Failure as error:
-                    # An unsupported lock does not prove a copied environment
-                    # cannot run. Keep its original files, never a partial build.
-                    reason=str(error).partition(' / ')[0]
-                    if apply or reason not in ('COMPAT_VENV_LOCAL','COMPAT_WHEEL','COMPAT_VENV'):raise
-                    preserved[str(dest)]=reason
-            elif name in ('/usr/local/lib','/usr/local/lib64') and folder.name=='dist-packages' and folder.relative_to(tree).parts[0].startswith('python'):
-                backup.component_check(not dirs and not files,'VENV_LOCAL',folder.parent.name)
-    if not apply:
-        backup.atomic_json(job/'preserved-venvs.json',preserved)
-        warnings=host_advisories(job,required,foreign)
-        warnings.extend(reason+' / '+re.sub(r'[^\w./@+-]','_',name) for name,reason in sorted(preserved.items()))
-        view_update(job,abiWarnings=warnings)
-        for warning in warnings:print('ABI / '+warning,flush=True)
+                    backup.venv_lock(folder)
+                except (backup.Failure,UnicodeError,ValueError) as error:
+                    reason='COMPAT_VENV_LOCAL' if 'VENV_LOCAL' in str(error) else 'VENV'
+                cfg=folder/'pyvenv.cfg'
+                if cfg.is_file() and not cfg.is_symlink() and cfg.stat().st_size<=65536:
+                    text=cfg.read_text(errors='replace')
+                    match=re.search(r'(?m)^version\s*=\s*(3\.\d+)',text)
+                    home=re.search(r'(?m)^home\s*=\s*(/[^\n]+)',text)
+                    if match:
+                        wanted='python'+match[1]
+                        exe=folder/'bin/python'
+                        if wanted!=runtime or not exe.is_file():
+                            reason=wanted+' / '+reason
+                        elif home and not (Path(home[1].strip())/wanted).is_file():
+                            reason=wanted+' / '+reason
+                preserved[dest]=reason
+                if reason!='UNVERIFIED':repair.append(dest+' / '+reason)
+            elif (dest.startswith(('/usr/local/lib/python','/usr/local/lib64/python')) and
+                  folder.name in ('dist-packages','site-packages') and (dirs or files)):
+                repair.append(dest+' / LOCAL')
+                dirs.clear()
+    backup.atomic_json(job/'preserved-venvs.json',preserved)
+    warnings=host_advisories(job,required,foreign)
+    warnings.extend(reason+' / '+name for name,reason in sorted(preserved.items()) if reason!='UNVERIFIED')
+    view_update(job,abiWarnings=warnings,unverifiedEnvironments=sorted(preserved))
+    application_report(job,python=repair)
+    for warning in warnings:print('ABI / '+warning,flush=True)
 
 
 def package_plan(src,dst,protected):
@@ -1890,7 +1916,7 @@ def copy_tree(src,dst,mapping=(),exact=False):
             args.extend(['--delete','--checksum'])
         args.extend(['--exclude=.ssh','--exclude=90-rfs-*.conf'])
         if dst==Path('/usr/local/bin'):
-            args.extend(['--exclude=rfs','--exclude=vps-manager'])
+            args.extend(['--exclude=rfs','--exclude=vps-manager','--exclude=/python','--exclude=/python3'])
     call(*args,'--',str(src)+('/' if directory else ''),str(dst)+('/' if directory else ''))
     restore_acl(src,dst,mapping)
 
@@ -1940,7 +1966,19 @@ for row in subprocess.check_output(['dpkg-query','-W',r'-f=${Package}\t${binary:
     targets=[p.strip().split()[0] for p in fields[2].split(',') if p.strip()]
     if '|' not in fields[2] and all(re.fullmatch('[a-z0-9][a-z0-9+.-]*',p) for p in targets):
         meta[fields[0]]=targets
-print(json.dumps(dict(files=files,transitional=meta)))
+runtimes=[]
+for path in ('/usr/bin/python3.12','/usr/local/bin/python3.12','/opt/python3.12/bin/python3.12'):
+    p=pathlib.Path(path)
+    if not p.is_file():continue
+    owner=subprocess.run(['dpkg-query','-S',str(p.resolve())],capture_output=True,text=True).stdout.partition(':')[0]
+    deps=''
+    if owner:
+        deps=subprocess.run(['dpkg-query','-W',r'-f=${Depends}',owner],capture_output=True,text=True).stdout
+    elif pathlib.Path('/usr/bin/readelf').exists():
+        info=subprocess.run(['/usr/bin/readelf','-Wd',path],capture_output=True,text=True,errors='replace')
+        deps=', '.join(re.findall(r'\(NEEDED\).*?\[(.*?)\]',info.stdout))
+    runtimes.append(dict(path=path,real=str(p.resolve()),owner=owner or 'local',dependencies=deps))
+print(json.dumps(dict(files=files,transitional=meta,python312=runtimes)))
 """
 
 
@@ -1982,6 +2020,7 @@ def apt_environment(job,remote,codename,report,root=Path('/')):
     snapshot=json.loads(remote('python3','-c',APT_EXPORT))
     import backup
     backup.atomic_json(job/'apt-transitional.json',snapshot.get('transitional',{}))
+    backup.atomic_json(job/'python312.json',snapshot.get('python312',[]))
     for name,value in sorted(snapshot.get('files',snapshot).items()):
         path=Path(name)
         require(path.parent.as_posix() in ('/etc/apt','/etc/apt/keyrings','/etc/apt/trusted.gpg.d','/usr/share/keyrings','/etc/apt/preferences.d','/etc/apt/sources.list.d'),'APT path')
@@ -2103,6 +2142,35 @@ def prepare_apt(job,src,dst,remote):
     install_packages(job,src,dst,report,activate)
 
 
+def simulate_packages(run,names,critical):
+    import backup
+    def preview(batch):
+        return run([*backup.APT_RECOVERY_FLAGS,'-s','install',*batch],timeout=240) if batch else ''
+    def attempt(batch):
+        try:return preview(batch)
+        except backup.Failure as error:
+            if not re.search(r'Depends:|Conflicts:|held broken packages|unmet dependencies|not installable',str(error),re.I):raise
+            return None
+    full=attempt(names)
+    if full is not None:return names,[],full
+    # Only split a failed dependency simulation. Actual installs, OS changes
+    # and errors affecting the required set are never downgraded.
+    selected=[n for n in names if n in critical]
+    preview(selected)
+    skipped=[]
+    def include(batch):
+        if not batch:return
+        if attempt(selected+batch) is not None:
+            selected.extend(batch)
+        elif len(batch)==1:skipped.extend(batch)
+        else:
+            mid=len(batch)//2
+            include(batch[:mid])
+            include(batch[mid:])
+    include([n for n in names if n not in critical])
+    return selected,skipped,preview(selected)
+
+
 def install_packages(job,src,dst,report=None,activate=None):
     import backup
     preflight=report is not None
@@ -2118,6 +2186,9 @@ def install_packages(job,src,dst,report=None,activate=None):
     status=call('dpkg-query','-W',r'-f=${db:Status-Abbrev}\t${binary:Package}\n')
     installed={line.split('\t')[1] for line in status.splitlines() if line.startswith(('ii \t','hi \t'))}
     names=package_plan(src,dict(dst,packages=''.join(n+'\tinstalled\n' for n in installed)),backup.protected_package)
+    runtimes=api_read(job/'python312.json') or []
+    if (runtimes or 'python3.12' in versions or 'python3.12-minimal' in versions) and not Path('/usr/bin/python3.12').exists():
+        names.append('python3.12')
     if dkms:
         names.append('dkms')
         if not Path('/lib/modules',release,'build/Makefile').exists():names.append('linux-headers-'+release)
@@ -2135,13 +2206,23 @@ def install_packages(job,src,dst,report=None,activate=None):
         resolved,replacements,missing,warnings=apt_resolve(names,installed,query,transitional)
         if not attempt and missing and activate and activate(missing):continue
         break
+    # A missing application package can be repaired before activation. Do not
+    # relax the database, transport, firewall or kernel requirements.
+    critical={item['package'] for item in src.get('logical',[])}
+    critical.update(n for n in names if n.startswith(('linux-headers-','dkms','rsync','ufw','ipset','iptables','nftables','amneziawg')) or n.endswith('-dkms'))
+    if src.get('docker') or 'docker_store' in src:
+        critical.update(n for n in names if n.startswith(('docker-ce','docker.io','containerd','runc')))
+    later=sorted(set(missing)-critical) if src.get('portable') else []
+    missing=sorted(set(missing)-set(later))
     report.update(available=len(resolved),missing=missing,replacements=replacements,
                   warnings=sorted(set(notes+warnings)))
     names=resolved
     pinned=[n for n in names if n not in installed]
     flags=backup.APT_RECOVERY_FLAGS
     try:
-        preview=run([*flags,'-s','install',*pinned],timeout=240) if pinned else ''
+        pinned,conflicts,preview=simulate_packages(run,pinned,critical if src.get('portable') else set(pinned))
+        names=[n for n in names if n not in conflicts]
+        report['available']-=len(conflicts)
         for line in preview.splitlines():
             require(not line.startswith('Remv '),line)
             if re.match(r'^Inst \S+ \[',line) and backup.protected_package(line.split()[1]):
@@ -2151,6 +2232,7 @@ def install_packages(job,src,dst,report=None,activate=None):
         report['missing']=sorted(set(missing+re.findall(r'(?:Depends: |Conflicts: |Unable to locate package )([a-z0-9][a-z0-9+.:_-]*)',str(error))))
         view_update(job,apt=report)
         raise
+    application_report(job,packages=['APT / '+n for n in later]+['APT conflict / '+n for n in conflicts])
     report.update(phase='blocked' if missing else 'checked')
     view_update(job,apt=report)
     backup.component_check(not missing,'PACKAGE',','.join(missing))
@@ -2240,6 +2322,10 @@ def activation_guards(state,enabled,install):
 
 def publish_workloads(s,src,enabled,job,phase,api):
     import backup
+    if not s.get('releasing') and src.get('portable'):
+        portable_apps(job,s['paths'],True)
+    if not s.get('releasing') and api_read(job/'presentation.json').get('repairRequired'):
+        s['defer']=True
     hold=s.get('defer',False) and not s.get('releasing')
     if hold:
         if 'docker_store' in src:
@@ -2296,8 +2382,6 @@ def worker(ident,operation):
         if not account_file.exists():
             backup.atomic_json(account_file,{k:call('getent',k) for k in ('passwd','group')})
         mapping = identities(src)
-        if src.get('portable') and not s.get('releasing'):
-            portable_apps(job,s['paths'],True)
     if not prepare:
         for unit in s['units']:
             state = call('systemctl','show','-p','ActiveState','--value',unit).strip()
@@ -2305,7 +2389,9 @@ def worker(ident,operation):
     issues = set()
     mapping_ipv4 = address_map(src,dst)
     tracked = set()
+    python_roots={job/'stage'/name[1:] for name in api_read(job/'preserved-venvs.json')}
     def migrate_config(file):
+        if any(parent in python_roots for parent in file.parents):return
         if adapt(file,src['route'],dst['route'],issues,mapping_ipv4):
             tracked.add(str(file.relative_to(job/'stage')))
     for name in s['paths']:
@@ -2333,6 +2419,7 @@ def worker(ident,operation):
                 '/var/lib/docker','/var/lib/containerd','/var/lib/mysql','/var/lib/postgresql')
             require(prepare or checked or not legacy_required,'Missing data: '+name)
             continue
+        if name in ('/usr/local/bin/python','/usr/local/bin/python3'):continue
         if staged.is_symlink() and path.is_symlink() and os.readlink(staged)==os.readlink(path):
             continue
         require(staged.parent.resolve()==staged.parent,name)
@@ -2971,6 +3058,10 @@ def api_status():
     if task.get('error'):log.append(task['error'])
     view=api_read(ROOT/ident/'presentation.json') if ident else {}
     log.extend('ABI / '+warning for warning in view.get('abiWarnings',[]))
+    repairs=['REPAIR REQUIRED / '+item for item in view.get('repairRequired',[])]
+    if repairs:
+        log.extend(repairs)
+        if 'apt' in view:view['apt'].setdefault('warnings',[]).extend(repairs)
     reboot=bool(ident and (ROOT/ident/'reboot').exists())
     if task.get('op')=='check' and task.get('hosts'):view['hosts']=task['hosts']
     if task.get('op')=='check' and phase=='cancelled':view={'hosts':task.get('hosts',{})}
@@ -3909,14 +4000,16 @@ def main(lang,automatic=None,choice=None,api=None):
             verify_firewall_stage(job,src,dst)
             backup.atomic_json(state,s)
             (job/'manifest').write_text(''.join(p[1:]+'\n' for p in s['paths']))
+            missing_units=[]
             for unit in units:
                 require(UNIT.fullmatch(unit) and not SYSTEM.match(unit),unit)
                 if unit in sql_units and unit.startswith('postgresql@'):continue
                 if call('systemctl','show','-p','LoadState','--value',unit).strip()!='loaded':
                     template = re.sub(r'@[^.]+\.', '@.',unit)
-                    require(any((stage/folder/name).is_file() for name in (unit,template)
-                            for folder in ('etc/systemd/system','usr/lib/systemd/system')),
-                            'Missing unit on target and stage: '+unit)
+                    if not any((stage/folder/name).is_file() for name in (unit,template)
+                               for folder in ('etc/systemd/system','usr/lib/systemd/system')):
+                        missing_units.append(unit)
+            application_report(job,units=missing_units)
             check_bindings(src,dst,remote,job,s['paths'])
             resources(stage,s['paths'])
             if dst.get('ssh_ports'):
@@ -4004,7 +4097,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 if schedules:
                     control(call,schedules,False,s['id'])
                 if api:
-                    checked='runtime' in src and not src.get('logical')
+                    checked='runtime' in src and not src.get('logical') and not api_read(job/'presentation.json').get('repairRequired')
                     restored_apps=sorted({row['name'] for row in src.get('software',{}).get('rows',[])
                         if row.get('kind')=='application' and re.fullmatch(r'[\w@. +:/-]{1,96}',row.get('name',''),re.ASCII)
                         and any(service.get('name') in units for service in row.get('services',[]))})
