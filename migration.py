@@ -265,16 +265,82 @@ def import_logical(job,src):
         backup.atomic_json(marker,restored)
 
 
+def application_rootfs(folder,dirs,stores):
+    return (folder in stores or folder.name in ('rootfs','overlay2','io.containerd.snapshotter.v1.overlayfs')
+            or {'etc','usr'}<=set(dirs) and (folder/'etc/os-release').is_file())
+
+
+def host_advisories(job,required,foreign):
+    """Only direct systemd entry points are candidates. Never execute staged code."""
+    warnings=[]
+    libs=None
+    stage=job/'stage'
+    for name,owner in sorted(required.items()):
+        if not owner.endswith(' executable') or not name.startswith('/') or '..' in Path(name).parts:continue
+        path=stage/name[1:]
+        try:
+            if (not path.is_file() or path.resolve()!=path or any(p in foreign for p in path.parents)
+                    or '.so' in path.name or not path.stat().st_mode&0o111):continue
+            with path.open('rb') as f:header=f.read(20)
+            # Only little-endian ELF64 x86-64, System V or Linux OSABI.
+            if (header[:6]!=b'\x7fELF\x02\x01' or header[7:8] not in (b'\0',b'\x03')
+                    or header[18:20]!=b'>\0'):continue
+            info=subprocess.run(['readelf','-WldV',str(path)],capture_output=True,timeout=10,
+                                env={'LC_ALL':'C','PATH':'/usr/bin:/bin'})
+            text=info.stdout.decode(errors='replace')
+            # Static, foreign interpreters (including Android and FreeBSD),
+            # shared objects and binaries using private search paths are opaque.
+            if not re.search(r'Requesting program interpreter: /(?:usr/)?lib(?:64|/x86_64-linux-gnu)?/ld-linux-x86-64\.so\.2\]',text):continue
+            if re.search(r'\((?:RUNPATH|RPATH)\)',text):continue
+            if libs is None:
+                libs=set(re.findall(r'(?m)^\s+(\S+) ',call('/sbin/ldconfig','-p')))
+            label=owner.split()[0]
+            for lib in re.findall(r'\(NEEDED\).*?\[([\w.+-]+)\]',text):
+                if lib not in libs:warnings.append(label+' / '+lib)
+            libc=tuple(map(int,os.confstr('CS_GNU_LIBC_VERSION').split()[-1].split('.')))
+            for version in re.findall(r'Name: GLIBC_(\d+\.\d+)',text):
+                if tuple(map(int,version.split('.')))>libc:warnings.append(label+' / GLIBC_'+version)
+        except (OSError,ValueError,subprocess.SubprocessError):
+            warnings.append(owner.split()[0]+' / readelf')
+    return sorted(set(warnings))
+
+
 def portable_apps(job,paths,apply=False):
     import backup
+    required=api_read(job/'dependencies.json').get('required',{})
+    foreign={job/'stage'/name[1:] for name,owner in required.items() if owner=='Docker root'}
+    preserved=api_read(job/'preserved-venvs.json') if apply else {}
     for name in paths:
-        if name.startswith(('/opt/','/srv/','/home/','/root/','/var/www/','/usr/local/','/mnt/','/media/','/data/')):
-            tree=job/'stage'/name[1:]
-            backup.component_check(tree.parent.resolve()==tree.parent,'CHANGED',name)
-            if name in ('/usr/local/lib','/usr/local/lib64') and not tree.is_symlink():
-                for site in tree.glob('python*/**/dist-packages'):
-                    backup.component_check(site.resolve()==site and not any(site.iterdir()),'VENV_LOCAL',site.parent.name)
-            backup.portable_tree(tree,Path(name),job/'builds',apply)
+        if not name.startswith(('/opt/','/srv/','/home/','/root/','/var/www/','/usr/local/','/mnt/','/media/','/data/')):continue
+        tree=job/'stage'/name[1:]
+        backup.component_check(tree.parent.resolve()==tree.parent,'CHANGED',name)
+        if tree.is_symlink() or any(p in foreign for p in tree.parents):continue
+        for base,dirs,files in os.walk(tree,followlinks=False):
+            folder=Path(base)
+            if application_rootfs(folder,dirs,foreign):
+                foreign.add(folder)
+                dirs.clear()
+            elif 'pyvenv.cfg' in files:
+                foreign.add(folder)
+                dirs.clear()
+                dest=Path(name)/folder.relative_to(tree)
+                if str(dest) in preserved:continue
+                try:
+                    backup.target_venv(folder,dest,job/'builds',apply)
+                except backup.Failure as error:
+                    # An unsupported lock does not prove a copied environment
+                    # cannot run. Keep its original files, never a partial build.
+                    reason=str(error).partition(' / ')[0]
+                    if apply or reason not in ('COMPAT_VENV_LOCAL','COMPAT_WHEEL','COMPAT_VENV'):raise
+                    preserved[str(dest)]=reason
+            elif name in ('/usr/local/lib','/usr/local/lib64') and folder.name=='dist-packages' and folder.relative_to(tree).parts[0].startswith('python'):
+                backup.component_check(not dirs and not files,'VENV_LOCAL',folder.parent.name)
+    if not apply:
+        backup.atomic_json(job/'preserved-venvs.json',preserved)
+        warnings=host_advisories(job,required,foreign)
+        warnings.extend(reason+' / '+re.sub(r'[^\w./@+-]','_',name) for name,reason in sorted(preserved.items()))
+        view_update(job,abiWarnings=warnings)
+        for warning in warnings:print('ABI / '+warning,flush=True)
 
 
 def package_plan(src,dst,protected):
@@ -635,9 +701,6 @@ def prepare_tools(job,src):
                 'Missing executable: '+name)
         if name.endswith('-quick'):
             call('bash','-n',str(source))
-        else:
-            result = subprocess.run(['ldd',str(source)],capture_output=True,text=True)
-            require('not found' not in result.stdout,'Missing AWG shared library: '+result.stdout[:512])
         dest = Path(name)
         if not dest.is_file() or not os.access(dest,os.X_OK):
             checkpoint(job,dest)
@@ -2907,6 +2970,7 @@ def api_status():
                     if len(fields)==2 and fields[1] in API_PHASES:log.append(line[:100])
     if task.get('error'):log.append(task['error'])
     view=api_read(ROOT/ident/'presentation.json') if ident else {}
+    log.extend('ABI / '+warning for warning in view.get('abiWarnings',[]))
     reboot=bool(ident and (ROOT/ident/'reboot').exists())
     if task.get('op')=='check' and task.get('hosts'):view['hosts']=task['hosts']
     if task.get('op')=='check' and phase=='cancelled':view={'hosts':task.get('hosts',{})}
@@ -3620,7 +3684,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 'undo':tr('Откат изменений','Rolling back changes'),
                 'restart-source':tr('Возобновление работы источника','Resuming source services'),
                 'cancelled':tr('Миграция отменена','Migration cancelled'),
-                'deferred':tr('Запуск отложен','Activation deferred'),
+                'deferred':tr('Развёрнуто, ожидает запуска','Deployed, awaiting activation'),
                 'done':tr('Миграция завершена','Migration complete')}
             print(value if automatic else styled(labels.get(value,value)),flush=True)
             with (job / 'operation.log').open('a') as log:

@@ -928,7 +928,10 @@ class Planner(unittest.TestCase):
     def test_disconnect_resume_and_undo(self):
         self.exercise_cutover(False)
 
-    def exercise_cutover(self,pause):
+    def test_existing_prepare_only_runs_final_sync(self):
+        self.exercise_cutover(True,prepared=True)
+
+    def exercise_cutover(self,pause,prepared=False):
         import contextlib
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
@@ -948,7 +951,12 @@ class Planner(unittest.TestCase):
             job = root/('a'*32)
             job.mkdir()
             state = root/'current.json'
-            atomic(state,dict(phase='initial',id=job.name,host='source',key='',port=22,
+            if prepared:
+                payload=job/'stage/opt/demo'
+                payload.parent.mkdir(parents=True)
+                payload.write_bytes(b'preserved')
+                inode=payload.stat().st_ino
+            atomic(state,dict(phase='prepare' if prepared else 'initial',id=job.name,host='source',key='',port=22,
                               machine='src',units=['demo.service','demo.timer','cron.service'],paths=['/opt/demo']))
             for name,machine in [('source','src'),('target','dst')]:
                 atomic(job/(name+'.json'),dict(enabled='',apps=[],docker=[],ufw='',machine=machine))
@@ -996,8 +1004,14 @@ class Planner(unittest.TestCase):
             old = os.umask(0o077)
             stack.callback(os.umask,old)
             if pause:
-                with patch.object(m,'sync',side_effect=[None,m.TransferStopped('pause')]),self.assertRaises(m.TransferStopped):
+                def sync(*args,**kwargs):
+                    if args[4]:raise m.TransferStopped('pause')
+                    self.assertFalse(prepared,'initial transfer repeated')
+                with patch.object(m,'sync',side_effect=sync),self.assertRaises(m.TransferStopped):
                     m.main('en')
+                if prepared:
+                    self.assertEqual(payload.stat().st_ino,inode)
+                    self.assertEqual(payload.read_bytes(),b'preserved')
                 after=json.loads(state.read_text())
                 self.assertEqual(after['phase'],'retry')
                 self.assertTrue(after['source_live'])
@@ -1062,6 +1076,75 @@ class Planner(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform=='linux' and os.geteuid()==0,'Linux root fixture')
 class Linux(unittest.TestCase):
+    def test_mixed_application_tree(self):
+        import hashlib
+        import backup
+        with tempfile.TemporaryDirectory() as work:
+            job=Path(work)
+            tree=job/'stage/opt/bundle'
+            tree.mkdir(parents=True)
+            source=job/'entry.c'
+            source.write_text('void entry(void){for(;;){}}')
+            def build(name,target,*args):
+                path=tree/name
+                path.parent.mkdir(parents=True,exist_ok=True)
+                subprocess.run(['clang','--target='+target,'-fuse-ld=lld','-nostdlib','-fno-stack-protector',
+                                str(source),'-o',str(path),*args],check=True)
+            bsd='x86_64-unknown-freebsd11.4'
+            # The foreign executable must actually request a non-Linux SONAME.
+            source.write_text('void foreign_entry(void){}')
+            subprocess.run(['clang','--target='+bsd,'-fuse-ld=lld','-nostdlib','-shared',source,
+                            '-Wl,-soname,libthr.so.3','-o',job/'foreign.so'],check=True)
+            source.write_text('extern void foreign_entry(void); void entry(void){foreign_entry();}')
+            build('freebsd/mdig',bsd,'-Wl,-e,entry,--dynamic-linker,/libexec/ld-elf.so.1',str(job/'foreign.so'))
+            self.assertIn('libthr.so.3',m.call('readelf','-Wd',str(tree/'freebsd/mdig')))
+            source.write_text('void entry(void){for(;;){}}')
+            build('android/mdig','x86_64-linux-android24','-Wl,-e,entry,--dynamic-linker,/system/bin/linker64')
+            build('arm/mdig','arm-linux-gnueabi','-Wl,-e,entry')
+            build('mips/mdig','mips-linux-gnu','-Wl,-e,entry')
+            build('mac/mdig','x86_64-apple-macos11','-Wl,-e,_entry')
+            build('linux/mdig','x86_64-linux-gnu','-static','-Wl,-e,entry')
+            for name in ('nfqws','tpws','ip2net','nfqws2'):
+                shutil.copy2(tree/'linux/mdig',tree/'linux'/name)
+            source.write_text('int test(void){return 0;}')
+            lib=job/'libmissingrfs.so'
+            subprocess.run(['cc','-shared','-fPIC',source,'-o',lib],check=True)
+            source.write_text('extern int test(void); int main(void){return test();}')
+            subprocess.run(['cc',source,'-L'+work,'-lmissingrfs','-o',tree/'needed'],check=True)
+            (tree/'rootfs/bin').mkdir(parents=True)
+            shutil.copy2(tree/'needed',tree/'rootfs/bin/app')
+            (tree/'rootfs/pyvenv.cfg').write_text('foreign')
+            local=tree/'localenv'
+            site=local/'lib/python3.12/site-packages'
+            site.mkdir(parents=True)
+            (local/'pyvenv.cfg').write_text('version = 3.12.2\ninclude-system-site-packages = false\n')
+            (site/'private.egg-link').write_text('/opt/bundle/project')
+            shutil.copy2(tree/'needed',tree/'unused')
+            required={'/opt/bundle/'+str(p.relative_to(tree)):p.parent.name+'.service executable'
+                      for p in tree.rglob('*') if p.is_file() and p.name!='unused'}
+            backup.atomic_json(job/'dependencies.json',dict(required=required))
+            def digest():
+                return {str(p):hashlib.sha256(p.read_bytes()).digest() for p in tree.rglob('*') if p.is_file()}
+            original=digest()
+            for apply in (False,False,True):m.portable_apps(job,['/opt/bundle'],apply)
+            self.assertEqual(original,digest())
+            self.assertEqual(m.api_read(job/'presentation.json')['abiWarnings'],['bundle.service / libmissingrfs.so','COMPAT_VENV_LOCAL / /opt/bundle/localenv'])
+            result=subprocess.run([tree/'needed'],capture_output=True)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn(b'libmissingrfs.so',result.stderr)
+            # Real activation failure must never satisfy the service gate.
+            name='rfs-abi-'+job.name+'.service'
+            unit=Path('/run/systemd/system')/name
+            try:
+                unit.write_text('[Service]\nType=oneshot\nExecStart='+str(tree/'needed')+'\n')
+                with self.assertRaises((ValueError,subprocess.CalledProcessError)):
+                    m.start_applications(job,{},[name])
+                self.assertEqual(m.call('systemctl','show','--value','-p','ActiveState',name).strip(),'failed')
+            finally:
+                subprocess.run(['systemctl','reset-failed',name],check=False)
+                unit.unlink(missing_ok=True)
+                m.call('systemctl','daemon-reload')
+
     def test_live_iproute_inventory(self):
         combined=json.loads(m.call('ip','-j','-d','address','show','scope','global'))
         for family in (4,6):
