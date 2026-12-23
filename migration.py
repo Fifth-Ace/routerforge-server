@@ -115,7 +115,7 @@ def view_step(job,run,phase=None,outcome=None):
             status=outcome or ('failed' if phase=='recovering' else 'cancelled' if phase=='cancelled' else 'success')
             last.update(status=status,ended=now)
             if status=='failed':data['failedStep']=last['phase']
-    if phase and phase not in ('done','cancelled','returned','retry'):
+    if phase and phase not in ('done','deferred','cancelled','returned','retry'):
         if not steps or steps[-1]['run']!=run:data.pop('failedStep',None)
         steps.append(dict(run=run,phase=phase,started=now,status='running'))
     data['steps']=steps[-100:]
@@ -139,6 +139,7 @@ def view_result(state,task,view,active,reboot):
         return ('partial' if partial else 'failed'),actions
     if task.get('op')=='check' and task.get('connected'):return 'connected',actions
     if phase=='cancelled':return 'cancelled',actions
+    if phase=='deferred':return 'deferred',actions
     if phase=='ready':return 'ready',actions
     if phase=='returned':return 'returned',actions
     if phase=='done':
@@ -1742,6 +1743,8 @@ def restore_source(s,src,remote,start=True):
 
 
 def recover_source(s,src,remote,phase):
+    # Activation consent is scoped to one publish attempt.
+    s.pop('releasing',None)
     # Keep the destination fenced until the next explicit cutover.
     phase('recovering')
     stop_destination(s,src)
@@ -1801,7 +1804,7 @@ def mapped_acl(raw, maps):
     return raw[:4]+b''.join(struct.pack('<HHI',*row) for row in entries)
 
 
-def restore_acl(src,dst,mapping):
+def restore_acl(src,dst,mapping,held=False):
     if not mapping:
         return
     import errno
@@ -1812,6 +1815,7 @@ def restore_acl(src,dst,mapping):
             tuple(map(int,pair.split(':'))) for pair in items.split(','))
 
     def apply(path):
+        if held and delayed_path('/'+str(path.relative_to(src))):return
         if path.is_symlink():
             return
         target = dst/path.relative_to(src)
@@ -1994,6 +1998,55 @@ def undo_packages(job,dst):
         backup.deploy_command(['apt-get','-y','remove',*remove],timeout=3600)
 
 
+USER_TRIGGERS=('.config/systemd/user','.local/share/systemd/user','.config/autostart')
+
+
+def delayed_path(name):
+    return name.startswith(('/etc/cron','/var/spool/cron/','/var/lib/systemd/linger/')) or any(
+        name.endswith('/'+d) or '/'+d+'/' in name for d in USER_TRIGGERS)
+
+
+def activation_guards(state,enabled,install):
+    # Persistent, scoped conditions survive a reboot and are removed only
+    # by explicit activation or rollback. Existing unrelated units stay live.
+    for unit in sorted(set(state['units'])|set(enabled)):
+        require(UNIT.fullmatch(unit) and not SYSTEM.match(unit),'Invalid activation unit')
+        folder=UNIT_DIR/(unit+'.d')
+        require(folder.resolve()==folder,'Invalid unit directory')
+        guard=folder/('90-rfs-'+state['id']+'.conf')
+        if install:
+            folder.mkdir(mode=0o755,exist_ok=True)
+            require(not guard.is_symlink(),'Invalid unit guard')
+            guard.write_text('[Unit]\nConditionPathExists=/run/rfs-'+state['id']+'\n')
+        else:guard.unlink(missing_ok=True)
+    call('systemctl','daemon-reload')
+
+
+def publish_workloads(s,src,enabled,job,phase,api):
+    import backup
+    hold=s.get('defer',False) and not s.get('releasing')
+    if hold:
+        if 'docker_store' in src:
+            enabled=sorted(set(enabled)|{'docker.service','docker.socket','containerd.service'})
+        s['guarded']=sorted(set(enabled)|set(s['units']))
+        backup.atomic_json(ROOT/'current.json',s)
+        activation_guards(s,enabled,True)
+    dispatch(s)
+    s['published']=True
+    s.setdefault('enabled',[])
+    if hold:
+        if api:view_update(job,accepted=False,reportReady=False,activationPending=True)
+        phase('deferred')
+        return False
+    if s.get('releasing'):
+        activation_guards(s,s.get('guarded',[]),False)
+        if api:view_update(job,activationPending=False)
+    import_logical(job,src)
+    s.pop('releasing',None)
+    phase('start')
+    return True
+
+
 def worker(ident,operation):
     import backup
     s = json.loads((ROOT/'current.json').read_text())
@@ -2027,7 +2080,7 @@ def worker(ident,operation):
         if not account_file.exists():
             backup.atomic_json(account_file,{k:call('getent',k) for k in ('passwd','group')})
         mapping = identities(src)
-        if src.get('portable'):
+        if src.get('portable') and not s.get('releasing'):
             portable_apps(job,s['paths'],True)
     if not prepare:
         for unit in s['units']:
@@ -2040,6 +2093,17 @@ def worker(ident,operation):
         if adapt(file,src['route'],dst['route'],issues,mapping_ipv4):
             tracked.add(str(file.relative_to(job/'stage')))
     for name in s['paths']:
+        if operation=='publish' and s.get('defer'):
+            if s.get('releasing'):
+                if not delayed_path(name):
+                    if name.startswith('/home/'):
+                        for trigger in USER_TRIGGERS:
+                            source=job/'stage'/name[1:]/trigger
+                            if not exists(source):continue
+                            require(source.resolve()==source and source.is_dir(),'Invalid user activation path')
+                            copy_tree(source,Path(name)/trigger,mapping)
+                    continue
+            elif delayed_path(name):continue
         if name in FIREWALL_FILES or name in src.get('awg_tools',[]):
             continue
         if name.startswith(('/etc/apt/','/usr/share/keyrings/','/usr/src/'))!=prepare:
@@ -2083,10 +2147,11 @@ def worker(ident,operation):
             def mapped(argv,**kwargs):
                 if argv[0]=='rsync':
                     verify = ['--checksum'] if s.get('source_recovered') else []
-                    argv = [argv[0],*verify,*mapping,*argv[1:]]
+                    held=['--exclude=/'+d for d in USER_TRIGGERS] if s.get('defer') and name.startswith('/home/') else []
+                    argv = [argv[0],*verify,*mapping,*held,*argv[1:]]
                 return backup.deploy_command(argv,**kwargs)
             backup.deploy_rsync(staged,path,call=mapped,home=name.startswith('/home/'))
-            restore_acl(staged,path,mapping)
+            restore_acl(staged,path,mapping,held=s.get('defer') and name.startswith('/home/'))
             continue
         copy_tree(staged,path,[] if store else mapping,exact=store or name in (
             '/var/lib/mysql','/var/lib/postgresql','/var/lib/redis','/var/lib/mongodb'))
@@ -2101,6 +2166,7 @@ def worker(ident,operation):
             dest.chmod(0o644)
         install_packages(job,src,dst)
         return
+    if s.get('releasing'):return
     backup.atomic_json(job/'review-files.json',sorted(tracked))
     backup.atomic_json(job/'review.json',[(str(Path(path).relative_to(job/'stage')),n)
                                          for path,n in sorted(issues)])
@@ -2244,6 +2310,194 @@ def sync(ssh,peer,stage,paths,final,repair=False):
     if request:raise TransferStopped(request)
 
 
+def independent_ssh(ssh):
+    """Reuse the pinned identity and lease, but never a shared TCP master."""
+    out=['ssh','-o','ControlMaster=no','-o','ControlPath=none','-o','ControlPersist=no']
+    args=iter(ssh[1:])
+    for arg in args:
+        if arg=='-S':
+            next(args)
+        elif arg=='-o':
+            value=next(args)
+            if not value.lower().startswith(('controlmaster=','controlpath=','controlpersist=')):out.extend([arg,value])
+        else:out.append(arg)
+    return out
+
+
+def transfer_groups(files,count):
+    # Largest first, stable tie-breaking. One owner per path. Only regular
+    # file payloads; rsync -H's hardlink references wait for reconciliation.
+    groups=[[] for _ in range(count)]
+    sizes=[0]*count
+    for name in sorted(files,key=lambda k:(-files[k],k)):
+        i=min(range(count),key=lambda j:(sizes[j],len(groups[j]),j))
+        groups[i].append(name)
+        sizes[i]+=files[name]
+    return [sorted(group) for group in groups if group]
+
+
+def record_payload(raw,files):
+    if not raw.startswith(b'RFS:'):return False
+    parts=raw.split(b':',3)
+    if len(parts)!=4:return True
+    parts[2]=parts[2].replace(b',',b'')
+    if not parts[1].startswith(b'>f') or not parts[2].isdigit():return True
+    name=os.fsdecode(parts[3])
+    if (len(files)<150000 and name and '\\' not in name and not name.startswith(('/','-','#',';'))
+            and all(p not in ('','.','..') for p in name.split('/')) and int(parts[2])):
+        files[name]=int(parts[2])
+    return True
+
+
+def probe_rate(job,ssh,peer,count):
+    # Time and byte bounded, non-compressible transport (Compression=no).
+    import selectors
+    children=[]
+    with selectors.DefaultSelector() as selector:
+        try:
+            start=time.monotonic()
+            for _ in range(count):
+                p=subprocess.Popen([*ssh,peer,'head -c 4194304 /dev/zero'],stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True,bufsize=0)
+                children.append(p)
+                selector.register(p.stdout,selectors.EVENT_READ)
+            sizes={p.stdout:0 for p in children}
+            while selector.get_map() and time.monotonic()-start<2:
+                request=api_read(job/'sync.json').get('request')
+                if request:raise TransferStopped(request)
+                for key,_ in selector.select(.1):
+                    chunk=os.read(key.fd,65536)
+                    if not chunk:selector.unregister(key.fileobj)
+                    sizes[key.fileobj]+=len(chunk)
+            if any(not n for n in sizes.values()) or any(p.poll() not in (0,None) for p in children):return 0
+            return sum(sizes.values())/max(.001,time.monotonic()-start)
+        finally:
+            for p in children:
+                if p.poll() is None:p.kill()
+                p.wait()
+                p.stdout.close()
+
+
+def choose_workers(job,ssh,peer,files,mode):
+    limit=min(4,len(files))
+    if mode=='single' or limit<2:return 1
+    if mode=='fast':return limit
+    size=sum(files.values())
+    if size<32*1024**2 or max(files.values())>size*.9:return 1
+    best=1
+    rate=0
+    for n in sorted({1,2,limit}):
+        measured=probe_rate(job,ssh,peer,n)
+        if not measured:return 1
+        if measured>rate*1.12:
+            rate=measured
+            best=n
+    return best
+
+
+class ParallelProgress:
+    def __init__(self,job,count,pending):
+        import threading
+        self.job=job
+        self.count=count
+        self.pending=pending
+        self.lock=threading.Lock()
+        self.abort=threading.Event()
+        self.rows={}
+        self.start=self.tick=time.monotonic()
+        self.logged=self.written=self.previous=0
+        self.speed=None
+        self.history=api_read(job/'stream.json').get('events',[])
+        self.finished={}
+        self.active=0
+
+    def update(self,index,row,totals):
+        import backup
+        with self.lock:
+            self.rows[index]=row
+            if row['mode'] in ('complete','interrupted','paused','cancelled'):
+                self.finished[index]=dict(totals)
+            now=time.monotonic()
+            active=len(self.rows)-len(self.finished)
+            if active and active==self.active and now-self.written<.45:return
+            self.active=active
+            size=sum(x.get('bytes',0) for x in self.rows.values())
+            files=sum(x.get('files',0) or 0 for x in self.rows.values())
+            if now-self.tick>=.75:
+                self.speed=int(max(0,size-self.previous)/(now-self.tick))
+                self.tick=now
+                self.previous=size
+            average=int(size/max(.001,now-self.start))
+            total=self.pending if self.pending and size<=self.pending else None
+            mode='transfer' if active else row['mode']
+            if now-self.logged>=8 or not active:
+                self.history.append(dict(at=time.time(),mode=mode,bytes=size,files=files,workers=active))
+                self.logged=now
+            live=dict(run=row['run'],mode=mode,workers=active,selected=self.count,bytes=size,
+                      average=average,files=files,total=total,current=self.speed,
+                      percent=round(100*size/total,2) if total else None,
+                      eta=round((total-size)/average) if average and total else None,
+                      lastActivity=max(x.get('lastActivity') or 0 for x in self.rows.values()) or None,
+                      started=min(x['started'] for x in self.rows.values()),events=self.history[-48:])
+            backup.atomic_json(self.job/'stream.json',live)
+            self.written=now
+
+
+def parallel_payloads(job,ssh,peer,stage,files,pending,mode):
+    from concurrent.futures import ThreadPoolExecutor
+    import backup
+    ssh=independent_ssh(ssh)
+    if mode=='auto' and len(files)>1:
+        prior=api_read(job/'stream.json')
+        backup.atomic_json(job/'stream.json',dict(prior,mode='probe',workers=0))
+    try:count=choose_workers(job,ssh,peer,files,mode)
+    except (OSError,subprocess.SubprocessError):count=1
+    if count<2:return False
+    parents=set()
+    safe={}
+    for position,(name,size) in enumerate(files.items()):
+        if position%512==0:
+            request=api_read(job/'sync.json').get('request')
+            if request:raise TransferStopped(request)
+        dest=stage/name
+        # Never traverse an existing staging symlink or update two names of
+        # the same inode concurrently. The single pass handles conflicts.
+        if dest.parent not in parents:
+            if dest.parent.resolve()!=dest.parent:continue
+            try:dest.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            except FileExistsError:continue
+            parents.add(dest.parent)
+        if dest.is_symlink() or dest.exists() and (not dest.is_file() or dest.stat().st_nlink>1):continue
+        safe[name]=size
+    groups=transfer_groups(safe,count)
+    if len(groups)<2:return False
+    aggregate=ParallelProgress(job,len(groups),pending)
+    def send(index,group):
+        manifest=job/('lane-'+str(index))
+        manifest.write_bytes(b''.join(os.fsencode(name)+b'\0' for name in group))
+        args=['rsync','-aAXSR','--numeric-ids','--partial','--no-implied-dirs','--no-recursive',
+              '--no-dirs','--no-links','--no-specials','--no-devices','--from0','--files-from='+str(manifest),
+              '--timeout=120','--stats','--info=progress2','--outbuf=N','-e',shlex.join(ssh),peer+':/',str(stage)+'/']
+        try:
+            result=api_transfer(args,job,None,lane=(aggregate,index))
+            if result.returncode:aggregate.abort.set()
+        except (OSError,subprocess.SubprocessError):
+            aggregate.abort.set()
+        finally:manifest.unlink(missing_ok=True)
+    with ThreadPoolExecutor(len(groups)) as pool:
+        futures=[pool.submit(send,i,g) for i,g in enumerate(groups)]
+        for future in futures:future.result()
+    request=api_read(job/'sync.json').get('request')
+    if request:raise TransferStopped(request)
+    data=api_read(job/'presentation.json')
+    values=list(aggregate.finished.values())
+    received=sum(x.get('Total bytes received',0) for x in values)
+    transferred=sum(x.get('Total transferred file size',0) for x in values)
+    view_update(job,received=data.get('received',0)+received,transferred=data.get('transferred',0)+transferred,
+                selectedWorkers=len(groups),fallback=aggregate.abort.is_set())
+    return True
+
+
 def sync_pass(ssh,peer,stage,paths,final,repair=False):
     # Rebuild the manifest for the cold pass so vanished files are not replayed.
     manifest = stage.parent/('repair-manifest' if repair else 'manifest')
@@ -2262,11 +2516,20 @@ def sync_pass(ssh,peer,stage,paths,final,repair=False):
     args.extend(['--timeout=120','--stats','--outbuf=N' if streaming else '--outbuf=L'])
     if not streaming:args.append('--human-readable')
     pending=None
+    job=stage.parent
+    state=api_read(job.parent/'current.json') if streaming else {}
+    speed=state.get('speed','auto') if state.get('phase')=='initial' and not repair else 'single'
+    files={} if speed in ('auto','fast') else None
     if not final and repair!='missing':
         import shutil
         def estimate():
             if streaming:
-                result=api_transfer([*args,'--dry-run','--info=progress0,flist2',peer+':/',str(stage)+'/'],stage.parent,None,scan=True)
+                extra=[]
+                if files is not None:
+                    files.clear()
+                    extra=['--out-format=RFS:%i:%l:%n']
+                result=api_transfer([*args,'--dry-run','--info=progress0,flist2',*extra,peer+':/',str(stage)+'/'],
+                                    job,None,scan=True,payloads=files)
                 result.check_returncode()
                 return result.stdout
             return subprocess.check_output([*(x for x in args if x!='--human-readable'),'--dry-run','--info=progress0',
@@ -2279,15 +2542,24 @@ def sync_pass(ssh,peer,stage,paths,final,repair=False):
         if pending is not None:
             print(f'Staging: {pending//2**20} MiB pending',flush=True)
             require(shutil.disk_usage(stage).free>pending+256*2**20,'Insufficient staging space')
+    reconcile=False
+    if streaming and not repair and not final and pending is not None:
+        previous=api_read(job/'presentation.json').get('planned',0)
+        view_update(job,planned=max(previous,pending),selectedWorkers=1,fallback=False)
+        if files and len(files)>1:
+            reconcile=parallel_payloads(job,ssh,peer,stage,files,pending,speed)
+            if reconcile:
+                # Single authoritative traversal fixes hardlinks, directory
+                # metadata and deletions. Refresh the delta only after failure.
+                if api_read(job/'presentation.json').get('fallback'):
+                    files=None
+                    pending=retry(estimate,(10,12,30,35,255)).get('Total transferred file size')
+                    reconcile=False
+                else:pending=None
     def transfer():
         argv=[*args,peer+':/',str(stage)+'/']
         if streaming:
-            job=stage.parent
-            if not repair and not final and pending is not None:
-                # A resume estimates only files still needed, not the original plan.
-                previous=api_read(job/'presentation.json').get('planned',0)
-                view_update(job,planned=max(previous,pending))
-            result=api_transfer(argv,job,pending)
+            result=api_transfer(argv,job,pending,reconcile=reconcile)
         else:
             result=subprocess.run(argv)
         if final or result.returncode!=24:
@@ -2443,8 +2715,8 @@ def menu_prompt(lang):
 API_RUN=Path('/run/routerforge-migration')
 API_ID=re.compile('[a-f0-9]{32}')
 API_KEY=re.compile(r'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}')
-API_ACTIONS={'prepare':'1','start':'2','resume':'2','retry':'2','cancel':'3','return':'4','source':'5'}
-API_PHASES=('inventory','initial','prepare','ready','final','resume-source','publish','start','done',
+API_ACTIONS={'activate':'2','prepare':'1','start':'2','resume':'2','retry':'2','cancel':'3','return':'4','source':'5'}
+API_PHASES=('deferred','inventory','initial','prepare','ready','final','resume-source','publish','start','done',
             'recovering','retry','undo','restart-source','returning','returned','cancelled','legacy-source')
 
 
@@ -2456,6 +2728,7 @@ def api_actions(state):
     phase=state.get('phase')
     if phase in (None,'cancelled'):return ['check','prepare']
     if phase=='inventory':return ['check','resume','cancel']
+    if phase=='deferred':return ['activate','cancel']
     if phase=='done':return ['return','source','retry','cancel']
     if phase=='returned':return ['retry','cancel']
     if phase=='ready':return ['start','cancel']
@@ -2513,22 +2786,22 @@ def api_status():
     elif transfer.get('run')!=run or not run:transfer={}
     if transfer:
         transfer['age']=max(0,int(time.time()-(transfer.get('lastActivity') or transfer.get('started') or time.time())))
-        if not active:transfer.update(eta=None,speed=None)
+        if not active:transfer.update(eta=None,speed=None,current=None,workers=0)
         if active and transfer['age']>=15 and transfer.get('mode') in ('waiting','transfer'):
-            transfer.update(mode='idle',eta=None,speed=None)
+            transfer.update(mode='idle',eta=None,speed=None,current=None)
     if not active and phase=='initial' and task.get('streaming') and 'cancel' in actions:
         actions=['resume','stop']
     before=phase in ('inventory','initial','prepare','ready')
     source='unchanged' if before else 'unknown'
     destination='staging' if before and phase!='inventory' else 'unchanged' if before else 'unverified'
     return dict(id=ident,phase=phase or 'idle',active=active,actions=actions,requested=request,events=events,
-                outcome=outcome,supported=SUPPORTED,summary=view,steps=rows,
+                outcome=outcome,supported=SUPPORTED,adaptive=True,speed=state.get('speed','auto'),defer=state.get('defer',True),summary=view,steps=rows,
                 workSeconds=round(sum(x['seconds'] or 0 for x in rows),1),
                 host=state.get('host',''),user=state.get('user','root'),port=state.get('port',22),
                 source=state.get('api_source',''),mode=state.get('api_mode','ssh'),
                 sourceState='stopped' if state.get('sourceStopped') and state.get('fenced') else
                     'stopping' if state.get('fenced') else 'restored' if state.get('source_live') or state.get('source_recovered') else source,
-                destinationState='verified' if phase=='done' and view.get('accepted') else ('stopped' if phase in ('returned','retry') else destination),
+                destinationState='deferred' if phase=='deferred' else 'verified' if phase=='done' and view.get('accepted') else ('stopped' if phase in ('returned','retry') else destination),
                 reboot=reboot,log=log[-60:],
                 elapsed=max(0,int(task.get('ended',time.time())-task.get('started',time.time()))),
                 task=task,transfer=transfer)
@@ -2765,6 +3038,9 @@ def api_queue(req,op):
     import backup,shutil
     state=api_read(ROOT/'current.json')
     old=api_read(ROOT/'api.json')
+    speed=req.get('speed',state.get('speed','auto'))
+    defer=req.get('defer',state.get('defer',True))
+    require(speed in ('single','auto','fast') and type(defer)==bool,'MIGRATION_OPTIONS')
     view=api_read(ROOT/state['id']/'presentation.json') if state.get('id') else {}
     if old.get('op')=='check' and old.get('hosts'):view['hosts']=old['hosts']
     _,available=view_result(state,old,view,False,False)
@@ -2799,7 +3075,7 @@ def api_queue(req,op):
                     and not any(c in password for c in '\r\n\0'),'MIGRATION_CREDENTIAL')
             if password:(folder/'password').write_text(password)
             if key:(folder/'identity').write_text(key.strip()+'\n')
-        spec=dict(op=op,run=run,host=host,user=user,port=port,source=source,lease=req.get('lease',''),
+        spec=dict(op=op,run=run,speed=speed,defer=defer,host=host,user=user,port=port,source=source,lease=req.get('lease',''),
                   id=state.get('id'),mode='token' if ticket else 'ssh')
         if ticket:
             # Synchronous probe from the destination. A rejected request is
@@ -2812,7 +3088,7 @@ def api_queue(req,op):
                 backup.atomic_json(ROOT/'progress.json',{})
                 raise
         backup.atomic_json(folder/'request.json',spec)
-        task=dict(run=run,op=op,started=started,streaming=True,running=True,host=host,mode=spec['mode'],source=source,port=port,user=user)
+        task=dict(run=run,op=op,speed=speed,defer=defer,started=started,streaming=True,running=True,host=host,mode=spec['mode'],source=source,port=port,user=user)
         backup.atomic_json(ROOT/'api.json',task)
         backup.atomic_json(ROOT/'progress.json',{})
         call('systemd-run','--collect','--quiet','--unit=rfs-mig-'+run,'--property=Type=exec',
@@ -2839,7 +3115,7 @@ def api_rpc(req):
     backup.private_dir(ROOT)
     backup.private_dir(API_RUN)
     op=req['action'].removeprefix('migration-')
-    if op=='capabilities':return dict(lifecycle=1,scopedTransport=True,version=1,ssh=True,token=True,deferred=False,requiresRoot=True)
+    if op=='capabilities':return dict(lifecycle=1,scopedTransport=True,version=1,ssh=True,token=True,deferred=True,adaptive=True,requiresRoot=True)
     if op in ('status','log'):return api_status()
     if op=='grant':return api_grant(req['public'],req.get('destination'))
     if op=='revoke':
@@ -2932,7 +3208,7 @@ def api_run(run):
                 stage=ROOT/state['id']/'stage'
                 if stage.exists():shutil.rmtree(stage)
             elif op=='return':require(state.get('phase')=='returned','MIGRATION_NOT_RETURNED')
-            else:require(state.get('phase') in ('done','ready'),'MIGRATION_INCOMPLETE')
+            else:require(state.get('phase') in ('done','ready','deferred'),'MIGRATION_INCOMPLETE')
     except TransferStopped as exc:
         require(exc.args[0]=='pause','MIGRATION_STALE')
         task.update(paused=True,phase=api_read(ROOT/'current.json').get('phase'))
@@ -2978,13 +3254,13 @@ def stop_group(proc):
     proc.wait()
 
 
-def api_transfer(argv,job,pending,scan=False):
+def api_transfer(argv,job,pending,scan=False,payloads=None,lane=None,reconcile=False):
     import backup,selectors
     path=job/'stream.json'
     control=api_read(job/'sync.json')
     started=time.monotonic()
-    stage='scan' if scan else 'verify' if '--checksum' in argv else 'waiting'
-    live=dict(run=control.get('run'),mode=stage,total=pending,started=time.time(),lastActivity=None)
+    stage='scan' if scan else 'reconcile' if reconcile else 'verify' if '--checksum' in argv else 'waiting'
+    live=dict(run=control.get('run'),workers=0 if scan else 1,mode=stage,total=pending,started=time.time(),lastActivity=None)
     totals={}
     history=api_read(path).get('events',[])
     last_write=last_log=0
@@ -2993,9 +3269,14 @@ def api_transfer(argv,job,pending,scan=False):
     def publish(force=False):
         nonlocal last_write,last_log,dirty
         now=time.monotonic()
-        if not force and (not dirty or now-last_write<1):return
+        if not force and (not dirty or now-last_write<(.2 if lane else 1)):return
+        if lane:
+            lane[0].update(lane[1],dict(live),totals)
+            dirty=False
+            last_write=now
+            return
         if force or now-last_log>=10:
-            history.append({k:live[k] for k in ('mode','bytes','speed','files') if k in live}|dict(at=time.time()))
+            history.append({k:live[k] for k in ('mode','bytes','speed','files','workers') if k in live}|dict(at=time.time()))
             del history[:-48]
             last_log=now
         backup.atomic_json(path,dict(live,events=history))
@@ -3004,6 +3285,10 @@ def api_transfer(argv,job,pending,scan=False):
 
     def consume(raw):
         nonlocal dirty
+        if payloads is not None and record_payload(raw,payloads):
+            live['lastActivity']=time.time()
+            dirty=True
+            return
         line=raw.decode('ascii','replace').strip()
         if not line:return
         stat=re.match(r'^(Total bytes received|Total transferred file size|Number of regular files transferred|Literal data|Matched data): ([0-9,]+)',line)
@@ -3045,6 +3330,11 @@ def api_transfer(argv,job,pending,scan=False):
                 if now-checked_at>=.2:
                     checked_at=now
                     request=api_read(job/'sync.json').get('request')
+                    if lane and lane[0].abort.is_set() and not request:
+                        stop_group(proc)
+                        live.update(mode='interrupted')
+                        publish(True)
+                        return subprocess.CompletedProcess(argv,1)
                     if request:
                         stop_group(proc)
                         live.update(mode='paused' if request=='pause' else 'cancelled')
@@ -3060,13 +3350,13 @@ def api_transfer(argv,job,pending,scan=False):
             code=proc.wait()
         finally:
             if proc.poll() is None:stop_group(proc)
-    if not scan and 'Total bytes received' in totals:
+    if not scan and lane is None and 'Total bytes received' in totals:
         data=api_read(job/'presentation.json')
         view_update(job,received=data.get('received',0)+totals['Total bytes received'],
                     transferred=data.get('transferred',0)+totals.get('Total transferred file size',0))
     if not scan and 'Total transferred file size' in totals:
         live.update(bytes=totals['Total transferred file size'],files=totals.get('Number of regular files transferred',live.get('files')))
-    live.update(mode='complete' if code==0 else 'interrupted',lastActivity=time.time())
+    live.update(mode='complete' if code==0 else 'interrupted',workers=0,lastActivity=time.time())
     publish(True)
     return subprocess.CompletedProcess(argv,code,stdout=totals)
 
@@ -3148,6 +3438,8 @@ def main(lang,automatic=None,choice=None,api=None):
                 s = new_attempt(s,uuid.uuid4().hex)
         require(s and s['phase']!='cancelled','No operation')
         if api:
+            if s['phase'] in ('inventory','initial','prepare','ready','retry'):
+                s.update(speed=api.get('speed','auto'),defer=api.get('defer',True))
             s.update(api_mode=api['mode'],api_source=api['source'],user=api['user'],port=api['port'],apiRun=api['run'])
         if not automatic:
             s['resume_count']=0
@@ -3185,11 +3477,12 @@ def main(lang,automatic=None,choice=None,api=None):
                 'undo':tr('Откат изменений','Rolling back changes'),
                 'restart-source':tr('Возобновление работы источника','Resuming source services'),
                 'cancelled':tr('Миграция отменена','Migration cancelled'),
+                'deferred':tr('Запуск отложен','Activation deferred'),
                 'done':tr('Миграция завершена','Migration complete')}
             print(value if automatic else styled(labels.get(value,value)),flush=True)
             with (job / 'operation.log').open('a') as log:
                 print(backup.utc(),value,file=log)
-            if value in ('done','cancelled','retry','returned'):
+            if value in ('done','deferred','cancelled','retry','returned'):
                 resume_timer(s['id'],False)
 
         phase(s['phase'])
@@ -3274,6 +3567,11 @@ def main(lang,automatic=None,choice=None,api=None):
 
         if repeat or choice in ('4','5') or s['phase'] in ('returning','legacy-source'):
             require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+        if s['phase']=='deferred' and choice!='3':
+            require(api and api['op']=='activate','MIGRATION_ACTIVATION_REQUIRED')
+            require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+            s['releasing']=True
+            phase('publish')
         if choice=='5' or s['phase']=='legacy-source':
             print(parallel_notice(s,lang),flush=True)
             phase('legacy-source')
@@ -3308,7 +3606,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 return
             if s['phase']!='restart-source':
                 if s['phase']!='undo':
-                    s['undo_stop']=s['phase'] in ('start','done','publish','retry','returned')
+                    s['undo_stop']=s['phase'] in ('start','deferred','done','publish','retry','returned')
                     phase('undo')
                 if s.get('undo_stop'):
                     loaded = stop_destination(s,src)
@@ -3328,7 +3626,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 phase('restart-source')
             if s.get('fenced'):
                 restore_source(s,src,remote)
-            for unit in set(units)|set(s.get('enabled',[])):
+            for unit in set(units)|set(s.get('enabled',[]))|set(s.get('guarded',[])):
                 guard = UNIT_DIR/(unit+'.d')/('90-rfs-'+s['id']+'.conf')
                 guard.unlink(missing_ok=True)
             call('systemctl','daemon-reload')
@@ -3451,11 +3749,7 @@ def main(lang,automatic=None,choice=None,api=None):
             if s['phase']=='publish':
                 sqlite_count=verify_sqlite(stage,s['paths'])
                 if api:view_update(job,sqlite=sqlite_count)
-                dispatch(s)
-                import_logical(job,src)
-                s['published']=True
-                s.setdefault('enabled',[])
-                phase('start')
+                if not publish_workloads(s,src,enabled,job,phase,api):return
             if s['phase']=='start':
                 if sql_units:
                     units=[u for u in units if u not in sql_units]

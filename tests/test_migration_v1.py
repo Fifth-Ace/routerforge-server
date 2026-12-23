@@ -47,6 +47,25 @@ time.sleep(12)"""
                 m.clear_initial(job)
                 self.assertFalse((job/'stage').exists())
 
+    def test_fast_plan(self):
+        files={}
+        for path in ('foo','../bad','/abs','a//b','a\\#012b','b','c','d'):
+            m.record_payload(('RFS:>f+++++++++:1024:'+path).encode(),files)
+        m.record_payload(b'RFS:hf+++++++++:1024:hard',files)
+        self.assertEqual(set(files),{'foo','b','c','d'})
+        self.assertEqual(m.transfer_groups(files,2),[['b','d'],['c','foo']])
+        ssh=m.independent_ssh(['ssh','-o','ControlMaster=auto','-o','ControlPersist=60','-S','socket','-i','key'])
+        self.assertNotIn('socket',ssh)
+        self.assertIn('ControlPath=none',ssh)
+        self.assertIn('key',ssh)
+        for k in files:files[k]=32*1024**2
+        for rates,expected in [([1,2,4],4),([1,2,2.1],2),([2,0],1)]:
+            with patch.object(m,'probe_rate',side_effect=rates):
+                self.assertEqual(m.choose_workers(None,[],None,files,'auto'),expected)
+        for path in ('/etc/crontab','/var/spool/cron/crontabs/demo','/home/demo/.config/systemd/user/bot.service'):
+            self.assertTrue(m.delayed_path(path))
+        self.assertFalse(m.delayed_path('/home/demo/data'))
+
     def test_platform_pair_and_legacy_error(self):
         def host(os_id,version,arch):
             def cmd(*args):
@@ -885,7 +904,9 @@ class Planner(unittest.TestCase):
         state=dict(id='a'*32,phase='start',source_live=True,fenced=False,units=['demo.service'])
         phases=[]
         with patch.object(m,'stop_destination') as stop,patch.object(m,'restore_source') as restore:
+            state['releasing']=True
             m.recover_source(state,{},self.fail,phases.append)
+            self.assertNotIn('releasing',state)
         stop.assert_called_once()
         restore.assert_not_called()
         self.assertEqual(phases,['recovering','retry'])

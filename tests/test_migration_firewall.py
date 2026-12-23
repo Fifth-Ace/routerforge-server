@@ -222,6 +222,162 @@ class RestrictedTransport(unittest.TestCase):
                 self.clean(grant)
                 m.api_expire(run)
 
+    def test_fast_tcp(self):
+        import backup,hashlib,threading
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        job=self.root/('b'*32)
+        job.mkdir()
+        src=self.root/'tree'
+        src.mkdir()
+        def digest(path):
+            with path.open('rb') as f:return hashlib.file_digest(f,'sha256').digest()
+        for i in range(8):
+            (src/str(i)).write_bytes(os.urandom(12*1024**2))
+        os.link(src/'0',src/'hard')
+        (src/'link').symlink_to('1')
+        with (src/'sparse').open('wb') as f:
+            f.seek(8*1024**2)
+            f.write(b'last')
+        os.setxattr(src/'2','user.test',b'preserved')
+        m.call('setfacl','-m','u:nobody:r--',str(src/'3'))
+        os.chown(src/'4',65534,65534)
+        src.chmod(0o751)
+        original=m.api_transfer
+        def run(mode,stage,pause=False,fail=False,limit=6144):
+            grant,ssh,peer,folder=self.grant(ttl=240)
+            owner=m.hold_lease(ssh,peer,grant['lease'])
+            run=folder.name
+            backup.atomic_json(self.root/'api.json',dict(run=run,op='resume',started=time.time(),streaming=True,running=True))
+            state=dict(id=job.name,apiRun=run,phase='initial')
+            if mode:state['speed']=mode
+            backup.atomic_json(self.root/'current.json',state)
+            stage.mkdir(exist_ok=True)
+            broken=threading.Event()
+            seen=[]
+            def limited(argv,*args,**kwargs):
+                if kwargs.get('lane'):
+                    self.assertNotIn('--delete',argv)
+                    if fail and kwargs['lane'][1]==0:
+                        argv[argv.index('-e')+1]='false'
+                        broken.set()
+                if not kwargs.get('scan'):argv=[argv[0],f'--bwlimit={limit}',*argv[1:]]
+                return original(argv,*args,**kwargs)
+            def connections():
+                return len(m.call('ss','-Hnt','state','established','dst',self.host,'dport','=',str(grant['port'])).splitlines())
+            baseline=connections()
+            peak=0
+            started=time.monotonic()
+            try:
+                with patch.object(m,'api_transfer',limited),m.migration_lock(self.root),ThreadPoolExecutor(1) as pool:
+                    work=pool.submit(m.sync,ssh,peer,stage,[str(src)],False)
+                    while not work.done() and time.monotonic()-started<85:
+                        peak=max(peak,connections())
+                        row=m.api_status()['transfer']
+                        if row.get('workers')==4:
+                            seen.append(row.get('bytes',0))
+                            if pause and time.monotonic()-started>1.3 and peak-baseline>=4:
+                                m.api_rpc(dict(action='migration-pause',id=job.name,run=run))
+                                break
+                        time.sleep(.15)
+                    if pause:
+                        with self.assertRaises(m.TransferStopped):work.result(timeout=12)
+                    else:work.result(timeout=12)
+                    elapsed=time.monotonic()-started
+                    print('TCP',mode,'pause',pause,'fail',fail,'base',baseline,'peak',peak,'seconds',round(elapsed,3),'samples',seen[-3:],flush=True)
+                    if mode=='fast' and not fail:
+                        self.assertGreaterEqual(peak-baseline,4)
+                        self.assertTrue(seen)
+                        if not pause:self.assertGreater(max(seen),0)
+                    if mode=='single':self.assertEqual(peak,1)
+                    if fail:
+                        self.assertTrue(broken.is_set())
+                        self.assertTrue(m.api_read(job/'presentation.json')['fallback'])
+            finally:
+                released=m.release_lease(owner)
+                self.clean(grant)
+                m.api_expire(run)
+                if sys.exc_info()[0] is None:self.assertTrue(released)
+            return elapsed
+        def verify(stage):
+            dst=stage/str(src)[1:]
+            for p in src.iterdir():self.assertEqual(digest(p),digest(dst/p.name))
+            self.assertTrue((dst/'hard').samefile(dst/'0'))
+            self.assertEqual(os.readlink(dst/'link'),'1')
+            self.assertLess((dst/'sparse').stat().st_blocks*512,1024**2)
+            self.assertEqual(os.getxattr(dst/'2','user.test'),b'preserved')
+            self.assertEqual(os.getxattr(dst/'3','system.posix_acl_access'),os.getxattr(src/'3','system.posix_acl_access'))
+            self.assertEqual(((dst/'4').stat().st_uid,(dst/'4').stat().st_gid),(65534,65534))
+            self.assertEqual(dst.stat().st_mode,src.stat().st_mode)
+            self.assertEqual(int(dst.stat().st_mtime),int(src.stat().st_mtime))
+        with patch.object(m,'ROOT',self.root),patch.object(m,'API_RUN',backup.private_dir(self.root/'run')):
+            single=run('single',job/'one')
+            verify(job/'one')
+            fast=run('fast',job/'four')
+            verify(job/'four')
+            print('THROUGHPUT MiB/s single',96/single,'fast',96/fast,'ratio',single/fast,flush=True)
+            self.assertGreater(single/fast,1.4)
+            stage=job/'stage'
+            old=stage/str(src)[1:]
+            old.mkdir(parents=True)
+            # Real single-stream basis without speed/options fields in the saved state.
+            grant,ssh,peer,folder=self.grant()
+            owner=m.hold_lease(ssh,peer,grant['lease'])
+            try:
+                backup.atomic_json(self.root/'current.json',dict(id=job.name,apiRun=folder.name,phase='initial'))
+                m.sync(ssh,peer,stage,[str(src/'7')],False)
+            finally:
+                self.assertTrue(m.release_lease(owner))
+                self.clean(grant)
+                m.api_expire(folder.name)
+            inode=(old/'7').stat().st_ino
+            (old/'stale').touch()
+            run('fast',stage,pause=True)
+            self.assertTrue((old/'stale').exists())
+            self.assertTrue(any(0<p.stat().st_size<(src/p.name).stat().st_size for p in old.iterdir() if p.name.isdigit()))
+            # Allow progress2 to emit multiple intervals even on a short delta.
+            run('fast',stage,limit=2048)
+            verify(stage)
+            self.assertFalse((old/'stale').exists())
+            self.assertEqual(inode,(old/'7').stat().st_ino)
+            run('fast',job/'fallback',fail=True)
+            verify(job/'fallback')
+
+    def test_deferred_systemd(self):
+        from unittest.mock import patch
+        import backup
+        ident=uuid.uuid4().hex
+        name='rfs-bot-'+ident+'.service'
+        marker=Path('/run')/('rfs-bot-'+ident)
+        folder=Path('/run/systemd/system')
+        unit=folder/name
+        job=self.root/ident
+        job.mkdir()
+        state=dict(id=ident,units=[name],phase='publish',defer=True,source_live=True)
+        def publish(s):
+            unit.write_text('[Service]\nType=oneshot\nExecStart=/usr/bin/touch '+str(marker)+'\n')
+            m.call('systemctl','daemon-reload')
+        def phase(value):
+            state['phase']=value
+            backup.atomic_json(self.root/'current.json',state)
+        try:
+            with patch.object(m,'ROOT',self.root),patch.object(m,'UNIT_DIR',folder),patch.object(m,'dispatch',publish):
+                self.assertFalse(m.publish_workloads(state,{},[],job,phase,True))
+                self.assertEqual(m.api_status()['outcome'],'deferred')
+                m.call('systemctl','start',name)
+                self.assertFalse(marker.exists())
+                state.update(releasing=True,phase='publish')
+                self.assertTrue(m.publish_workloads(state,{},[],job,phase,True))
+                m.call('systemctl','start',name)
+                self.assertTrue(marker.exists())
+        finally:
+            marker.unlink(missing_ok=True)
+            unit.unlink(missing_ok=True)
+            drop=folder/(name+'.d')
+            (drop/('90-rfs-'+ident+'.conf')).unlink(missing_ok=True)
+            if drop.exists():drop.rmdir()
+            m.call('systemctl','daemon-reload')
+
     def test_worker_disconnect(self):
         grant,ssh,peer,_=self.grant()
         owner=m.hold_lease(ssh,peer,grant['lease'])
