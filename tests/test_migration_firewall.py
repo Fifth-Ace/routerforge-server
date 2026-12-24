@@ -626,12 +626,12 @@ class RestrictedTransport(unittest.TestCase):
             backup.atomic_json(self.root/'current.json',state)
         try:
             with patch.object(m,'ROOT',self.root),patch.object(m,'UNIT_DIR',folder),patch.object(m,'dispatch',publish):
-                self.assertFalse(m.publish_workloads(state,{},[],job,phase,True))
+                self.assertFalse(m.publish_workloads(state,{},{},[],job,phase,True))
                 self.assertEqual(m.api_status()['outcome'],'deferred')
                 m.call('systemctl','start',name)
                 self.assertFalse(marker.exists())
                 state.update(releasing=True,phase='publish')
-                self.assertTrue(m.publish_workloads(state,{},[],job,phase,True))
+                self.assertTrue(m.publish_workloads(state,{},{},[],job,phase,True))
                 m.call('systemctl','start',name)
                 self.assertTrue(marker.exists())
         finally:
@@ -673,7 +673,7 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
 ''')
 
     def test_full_clone_deferred(self):
-        import backup,shutil
+        import backup,shutil,sqlite3,contextlib
         from unittest.mock import patch
         ident=uuid.uuid4().hex
         job=backup.private_dir(self.root/ident)
@@ -727,6 +727,23 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
         with sparse.open('wb') as f:
             f.seek(16*1024*1024)
             f.write(b'end')
+        history='root/hermes-production-repair.WW7WAj/state.pre-repair.db'
+        live='srv/worker/state.db'
+        db=sqlite3.connect(write(source,live,''))
+        self.addCleanup(db.close)
+        db.execute('create table events(id integer primary key)')
+        db.commit()
+        broken=bytearray((source/live).read_bytes())
+        broken[100]=0xff
+        write(source,history,'').write_bytes(broken)
+        with self.assertRaises((ValueError,sqlite3.DatabaseError)):m.verify_sqlite(source,['/'+history])
+        self.assertEqual(db.execute('pragma journal_mode=wal').fetchone()[0],'wal')
+        db.execute('insert into events values (391)')
+        db.commit()
+        self.assertIn(str(source/live),m.open_sqlite(m.call))
+        write(source,'old/.venv/pyvenv.cfg','version = 3.12.0\nhome = /old/python\n')
+        write(source,'archives/backup.tar','')
+        m.call('tar','-cf',str(source/'archives/backup.tar'),'-C',str(source),history)
         state=dict(id=ident,phase='deferred',defer=True,units=[],paths=['/unlisted'],machine='origin')
         self.assertIn('resume',m.api_actions(state))
         grant,ssh,peer,folder=self.grant()
@@ -773,10 +790,61 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
             self.assertFalse((stage/'run/runtime').exists())
             self.assertFalse((stage/'var/lib/routerforge-server/migration/old').exists())
             self.assertEqual(m.clone_package_gaps(stage,target),[])
-            self.assertEqual(m.clone_overlay(stage,target),[])
+            # Reopen the operation as saved by the old worker after source recovery.
+            machine=m.call('cat','/etc/machine-id')
+            state.pop('publishPending',None)
+            state.update(source_live=True,source_recovered=True,fenced=False,units=[],machine=machine,
+                         key='',host=self.host,port=grant['port'],api_mode='token')
+            phase('retry')
+            common=dict(enabled='',apps=[],docker=[],route='',machine=machine)
+            backup.atomic_json(job/'target.json',common)
+            backup.atomic_json(job/'source.json',dict(common,portable=True,logical=[{'name':'obsolete'}]))
+            (job/'operation.log').write_text('1 final\n2 resume-source\n3 publish\n4 recovering\n5 retry\n')
+            backup.atomic_json(job/'application-repairs.json',dict(python=['old venv'],packages=['old APT']))
+            backup.atomic_json(job/'presentation.json',dict(abiWarnings=['old ABI'],apt={'warnings':['old APT']},
+                repairRequired=['old venv'],originalError=dict(phase='publish',detail='SQLite integrity: '+history),
+                rollbackError=dict(phase='recovering',detail='Failed to stop rfs-source-old.service: Unit not loaded')))
+            self.assertTrue(m.publish_retry(job,state))
+            self.assertFalse(m.publish_retry(job,dict(state,source_live=False)))
+            self.assertFalse(m.publish_retry(job,dict(state,publishPending=False)))
+            args=dict(id=ident,op='retry',mode='token',user='root',source='fixture',host=self.host,
+                      transport=ssh,run=folder.name,port=grant['port'],defer=True)
+            overlay=m.clone_overlay
+            with contextlib.ExitStack() as stack:
+                for key,value in dict(ROOT=self.root,UNIT_DIR=job/'units',clone_overlay=lambda tree,_:overlay(tree,target)).items():
+                    stack.enter_context(patch.object(m,key,value))
+                for key in ('sync','portable_apps','prepare_apt','prepare_tools','host_advisories','import_logical'):
+                    stack.enter_context(patch.object(m,key,side_effect=AssertionError(key)))
+                stack.enter_context(patch.object(backup,'runs',return_value=[]))
+                stack.enter_context(patch.object(m,'resume_timer'))
+                m.main('en',choice='2',api=args)
+                status=m.api_status()
+                self.assertEqual(status['phase'],'deferred')
+                self.assertEqual(status['outcome'],'deferred')
+                view=status['summary']
+                self.assertFalse(view['repairRequired'])
+                self.assertNotIn('rollbackError',view)
+                self.assertNotIn('originalError',view)
+                self.assertNotIn('apt',view)
+                self.assertNotIn('abiWarnings',view)
+                self.assertTrue(any(history in line for line in status['log']))
+                self.assertEqual(view['sqlite'],1)
+                self.assertEqual(view['sqliteWarningCount'],1)
+            self.assertEqual(keep.stat().st_ino,ino)
+            self.assertEqual((stage/history).read_bytes(),broken)
+            self.assertEqual((source/(live+'-wal')).read_bytes(),(stage/(live+'-wal')).read_bytes())
+            self.assertTrue(m.clone_sqlite(job,['/'+history]))
+            self.assertFalse(m.clone_sqlite(job,['/'+live]))
+            print('PUBLISH RETRY PASS / saved state / historical warning / no sync',flush=True)
             self.assertFalse((target/'other/late').exists())
             m.clone_apply(stage,target,job)
             self.assertEqual((target/'other/late').read_text(),'final')
+            self.assertEqual((target/history).read_bytes(),broken)
+            for name in ('archives/backup.tar','old/.venv/pyvenv.cfg'):
+                self.assertEqual((target/name).read_bytes(),(source/name).read_bytes())
+            with contextlib.closing(sqlite3.connect(target/live)) as restored:
+                self.assertEqual(restored.execute('select id from events').fetchall(),[(391,)])
+            print('SQLITE WAL PASS / committed row / damaged history byte equality',flush=True)
             for name in ('etc/machine-id','etc/fstab','etc/netplan/50.yaml','root/.ssh/authorized_keys',
                          'etc/ssh/sshd_config','etc/pam.d/sshd','boot/kernel','opt/routerforge-server/version'):
                 self.assertEqual((target/name).read_text(),'live')

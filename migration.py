@@ -1754,6 +1754,112 @@ def resources(stage,paths):
         require(free>total+256*2**20,'Insufficient free space on '+str(folder))
 
 
+def open_sqlite(remote):
+    # Collect evidence before stopping writers. No database contents cross SSH.
+    return json.loads(remote('python3','-I','-S','-c',r"""
+import glob,json,os
+paths=set()
+for fd in glob.iglob('/proc/[0-9]*/fd/*'):
+    try:p=os.readlink(fd)
+    except OSError:continue
+    for suffix in ('-wal','-shm','-journal'):
+        if p.endswith(suffix):p=p[:-len(suffix)]
+    if p.startswith('/') and p.lower().endswith(('.db','.sqlite','.sqlite3')):paths.add(p)
+print(json.dumps(sorted(paths)))
+"""))
+
+
+def sqlite_snapshot_check(path,job):
+    import sqlite3,tempfile,shutil
+    # SQLite can create SHM or recover a journal even during a read check.
+    # Run recovery against a private copy and never reuse a stale SHM index.
+    with tempfile.TemporaryDirectory(dir=job) as tmp:
+        sidecars=[Path(str(path)+suffix) for suffix in ('-wal','-journal')]
+        if any(exists(p) for p in sidecars):
+            for item in [path,*sidecars]:
+                if not exists(item):continue
+                if item.is_symlink() or not item.is_file():return 'invalid sidecar'
+                shutil.copyfile(item,Path(tmp)/item.name)
+            uri=(Path(tmp)/path.name).as_uri()+'?mode=rw'
+        else:
+            uri=path.as_uri()+'?mode=ro&immutable=1'
+        try:
+            db=sqlite3.connect(uri,uri=True)
+            try:
+                db.execute('PRAGMA trusted_schema=OFF')
+                if db.execute('PRAGMA quick_check(1)').fetchone()!=('ok',):return 'quick_check'
+                db.execute('SELECT count(*) FROM sqlite_schema').fetchone()
+            finally:db.close()
+        except sqlite3.DatabaseError as exc:
+            code=getattr(exc,'sqlite_errorcode',0)&255
+            if code in (sqlite3.SQLITE_IOERR,sqlite3.SQLITE_FULL,sqlite3.SQLITE_CANTOPEN):raise
+            return getattr(exc,'sqlite_errorname','SQLite error')
+
+
+def clone_sqlite(job,active):
+    import backup
+    stage=job/'stage'
+    warnings=[]
+    failed=[]
+    verified=0
+    active=set(active)
+    for base,dirs,files in os.walk(stage):
+        directory=Path(base)
+        for name in files:
+            path=directory/name
+            if path.suffix.lower() not in ('.sqlite','.db','.sqlite3') or path.is_symlink() or not path.is_file():continue
+            with path.open('rb') as stream:
+                if stream.read(16)!=b'SQLite format 3\0':continue
+            problem=sqlite_snapshot_check(path,job)
+            if problem:
+                rel='/'+str(path.relative_to(stage))
+                warning=rel+' / '+problem
+                (failed if rel in active else warnings).append(warning)
+            else:verified+=1
+    backup.atomic_json(job/'sqlite-check.json',dict(verified=verified,warnings=warnings,activeErrors=failed))
+    view_update(job,sqlite=verified,sqliteWarnings=warnings[:100],sqliteWarningCount=len(warnings))
+    return ['SQLite / '+item for item in failed]
+
+
+def drop_expired_error(view):
+    old=view.get('rollbackError') or {}
+    if re.search(r'\brfs-(?:source|expire|mig|migration)-[\w.-]+\.(?:service|timer)\b',old.get('detail','')):
+        view.pop('rollbackError',None)
+
+
+def full_report(job):
+    """The full tree supersedes selective repair advice. Preserve current unit findings."""
+    import backup
+    issues=api_read(job/'application-repairs.json')
+    keep={key:workloads(issues.get(key,[])) for key in ('units','sourceUnits')}
+    backup.atomic_json(job/'application-repairs.json',keep)
+    view=api_read(job/'presentation.json')
+    for key in ('abiWarnings','unverifiedEnvironments','apt','logicalDatabases','sqliteWarnings','sqliteWarningCount'):
+        view.pop(key,None)
+    drop_expired_error(view)
+    view['repairRequired']=sorted(set(keep['units']+keep['sourceUnits']))
+    backup.atomic_json(job/'presentation.json',view)
+
+
+def publish_retry(job,s):
+    if not (s.get('fullRoot') and s.get('phase')=='retry' and s.get('source_live')
+            and not s.get('fenced') and not s.get('sourceStopped') and s.get('paths')==['/']):
+        return False
+    if 'publishPending' in s:return s['publishPending']
+    # Previous versions have no checkpoint flag. Use the last actual cutover,
+    # never an error from an older attempt that happened to stay in the view.
+    error=api_read(job/'presentation.json').get('originalError') or {}
+    if error.get('phase')!='publish' or not s.get('source_recovered'):return False
+    log=job/'operation.log'
+    if not log.is_file():return False
+    phases=[]
+    for line in log.read_text(errors='replace').splitlines():
+        fields=line.split()
+        if len(fields)==2 and fields[-1] in API_PHASES and fields[-1] not in ('retry','recovering'):
+            if not phases or phases[-1]!=fields[-1]:phases.append(fields[-1])
+    return phases[-3:]==['final','resume-source','publish']
+
+
 def verify_sqlite(stage,paths):
     import sqlite3
     verified=0
@@ -2517,11 +2623,11 @@ def activation_guards(state,enabled,install):
     call('systemctl','daemon-reload')
 
 
-def publish_workloads(s,src,enabled,job,phase,api):
+def publish_workloads(s,src,dst,enabled,job,phase,api):
     import backup
     enabled=workloads(enabled)
     s['units']=workloads(s['units'])
-    if not s.get('releasing') and src.get('portable'):
+    if not s.get('fullRoot') and not s.get('releasing') and src.get('portable'):
         portable_apps(job,s['paths'],True)
     if not s.get('releasing') and api_read(job/'presentation.json').get('repairRequired'):
         s['defer']=True
@@ -2540,6 +2646,13 @@ def publish_workloads(s,src,enabled,job,phase,api):
     if not hold and management_https():
         import https_api
         https_api.release(job)
+    if s.get('fullRoot'):
+        s['publishPending']=False
+        view=api_read(job/'presentation.json')
+        if (view.get('originalError') or {}).get('phase')=='publish':
+            view.pop('originalError',None)
+            view.pop('failedStep',None)
+            backup.atomic_json(job/'presentation.json',view)
     s['published']=True
     s.setdefault('enabled',[])
     if hold:
@@ -2549,7 +2662,7 @@ def publish_workloads(s,src,enabled,job,phase,api):
     if s.get('releasing'):
         activation_guards(s,s.get('guarded',[]),False)
         if api:view_update(job,activationPending=False)
-    import_logical(job,src)
+    if not s.get('fullRoot'):import_logical(job,src)
     s.pop('releasing',None)
     phase('start')
     return True
@@ -3071,7 +3184,9 @@ def begin_clone(job,state,src,dst,remote,phase):
     if not state.get('fullRoot'):
         # Keep the original plans for diagnosis and never discard a legacy tree.
         backup.atomic_json(job/'before-full.json',dict(state=state,source=src,target=dst))
-    state.update(fullRoot=True,paths=['/'],defer=state.get('defer',True),cloneBlocked=False)
+    state.update(fullRoot=True,paths=['/'],defer=state.get('defer',True),cloneBlocked=False,publishPending=False)
+    state.pop('activeSQLite',None)
+    full_report(job)
     src.pop('portable',None)
     src.pop('logical',None)  # cold physical copy, including all SQL engines
     active=app_units(remote('systemctl','list-units','--plain','--no-legend','--type=service,timer,socket',
@@ -3285,6 +3400,7 @@ def clone_publish(job,s,src,dst):
     stage=job/'stage'
     require(stage.resolve()==stage and stage.is_dir(),'Unsafe clone root')
     problems=clone_package_gaps(stage,Path('/'))
+    problems+=clone_sqlite(job,s.get('activeSQLite',[]))
     problems+=clone_overlay(stage,Path('/'))
     if not s.get('releasing'):
         clone_config(stage,src,dst)
@@ -3292,7 +3408,7 @@ def clone_publish(job,s,src,dst):
     application_report(job,clone=problems)
     s['cloneBlocked']=bool(problems)
     if problems:
-        require(not s.get('releasing'),'Clone activation requires repair: '+', '.join(problems[:8]))
+        s.pop('releasing',None)
         s['defer']=True
     if not s.get('releasing') and s.get('defer'):return
     require(not problems,'Incompatible live package base')
@@ -3589,7 +3705,9 @@ def api_status():
                     if len(fields)==2 and fields[1] in API_PHASES:log.append(line[:100])
     if task.get('error'):log.append(task['error'])
     view=api_read(ROOT/ident/'presentation.json') if ident else {}
+    if state.get('fullRoot'):drop_expired_error(view)
     log.extend('ABI / '+warning for warning in view.get('abiWarnings',[]))
+    log.extend('WARNING / SQLite / '+item for item in view.get('sqliteWarnings',[]))
     repairs=['REPAIR REQUIRED / '+item for item in view.get('repairRequired',[])]
     if repairs:
         log.extend(repairs)
@@ -4489,6 +4607,9 @@ def main(lang,automatic=None,choice=None,api=None):
             s['defer']=True
             begin_clone(job,s,src,dst,remote,phase)
         full=s.get('fullRoot',False)
+        if full:
+            src.pop('portable',None)
+            src.pop('logical',None)
         units = s['units']
         sql_units=[u for u in units if SQL_UNIT.fullmatch(u)] if src.get('logical') else []
         enabled = sorted(set(app_units(src['enabled']))-set(app_units(dst['enabled'])))
@@ -4530,6 +4651,13 @@ def main(lang,automatic=None,choice=None,api=None):
             recover_source(s,src,remote,phase)
             if automatic or choice!='2':
                 return
+        if choice=='2' and not automatic and publish_retry(job,s):
+            require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+            restore_source(s,src,remote,start=False)
+            ensure_access(remote,dst)
+            clone_validate(stage)
+            s['publishPending']=True
+            phase('publish')
         if s['phase'] in ('undo','restart-source') and choice!='3':
             require(choice=='2' and not automatic,'Explicit retry required')
             resume_undo(job,s,src,dst,remote,phase)
@@ -4642,6 +4770,7 @@ def main(lang,automatic=None,choice=None,api=None):
             def repair(paths):
                 sync(ssh,peer,stage,paths,False,repair=True)
             if full:
+                s['publishPending']=False
                 require(clone_platform(platform_pair(remote,call)),'Clone platform changed')
                 clone_validate(stage)
                 backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
@@ -4689,6 +4818,7 @@ def main(lang,automatic=None,choice=None,api=None):
             require(set(active)<=set(units),'Source service started during preparation, retry')
             units=s['units']=active
             sql_units=[u for u in units if SQL_UNIT.fullmatch(u)] if src.get('logical') else []
+            if full:s['activeSQLite']=open_sqlite(remote)
             s['affected']=[]
             resume_timer(s['id'],True)
             s.update(fenced=True,source_live=False,sourceStopped=False,quiescing=False)
@@ -4722,6 +4852,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 control(call,target_units(loaded),True,s['id'])
                 if full:backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
                 sync(ssh,peer,stage,s['paths'],True)
+                if full:s['publishPending']=True
                 # Durable boundary: never re-run the cold copy against a live source.
                 phase('resume-source')
             if s['phase']=='resume-source':
@@ -4730,9 +4861,17 @@ def main(lang,automatic=None,choice=None,api=None):
                 # Resume an in-flight cutover created by older releases.
                 resume_source(s,src,remote,phase,s['phase'])
             if s['phase']=='publish':
-                sqlite_count=verify_sqlite(stage,s['paths'])
-                if api:view_update(job,sqlite=sqlite_count)
-                if not publish_workloads(s,src,enabled,job,phase,api):return
+                if full:
+                    require(s['paths']==['/'],'Invalid FULL manifest')
+                    require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+                    full_report(job)
+                    if 'activeSQLite' not in s:s['activeSQLite']=open_sqlite(remote)
+                    s['publishPending']=not s.get('releasing')
+                    backup.atomic_json(state,s)
+                else:
+                    sqlite_count=verify_sqlite(stage,s['paths'])
+                    if api:view_update(job,sqlite=sqlite_count)
+                if not publish_workloads(s,src,dst,enabled,job,phase,api):return
             if s['phase']=='start':
                 if sql_units:
                     units=[u for u in units if u not in sql_units]
