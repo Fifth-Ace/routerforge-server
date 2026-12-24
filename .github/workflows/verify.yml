@@ -131,3 +131,9 @@ jobs:
                 /usr/bin/python3 -B /code/tests/test_platform.py
               '
           done
+
+  reconcile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/clone_system.sh

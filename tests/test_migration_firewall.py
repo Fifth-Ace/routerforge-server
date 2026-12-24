@@ -642,6 +642,39 @@ class RestrictedTransport(unittest.TestCase):
             if drop.exists():drop.rmdir()
             m.call('systemctl','daemon-reload')
 
+    def test_clone_linger_return(self):
+        import pwd
+        user='rfstest'+uuid.uuid4().hex[:8]
+        m.call('useradd','-m',user)
+        uid=pwd.getpwnam(user).pw_uid
+        job=self.root/uuid.uuid4().hex
+        name='clone-task.service'
+        unit='user@'+str(uid)+'.service'
+        guard=m.user_guard(job,uid)
+        try:
+            marker=job/'stage/var/lib/systemd/linger'/user
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            for base in (Path('/'),job/'stage'):
+                folder=base/'home'/user/'.config/systemd/user'
+                wants=folder/'default.target.wants'
+                wants.mkdir(parents=True)
+                (folder/name).write_text('[Service]\nExecStart=/bin/sleep infinity\n')
+                (wants/name).symlink_to('../'+name)
+            m.clone_user_services(job,True)
+            m.unit_status(m.call,unit)
+            m.clone_user_services(job,False)
+            self.assertTrue(guard.exists())
+            m.call('systemctl','start',unit)
+            self.assertEqual(m.call('systemctl','show','-p','ActiveState','--value',unit).strip(),'inactive')
+            print('LINGER RETURN PASS / activation and persistent guard',flush=True)
+        finally:
+            guard.unlink(missing_ok=True)
+            m.call('systemctl','daemon-reload')
+            m.call('loginctl','disable-linger',user)
+            m.call('systemctl','stop',unit)
+            m.call('userdel','-r',user)
+
     def test_worker_disconnect(self):
         grant,ssh,peer,_=self.grant()
         owner=m.hold_lease(ssh,peer,grant['lease'])
@@ -789,7 +822,7 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
             self.assertEqual(keep.stat().st_ino,ino)
             self.assertFalse((stage/'run/runtime').exists())
             self.assertFalse((stage/'var/lib/routerforge-server/migration/old').exists())
-            self.assertEqual(m.clone_package_gaps(stage,target),[])
+            self.assertEqual(m.clone_validate(stage),m.clone_validate(target))
             # Reopen the operation as saved by the old worker after source recovery.
             machine=m.call('cat','/etc/machine-id')
             state.pop('publishPending',None)
@@ -809,9 +842,9 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
             self.assertFalse(m.publish_retry(job,dict(state,publishPending=False)))
             args=dict(id=ident,op='retry',mode='token',user='root',source='fixture',host=self.host,
                       transport=ssh,run=folder.name,port=grant['port'],defer=True)
-            overlay=m.clone_overlay
+            publish=m.clone_publish
             with contextlib.ExitStack() as stack:
-                for key,value in dict(ROOT=self.root,UNIT_DIR=job/'units',clone_overlay=lambda tree,_:overlay(tree,target)).items():
+                for key,value in dict(ROOT=self.root,UNIT_DIR=job/'units',clone_publish=lambda *args:publish(*args,target)).items():
                     stack.enter_context(patch.object(m,key,value))
                 for key in ('sync','portable_apps','prepare_apt','prepare_tools','host_advisories','import_logical'):
                     stack.enter_context(patch.object(m,key,side_effect=AssertionError(key)))
@@ -830,6 +863,15 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
                 self.assertTrue(any(history in line for line in status['log']))
                 self.assertEqual(view['sqlite'],1)
                 self.assertEqual(view['sqliteWarningCount'],1)
+                saved=m.api_read(self.root/'current.json')
+                saved.update(cloneBlocked=True)
+                backup.atomic_json(self.root/'current.json',saved)
+                with patch.object(m,'platform_pair',return_value={}),patch.object(m,'clone_platform',return_value=True):
+                    m.main('en',choice='2',api=dict(args,op='resume'))
+                resumed=m.api_read(self.root/'current.json')
+                self.assertEqual(resumed['phase'],'deferred')
+                self.assertIn('activate',m.api_actions(resumed))
+                self.assertEqual(m.api_actions(dict(resumed,phase='done',cutover=True)),['return'])
             self.assertEqual(keep.stat().st_ino,ino)
             self.assertEqual((stage/history).read_bytes(),broken)
             self.assertEqual((source/(live+'-wal')).read_bytes(),(stage/(live+'-wal')).read_bytes())
