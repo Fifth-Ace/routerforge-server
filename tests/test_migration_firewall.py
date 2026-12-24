@@ -672,6 +672,135 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
     assert "rfs_lease" not in m.call(nft,"list","ruleset")
 ''')
 
+    def test_full_clone_deferred(self):
+        import backup,shutil
+        from unittest.mock import patch
+        ident=uuid.uuid4().hex
+        job=backup.private_dir(self.root/ident)
+        stage=backup.private_dir(job/'stage')
+        source=self.root/'origin'
+        target=self.root/'live'
+        def write(root,name,body):
+            path=root/name
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text(body)
+            return path
+        for tree in (source,target):
+            for name in ('passwd','group','shadow','gshadow'):
+                shutil.copy2('/etc/'+name,write(tree,'etc/'+name,''))
+            for name in ('etc/machine-id','etc/fstab','etc/netplan/50.yaml','root/.ssh/authorized_keys',
+                         'etc/ssh/sshd_config','etc/pam.d/sshd','boot/kernel','opt/routerforge-server/version'):
+                write(tree,name,tree.name)
+            for name in ('var/lib/dpkg/status','usr/bin/dpkg','usr/sbin/sshd','usr/lib/os-release'):
+                shutil.copy2('/'+name,write(tree,name,''))
+        write(source,'etc/apt/sources.list.d/disabled.sources','Enabled: no\n')
+        write(source,'var/lib/systemd/linger/demo','')
+        write(source,'etc/ufw/user.rules','-A ufw-user-input -p tcp --dport 1234 -j ACCEPT\n')
+        write(source,'etc/systemd/system/zapret.service','[Service]\nExecStart=/bin/true\n')
+        write(source,'etc/systemd/system/multi-user.target.wants/zapret.service','').unlink()
+        (source/'etc/systemd/system/multi-user.target.wants/zapret.service').symlink_to('../zapret.service')
+        user=write(source,'home/demo/.config/systemd/user/hermes.service','[Service]\nExecStart=/bin/true\n')
+        (user.parent/'default.target.wants').mkdir()
+        (user.parent/'default.target.wants/hermes.service').symlink_to('../hermes.service')
+        write(source,'var/lib/docker/volumes/test/_data/blob','docker-data')
+        write(source,'run/runtime','excluded')
+        write(source,'var/lib/routerforge-server/migration/old','not a workload')
+        write(source,'etc/ssl/fifthace/key.pem','')
+        cert=source/'etc/ssl/fifthace'
+        m.call('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=fixture.test',
+               '-keyout',str(cert/'key.pem'),'-out',str(cert/'cert.pem'))
+        venv=source/'unknown/app/venv'
+        m.call('python3','-m','venv','--without-pip',str(venv))
+        module=next((venv/'lib').glob('*/site-packages'))/'local_app.py'
+        module.write_text('value=391\n')
+        keep=write(stage,'unlisted/folder/keep','already transferred')
+        ino=keep.stat().st_ino
+        data=write(source,'unlisted/folder/keep','already transferred')
+        shutil.copystat(data,keep)
+        link=write(source,'other/hardlink','')
+        link.unlink()
+        (source/'other/hardlink').hardlink_to(module)
+        os.chown(module,12341,12342)
+        os.setxattr(module,'user.rfs',b'xattr')
+        m.call('setfacl','-m','u:12343:r',str(module))
+        sparse=source/'other/sparse'
+        with sparse.open('wb') as f:
+            f.seek(16*1024*1024)
+            f.write(b'end')
+        state=dict(id=ident,phase='deferred',defer=True,units=[],paths=['/unlisted'],machine='origin')
+        self.assertIn('resume',m.api_actions(state))
+        grant,ssh,peer,folder=self.grant()
+        try:
+            def remote(*args):
+                if args==('cat','/etc/machine-id'):args=('cat',str(source/'etc/machine-id'))
+                return m.call(*ssh,peer,m.shlex.join(args))
+            def phase(value):
+                state['phase']=value
+                backup.atomic_json(self.root/'current.json',state)
+            phase('deferred')
+            m.begin_clone(job,state,{},dict(machine=m.call('cat','/etc/machine-id')),remote,phase)
+            self.assertEqual(state['phase'],'initial')
+            self.assertTrue(state['defer'])
+            # Restrict the real root transfer to the disposable source/target pair.
+            existing=write(target,'manual/runtime','')
+            existing.write_bytes(os.urandom(8*1024**2))
+            shutil.copy2(existing,write(source,'manual/runtime',''))
+            state.update(apiRun=folder.name,speed='single')
+            phase('initial')
+            actual=m.api_transfer
+            amounts=[]
+            def rooted(argv,*args,**kw):
+                self.assertEqual(argv[-2],peer+':/')
+                argv[-2]=peer+':'+str(source)+'/'
+                mode='--compare-dest=' if kw.get('scan') else '--copy-dest='
+                argv[argv.index(mode+'/')]=mode+str(target)
+                result=actual(argv,*args,**kw)
+                self.assertEqual(result.returncode,0,result.stderr)
+                if not kw.get('scan'):amounts.append(result.stdout['Total transferred file size'])
+                return result
+            with patch.object(m,'api_transfer',rooted):
+                m.sync(ssh,peer,stage,state['paths'],False)
+                self.assertEqual(keep.stat().st_ino,ino)
+                self.assertEqual(existing.read_bytes(),(stage/'manual/runtime').read_bytes())
+                self.assertFalse(existing.samefile(stage/'manual/runtime'))
+                phase('final')
+                write(source,'other/late','final')
+                m.sync(ssh,peer,stage,state['paths'],True)
+            self.assertEqual(amounts[-1],5)
+            self.assertLess(amounts[0],existing.stat().st_size+(source/'other/sparse').stat().st_size)
+            print('CLONE DELTA PASS / transferred bytes',amounts,flush=True)
+            self.assertEqual(keep.stat().st_ino,ino)
+            self.assertFalse((stage/'run/runtime').exists())
+            self.assertFalse((stage/'var/lib/routerforge-server/migration/old').exists())
+            self.assertEqual(m.clone_package_gaps(stage,target),[])
+            self.assertEqual(m.clone_overlay(stage,target),[])
+            self.assertFalse((target/'other/late').exists())
+            m.clone_apply(stage,target,job)
+            self.assertEqual((target/'other/late').read_text(),'final')
+            for name in ('etc/machine-id','etc/fstab','etc/netplan/50.yaml','root/.ssh/authorized_keys',
+                         'etc/ssh/sshd_config','etc/pam.d/sshd','boot/kernel','opt/routerforge-server/version'):
+                self.assertEqual((target/name).read_text(),'live')
+            for name in ('etc/apt/sources.list.d/disabled.sources','var/lib/docker/volumes/test/_data/blob',
+                         'etc/ssl/fifthace/key.pem','var/lib/dpkg/status','var/lib/systemd/linger/demo'):
+                self.assertEqual((source/name).read_bytes(),(target/name).read_bytes())
+            self.assertEqual((source/'etc/ufw/user.rules').read_bytes(),(stage/'etc/ufw/user.rules').read_bytes())
+            for name in ('etc/systemd/system/multi-user.target.wants/zapret.service',
+                         'home/demo/.config/systemd/user/default.target.wants/hermes.service'):
+                self.assertTrue((target/name).is_symlink())
+                self.assertEqual((target/name).read_bytes(),(source/name).read_bytes())
+            result=target/module.relative_to(source)
+            self.assertTrue(result.samefile(target/'other/hardlink'))
+            self.assertEqual((result.stat().st_uid,result.stat().st_gid),(12341,12342))
+            self.assertEqual(os.getxattr(result,'user.rfs'),b'xattr')
+            self.assertIn('user:12343:r--',m.call('getfacl','-n',str(result)))
+            self.assertLess((target/'other/sparse').stat().st_blocks*512,sparse.stat().st_size//2)
+            self.assertEqual(m.call(str(target/'unknown/app/venv/bin/python'),'-c','import local_app;print(local_app.value)').strip(),'391')
+            m.call('openssl','verify','-CAfile',str(target/'etc/ssl/fifthace/cert.pem'),str(target/'etc/ssl/fifthace/cert.pem'))
+            print('FULL ROOT PASS / token SSH / deferred delta / hardlinks ACL sparse xattrs / venv TLS',flush=True)
+        finally:
+            subprocess.run([*ssh,'-O','exit',peer])
+            m.api_revoke(grant['lease'])
+
     def test_expiry(self):
         grant,ssh,peer,_=self.grant(ttl=5)
         m.transport_probe(ssh,peer)

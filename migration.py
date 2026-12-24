@@ -1821,6 +1821,7 @@ def docker_ready(cmd):
 
 
 def stop_destination(s,src):
+    if s.get('fullRoot'):clone_user_services(ROOT/s['id'],False)
     if management_https():
         import https_api
         https_api.isolate(ROOT/s['id'])
@@ -1930,6 +1931,7 @@ def restore_source(s,src,remote,start=True):
     for unit in timers:
         attempt(unit,lambda:launch(unit))
 
+    if s.get('frozenUsers'):attempt('User services',lambda:thaw_users(remote,s))
     previous = {}
     for delay in ((2,5,10) if start else (0,)):
         time.sleep(delay)
@@ -2523,6 +2525,7 @@ def publish_workloads(s,src,enabled,job,phase,api):
         portable_apps(job,s['paths'],True)
     if not s.get('releasing') and api_read(job/'presentation.json').get('repairRequired'):
         s['defer']=True
+    if s.get('fullRoot'):clone_publish(job,s,src,dst)
     hold=s.get('defer',False) and not s.get('releasing')
     if management_https() and not (job/'nginx.before').exists():
         import https_api
@@ -2533,7 +2536,7 @@ def publish_workloads(s,src,enabled,job,phase,api):
         s['guarded']=target_units(sorted(set(enabled)|set(s['units'])))
         backup.atomic_json(ROOT/'current.json',s)
         activation_guards(s,enabled,True)
-    dispatch(s)
+    if not s.get('fullRoot'):dispatch(s)
     if not hold and management_https():
         import https_api
         https_api.release(job)
@@ -2799,12 +2802,19 @@ def request_sync(job,run,command):
 
 
 def sync(ssh,peer,stage,paths,final,repair=False):
+    try:
+        return managed_sync(ssh,peer,stage,paths,final,repair)
+    finally:
+        if paths==['/'] and stage.is_dir() and not stage.is_symlink():stage.chmod(0o700)
+
+
+def managed_sync(ssh,peer,stage,paths,final,repair=False):
     import backup
     job=stage.parent
     state=api_read(job.parent/'current.json')
     run=state.get('apiRun') if state.get('id')==job.name and '-F' in ssh else None
     if not run:return sync_pass(ssh,peer,stage,paths,final,repair)
-    actions=['pause','stop'] if state['phase']=='initial' else ['pause'] if final else []
+    actions=(['pause'] if state.get('fullRoot') else ['pause','stop']) if state['phase']=='initial' else ['pause'] if final else []
     with sync_lock(job):
         backup.atomic_json(job/'sync.json',dict(run=run,actions=actions))
     try:
@@ -3004,6 +3014,299 @@ def parallel_payloads(job,ssh,peer,stage,files,pending,mode):
     return True
 
 
+# Same-release transfer is rooted at /, never at the application inventory.
+# The list describes ownership boundaries, not applications to include.
+CLONE_RUNTIME = ('/dev','/proc','/sys','/run')
+CLONE_CONTROL = ('/etc/routerforge-server','/opt/routerforge-server','/var/lib/routerforge-server',
+                 '/usr/local/bin/rfs','/usr/local/bin/vps-manager','/etc/nginx/conf.d/routerforge-api.conf')
+CLONE_HOST = (
+    # Storage, boot chain, machine identity, provisioning and network.
+    '/boot','/etc/fstab','/etc/crypttab','/etc/default/grub','/etc/default/grub.d',
+    '/etc/machine-id','/var/lib/dbus/machine-id','/etc/hostname','/etc/hosts','/etc/cloud',
+    '/var/lib/cloud','/etc/netplan','/etc/network','/etc/systemd/network','/etc/NetworkManager',
+    '/var/lib/NetworkManager','/etc/resolv.conf','/var/lib/systemd/random-seed',
+    # Preserve the destination login path, including admin overrides.
+    '/etc/ssh','/etc/default/ssh','/etc/pam.d','/etc/security','/etc/sudoers','/etc/sudoers.d',
+    '/etc/nsswitch.conf','/etc/systemd/system/ssh.service.d','/etc/systemd/system/ssh.socket.d')
+
+
+def clone_platform(pair):
+    a,b=pair['source'],pair['destination']
+    return (a.get('compatible') and b.get('compatible') and a.get('os')==b.get('os')=='ubuntu'
+            and a.get('version')==b.get('version') and a.get('arch')==b.get('arch')=='x86_64')
+
+
+def clone_exclusions(remote):
+    # Inspect the actual mount tree on each pass. Do not use -x: /home,
+    # /srv and application volumes can be separate persistent filesystems.
+    temporary={'proc','sysfs','devpts','devtmpfs','tmpfs','ramfs','cgroup','cgroup2','securityfs',
+               'debugfs','tracefs','pstore','mqueue','bpf','configfs','hugetlbfs','fusectl','autofs',
+               'binfmt_misc','efivarfs','nsfs','rpc_pipefs'}
+    excluded=set(CLONE_RUNTIME+CLONE_CONTROL)
+    for line in remote('cat','/proc/self/mountinfo').splitlines():
+        left,right=line.split(' - ',1)
+        path=re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),left.split()[4])
+        kind=right.split()[0]
+        if path=='/':continue
+        if kind in temporary or (kind=='overlay' and path.endswith('/merged')) or (
+                kind=='squashfs' and path.startswith('/snap/')):
+            excluded.add(path)
+    return sorted(excluded)
+
+
+def clone_filters(excluded):
+    args=['--exclude='+re.sub(r'([\\*?\[])',r'\\\1',p) for p in excluded]
+    # Temporary guards and migration jobs are operation state, not boot policy.
+    args+=['--exclude=/etc/systemd/system/*.d/90-rfs-*.conf',
+           '--exclude=/etc/systemd/system/**/rfs-migration-*',
+           '--exclude=/etc/systemd/system/rfs-migration-*',
+           '--exclude=/var/lib/docker/overlay2/*/merged/***']
+    return args
+
+
+def begin_clone(job,state,src,dst,remote,phase):
+    import backup
+    require(remote('cat','/etc/machine-id')==state['machine'],'Source changed')
+    require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+    if not state.get('fullRoot'):
+        # Keep the original plans for diagnosis and never discard a legacy tree.
+        backup.atomic_json(job/'before-full.json',dict(state=state,source=src,target=dst))
+    state.update(fullRoot=True,paths=['/'],defer=state.get('defer',True),cloneBlocked=False)
+    src.pop('portable',None)
+    src.pop('logical',None)  # cold physical copy, including all SQL engines
+    active=app_units(remote('systemctl','list-units','--plain','--no-legend','--type=service,timer,socket',
+                            '--state=running,listening,waiting'))
+    state['plannedUnits']=sorted(set(workloads(state.get('plannedUnits',state['units'])))|
+                                 (set(active)-set(dst.get('apps',[]))))
+    state['units']=list(state['plannedUnits'])
+    backup.atomic_json(job/'source.json',src)
+    backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
+    view_update(job,prepared=False,accepted=False,reportReady=False,activationPending=False,fullRoot=True)
+    phase('initial')
+
+
+def clone_rsync(excluded):
+    return ['rsync','-aHAXS','--numeric-ids','--partial','--checksum','--delete-delay',
+            '--info=progress2',*clone_filters(excluded)]
+
+
+def clone_accounts(stage,target):
+    # Source IDs are immutable. Never map a different user onto a target login.
+    conflicts=[]
+    logins=set()
+    for name in ('passwd','group','shadow','gshadow'):
+        path=stage/'etc'/name
+        local=target/'etc'/name
+        require(path.resolve()==path and path.is_file() and path.stat().st_nlink==1,str(path))
+        entries={line.split(':')[0]:line.split(':') for line in path.read_text().splitlines()}
+        ids={row[2]:key for key,row in entries.items()} if name in ('passwd','group') else {}
+        for line in local.read_text().splitlines():
+            row=line.split(':')
+            key=row[0]
+            prev=entries.get(key)
+            if name=='passwd' and (key=='root' or row[-1].split('/')[-1] not in ('nologin','false')):
+                logins.add(key)
+            if name in ('passwd','group'):
+                if (prev and prev[2]!=row[2]) or (not prev and row[2] in ids):
+                    conflicts.append(name+' '+key+' ID '+row[2])
+                    continue
+                if prev and name=='group':
+                    row[3]=','.join(sorted(set(filter(None,(prev[3]+','+row[3]).split(',')))))
+            if not prev or name=='group' or key in logins:entries[key]=row
+        if not conflicts:
+            path.write_text(''.join(':'.join(row)+'\n' for row in entries.values()))
+    return conflicts
+
+
+def clone_overlay(stage,target):
+    require(stage.is_dir() and stage.resolve()==stage and stage!=target,'Invalid clone root')
+    paths=list(CLONE_HOST+CLONE_CONTROL)
+    for folder in ('root','home'):
+        home=stage/folder
+        if not home.is_dir() or home.is_symlink():continue
+        for parent in ([home] if folder=='root' else home.iterdir()):
+            if not parent.is_symlink() and (parent/'.ssh').is_dir():
+                paths.append('/'+str(parent.relative_to(stage))+'/.ssh')
+    for line in (target/'etc/passwd').read_text().splitlines():
+        home=line.split(':')[5]
+        if home.startswith('/') and '..' not in PurePosixPath(home).parts and exists(target/home[1:]/'.ssh'):
+            paths.append(home.rstrip('/')+'/.ssh')
+    # Never follow staged links into the running system.
+    selected=[]
+    for name in sorted(set(paths)):
+        if name=='/var/lib/routerforge-server':continue
+        rel=name[1:]
+        path=stage/rel
+        require(path.parent.resolve()==path.parent,'Unsafe clone parent '+name)
+        if exists(target/rel):selected.append(rel)
+        elif path.is_symlink() or path.is_file():path.unlink()
+        elif path.is_dir():
+            import shutil
+            shutil.rmtree(path)
+    call('rsync','-aHAXSR','--numeric-ids','--delete','--no-implied-dirs',*[str(target).rstrip('/')+'/./'+name for name in selected],str(stage)+'/')
+    return clone_accounts(stage,target)
+
+
+def clone_validate(stage):
+    for rel in ('usr/lib/os-release','var/lib/dpkg/status','usr/bin/dpkg','usr/sbin/sshd'):
+        path=stage/rel
+        require(path.resolve().is_relative_to(stage) and path.is_file() and path.stat().st_size,'Missing '+rel)
+    installed=call('dpkg-query','--admindir='+str(stage/'var/lib/dpkg'),'-W',
+                   '-f=${binary:Package}\t${db:Status-Abbrev}\t${Version}\n')
+    require(any(line.startswith('dpkg\tii ') for line in installed.splitlines()),'Incomplete dpkg database')
+    return {p:v for p,state,v in rows_tab(installed) if state.startswith('ii')}
+
+
+def rows_tab(text):
+    return (line.split('\t') for line in text.splitlines() if line.count('\t')==2)
+
+
+def clone_plan(stage,target,job):
+    # Build a NUL-delimited plan before touching the destination. Do not copy
+    # a directory recursively from this plan: every child must pass separately.
+    protect=CLONE_RUNTIME+CLONE_HOST+CLONE_CONTROL+('/etc/ufw','/usr/lib/modules',
+        '/var/lib/dpkg/lock','/var/lib/dpkg/lock-frontend','/etc/default/nginx')
+    protected_packages=set()
+    for file in (target/'var/lib/dpkg/info').glob('*.list'):
+        for name in file.read_text(errors='surrogateescape').splitlines():
+            if name.startswith(('/usr/bin/','/usr/sbin/','/usr/lib/','/usr/libexec/','/bin/','/sbin/','/lib/')):
+                protected_packages.add(name)
+    plan=job/'clone-plan'
+    with plan.open('wb') as out:
+        for folder,dirs,files in os.walk(stage):
+            base=Path(folder)
+            for entry in list(dirs)+files:
+                path=base/entry
+                rel=path.relative_to(stage)
+                name='/'+str(rel)
+                dest=target/rel
+                if (name in protect or infrastructure(name) or entry=='.ssh' or
+                        name in protected_packages and exists(dest) and not path.is_dir()):
+                    if entry in dirs:dirs.remove(entry)
+                    continue
+                require(dest.parent.resolve()==dest.parent,'Unsafe target parent: '+name)
+                if dest.is_symlink() and path.is_symlink() and os.readlink(dest)==os.readlink(path):continue
+                require(not exists(dest) or dest.is_symlink() or path.is_symlink() or
+                        path.is_dir()==dest.is_dir(),'Target type conflict: '+name)
+                if dest.is_dir() and not dest.is_symlink() and path.is_symlink():
+                    raise ValueError('Refusing to replace live directory '+name)
+                if path.is_socket():continue
+                out.write(os.fsencode(str(rel))+b'\0')
+    return plan
+
+
+def clone_apply(stage,target,job):
+    plan=clone_plan(stage,target,job)
+    call('rsync','-aHAXS','--numeric-ids','--checksum','--no-recursive','--dirs',
+         '--no-implied-dirs','--from0','--files-from='+str(plan),'--delay-updates',
+         '--backup','--backup-dir='+str(job/'clone-rollback'),str(stage)+'/',str(target)+'/')
+
+
+def clone_user_services(job,activate):
+    import backup,grp,pwd
+    journal=job/'active-users.json'
+    if not activate:
+        for user,units in api_read(journal).items():
+            uid=pwd.getpwnam(user).pw_uid
+            if Path('/run/user',str(uid),'bus').exists():
+                call('runuser','-u',user,'--','env','XDG_RUNTIME_DIR=/run/user/'+str(uid),
+                     'systemctl','--user','stop',*units)
+        journal.unlink(missing_ok=True)
+        return
+    active={}
+    folder=job/'stage/var/lib/systemd/linger'
+    if not folder.is_dir() or folder.resolve()!=folder:return
+    for marker in folder.iterdir():
+        user=marker.name
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9.-]*',user):continue
+        row=pwd.getpwnam(user)
+        home=Path(row.pw_dir)
+        require(home.is_absolute() and home.resolve()==home,'Invalid user home')
+        wants=job/'stage'/str(home)[1:]/'.config/systemd/user/default.target.wants'
+        if not wants.is_dir() or wants.resolve()!=wants:continue
+        units=workloads(sorted(p.name for p in wants.iterdir() if p.is_symlink() and UNIT.fullmatch(p.name)))
+        if not units:continue
+        active[user]=units
+        backup.atomic_json(journal,active)
+        account=dict(name=user,uid=row.pw_uid,gid=row.pw_gid,group=grp.getgrgid(row.pw_gid).gr_name,home=str(home))
+        backup.activate_user(dict(account=account,units=units),backup.deploy_command)
+
+
+def clone_users(remote,state,save):
+    # User managers own user services and timers; the root SSH session lives
+    # in a separate session scope. Do not unfreeze a pre-existing admin freeze.
+    listing=remote('systemctl','list-units','--plain','--no-legend','--state=running','user@*.service')
+    for row in listing.splitlines():
+        unit=row.split()[0]
+        if not re.fullmatch(r'user@\d+\.service',unit):continue
+        if remote('systemctl','show','--value','-p','FreezerState',unit).strip()!='running':continue
+        state.setdefault('frozenUsers',[]).append(unit)
+        save()
+        remote('systemctl','freeze',unit)
+
+
+def thaw_users(remote,state):
+    for unit in state.get('frozenUsers',[]):
+        require(re.fullmatch(r'user@\d+\.service',unit),'Invalid user manager')
+        if remote('systemctl','show','--value','-p','FreezerState',unit).strip()=='frozen':
+            remote('systemctl','thaw',unit)
+        unit_status(remote,unit)
+    state.pop('frozenUsers',None)
+
+
+def clone_package_gaps(stage,target):
+    # Replacing a running host's packages piecemeal is unsafe. Only add
+    # packages when the complete installed base agrees with the image.
+    source=clone_validate(stage)
+    local=clone_validate(target)
+    return [p+' '+v+' / '+source.get(p,'absent') for p,v in local.items() if source.get(p)!=v]
+
+
+def clone_config(stage,src,dst):
+    tracked=[]
+    issues=set()
+    mapping=address_map(src,dst)
+    for folder in ('etc','opt','srv','home','usr/local','root'):
+        base=stage/folder
+        if base.resolve()!=base or not base.is_dir():continue
+        for path in base.rglob('*'):
+            rel='/'+str(path.relative_to(stage))
+            if any(rel==p or rel.startswith(p+'/') for p in CLONE_HOST+CLONE_CONTROL):continue
+            if any(x in ('.ssh','.gnupg','site-packages','.git','node_modules') for x in path.parts):continue
+            if path.suffix not in ('.service','.socket','.conf','.cfg','.ini','.toml','.yaml','.yml','.env','.json') and path.name!='.env':continue
+            if adapt(path,src['route'],dst['route'],issues,mapping):tracked.append(rel[1:])
+    import backup
+    backup.atomic_json(stage.parent/'review-files.json',tracked)
+    backup.atomic_json(stage.parent/'review.json',[(str(Path(p).relative_to(stage)),n) for p,n in sorted(issues)])
+
+
+def clone_publish(job,s,src,dst):
+    import backup
+    stage=job/'stage'
+    require(stage.resolve()==stage and stage.is_dir(),'Unsafe clone root')
+    problems=clone_package_gaps(stage,Path('/'))
+    problems+=clone_overlay(stage,Path('/'))
+    if not s.get('releasing'):
+        clone_config(stage,src,dst)
+    backup.atomic_json(job/'clone-conflicts.json',problems)
+    application_report(job,clone=problems)
+    s['cloneBlocked']=bool(problems)
+    if problems:
+        require(not s.get('releasing'),'Clone activation requires repair: '+', '.join(problems[:8]))
+        s['defer']=True
+    if not s.get('releasing') and s.get('defer'):return
+    require(not problems,'Incompatible live package base')
+    require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+    call('sshd','-t')
+    # Preserve the running control plane. UFW is installed separately with
+    # the existing SSH-aware merge, never by a raw copy of live rules.
+    clone_apply(stage,Path('/'),job)
+    call('systemctl','daemon-reload')
+    call('sshd','-t')
+    require(not call('dpkg','--audit').strip(),'Incomplete package database')
+    require(not clone_package_gaps(stage,Path('/')),'Package versions changed during deployment')
+
+
 def sync_pass(ssh,peer,stage,paths,final,repair=False):
     # Rebuild the manifest for the cold pass so vanished files are not replayed.
     manifest = stage.parent/('repair-manifest' if repair else 'manifest')
@@ -3016,7 +3319,13 @@ def sync_pass(ssh,peer,stage,paths,final,repair=False):
     args.extend('--exclude='+p for p in EXCLUDE)
     args.extend(['--exclude=/usr/local/bin/rfs','--exclude=/usr/local/bin/vps-manager',
                  '--exclude=/etc/ssl/private/ssl-cert-snakeoil.key','--exclude=/home/*/.gnupg'])
-    if final:
+    if paths==['/']:
+        excluded=api_read(stage.parent/'clone-excludes.json')
+        require(isinstance(excluded,list) and set(CLONE_RUNTIME+CLONE_CONTROL)<=set(excluded),'Missing root mount exclusions')
+        args=[*clone_rsync(excluded),'--copy-dest=/','-e',shlex.join(ssh)]
+
+        if repair:args.remove('--delete-delay')
+    if final and '--checksum' not in args:
         args.append('--checksum')
     streaming='-F' in ssh and '/dev/null' in ssh
     args.extend(['--timeout=120','--stats','--outbuf=N' if streaming else '--outbuf=L'])
@@ -3029,16 +3338,23 @@ def sync_pass(ssh,peer,stage,paths,final,repair=False):
     if not final and repair!='missing':
         import shutil
         def estimate():
+            scan_args=list(args)
+            if paths==['/']:
+                # rsync 3.5.2 attempts gen_entry_copy_xattrs even in a dry
+                # run, when destination directories have not been created.
+                # Scan payloads only. Both real passes still use -aHAXS.
+                scan_args[scan_args.index('--copy-dest=/')]='--compare-dest=/'
+                scan_args.extend(['--no-xattrs','--no-acls'])
             if streaming:
                 extra=[]
                 if files is not None:
                     files.clear()
                     extra=['--out-format=RFS:%i:%l:%n']
-                result=api_transfer([*args,'--dry-run','--info=progress0,flist2',*extra,peer+':/',str(stage)+'/'],
+                result=api_transfer([*scan_args,'--dry-run','--info=progress0,flist2',*extra,peer+':/',str(stage)+'/'],
                                     job,None,scan=True,payloads=files)
                 result.check_returncode()
                 return result.stdout
-            return subprocess.check_output([*(x for x in args if x!='--human-readable'),'--dry-run','--info=progress0',
+            return subprocess.check_output([*(x for x in scan_args if x!='--human-readable'),'--dry-run','--info=progress0',
                 peer+':/',str(stage)+'/'],text=True,env={**os.environ,'LC_ALL':'C'})
         stats = retry(estimate,(10,12,30,35,255))
         if streaming:pending=stats.get('Total transferred file size')
@@ -3064,6 +3380,8 @@ def sync_pass(ssh,peer,stage,paths,final,repair=False):
                 else:pending=None
     def transfer():
         argv=[*args,peer+':/',str(stage)+'/']
+        if paths==['/'] and (job/'before-full.json').is_file() and not final:
+            argv[1:1]=['--backup','--backup-dir='+str(job/'prior-stage')]
         if streaming:
             result=api_transfer(argv,job,pending,reconcile=reconcile)
         else:
@@ -3234,7 +3552,8 @@ def api_actions(state):
     phase=state.get('phase')
     if phase in (None,'cancelled'):return ['check','prepare']
     if phase=='inventory':return ['check','resume','cancel']
-    if phase=='deferred':return ['activate','cancel']
+    if phase=='deferred':
+        return ['resume','cancel'] if state.get('cloneBlocked') else ['resume','activate','cancel']
     if phase=='done':return ['return','source','retry','cancel']
     if phase=='returned':return ['retry','cancel']
     if phase=='ready':return ['start','cancel']
@@ -3300,7 +3619,7 @@ def api_status():
         if not active:transfer.update(eta=None,speed=None,current=None,workers=0)
         if active and transfer['age']>=15 and transfer.get('mode') in ('waiting','transfer'):
             transfer.update(mode='idle',eta=None,speed=None,current=None)
-    if not active and phase=='initial' and task.get('streaming') and 'cancel' in actions:
+    if not active and phase=='initial' and task.get('streaming') and 'cancel' in actions and not state.get('fullRoot'):
         actions=['resume','stop']
     for key in ('originalError','rollbackError'):
         failure=view.get(key)
@@ -4118,7 +4437,8 @@ def main(lang,automatic=None,choice=None,api=None):
             for side,host in (('source',src),('destination',dst)):
                 version=platforms[side]['version']
                 host['release']=dict(ID='ubuntu',VERSION_ID=version,VERSION_CODENAME=backup.UBUNTU_RELEASES[version])
-            if '26.04' in (src['release']['VERSION_ID'],dst['release']['VERSION_ID']):
+            s['fullRoot']=bool(clone_platform(platforms))
+            if not s['fullRoot'] and '26.04' in (src['release']['VERSION_ID'],dst['release']['VERSION_ID']):
                 src['portable']=True
                 src['manual']=remote('apt-mark','showmanual').splitlines()
                 src['logical']=sql_catalog(src,remote)
@@ -4152,17 +4472,23 @@ def main(lang,automatic=None,choice=None,api=None):
                                                 if not re.search(r'://[^/\s]+@',line))
             backup.atomic_json(job/'source.json',src)
             backup.atomic_json(job/'target.json',dst)
-            paths = discover(src,dst,remote)
+            paths = ['/'] if s['fullRoot'] else discover(src,dst,remote)
             s.update(machine=src['machine'],units=src['apps'],paths=paths)
             print(tr('Службы источника:','Source units:'),*s['units'])
             print(tr('Путей:','Paths:'),len(paths))
             resume_timer(s['id'],True)
-            phase('initial')
+            if s['fullRoot']:begin_clone(job,s,src,dst,remote,phase)
+            else:phase('initial')
 
         if s['phase'] not in ('final','publish','start','recovering'):
             require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
         src,dst = [json.loads((job/(name+'.json')).read_text()) for name in ('source','target')]
         sanitize_operation(job,s,src,dst)
+        if s['phase']=='deferred' and api and api['op']=='resume':
+            require(clone_platform(platform_pair(remote,call)),'Full clone requires identical Ubuntu releases')
+            s['defer']=True
+            begin_clone(job,s,src,dst,remote,phase)
+        full=s.get('fullRoot',False)
         units = s['units']
         sql_units=[u for u in units if SQL_UNIT.fullmatch(u)] if src.get('logical') else []
         enabled = sorted(set(app_units(src['enabled']))-set(app_units(dst['enabled'])))
@@ -4252,7 +4578,7 @@ def main(lang,automatic=None,choice=None,api=None):
             return
         # Retry preparation independently of the payload manifest. Older
         # operations never staged disabled repositories or their keyrings.
-        if s['phase'] in ('initial','prepare') and not (s['phase']=='initial' and (job/'cancel-request').exists() and not (api and api['op']=='resume')):
+        if not full and s['phase'] in ('initial','prepare') and not (s['phase']=='initial' and (job/'cancel-request').exists() and not (api and api['op']=='resume')):
             prepare_apt(job,src,dst,remote)
         if s['phase']=='initial':
             # A request queued against a previous Worker must never delete
@@ -4265,10 +4591,19 @@ def main(lang,automatic=None,choice=None,api=None):
                     if exc.args[0]!='stop':raise
                     cancel=True
             if cancel:
+                if full and (job/'before-full.json').is_file():
+                    phase('deferred')
+                    raise TransferStopped('pause')
                 clear_initial(job)
                 phase('cancelled')
                 return
             phase('prepare')
+        if full and s['phase']=='prepare':
+            import shutil
+            clone_validate(stage)
+            if api:view_update(job,free=shutil.disk_usage(stage).free,prepared=True)
+            phase('ready')
+            if api:return
         if s['phase']=='prepare':
             # Keep newly installed services gated across maintainer scripts and reboots.
             for unit in target_units(set(units)-set(dst['apps'])-set(sql_units)):
@@ -4306,18 +4641,24 @@ def main(lang,automatic=None,choice=None,api=None):
             backup.atomic_json(job/'target.json',dst)
             def repair(paths):
                 sync(ssh,peer,stage,paths,False,repair=True)
-            s['paths'] = refresh_manifest(src,dst,remote,job,repair,backup.atomic_json)
-            if s['phase']=='retry' and s['paths']:
-                # Refresh changed files, not only missing descendants.
-                sync(ssh,peer,stage,s['paths'],False,repair='refresh')
-            if src.get('portable'):
-                pair=platform_pair(remote,call)
-                for side,host in (('source',src),('destination',dst)):
-                    backup.component_check(pair[side]['compatible'] and pair[side]['version']==host['release']['VERSION_ID'] and pair[side]['kernel'].strip()==host['kernel'].strip(),'CHANGED',side)
-                backup.component_check(sql_catalog(src,remote)==src['logical'],'CHANGED','SQL')
-                backup.component_check(not src['logical'] or not any((job/'logical').glob('*.json')),'SQL','retry')
-                portable_apps(job,s['paths'])
-            prepare_tools(job,src)
+            if full:
+                require(clone_platform(platform_pair(remote,call)),'Clone platform changed')
+                clone_validate(stage)
+                backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
+                if s['phase']=='retry':sync(ssh,peer,stage,['/'],False,repair='refresh')
+            else:
+                s['paths'] = refresh_manifest(src,dst,remote,job,repair,backup.atomic_json)
+                if s['phase']=='retry' and s['paths']:
+                    # Refresh changed files, not only missing descendants.
+                    sync(ssh,peer,stage,s['paths'],False,repair='refresh')
+                if src.get('portable'):
+                    pair=platform_pair(remote,call)
+                    for side,host in (('source',src),('destination',dst)):
+                        backup.component_check(pair[side]['compatible'] and pair[side]['version']==host['release']['VERSION_ID'] and pair[side]['kernel'].strip()==host['kernel'].strip(),'CHANGED',side)
+                    backup.component_check(sql_catalog(src,remote)==src['logical'],'CHANGED','SQL')
+                    backup.component_check(not src['logical'] or not any((job/'logical').glob('*.json')),'SQL','retry')
+                    portable_apps(job,s['paths'])
+                prepare_tools(job,src)
             verify_firewall_stage(job,src,dst)
             backup.atomic_json(state,s)
             (job/'manifest').write_text(''.join(p[1:]+'\n' for p in s['paths']))
@@ -4331,8 +4672,9 @@ def main(lang,automatic=None,choice=None,api=None):
                                for folder in ('etc/systemd/system','usr/lib/systemd/system')):
                         missing_units.append(unit)
             application_report(job,units=missing_units)
-            check_bindings(src,dst,remote,job,s['paths'])
-            resources(stage,s['paths'])
+            if not full:
+                check_bindings(src,dst,remote,job,s['paths'])
+                resources(stage,s['paths'])
             if dst.get('ssh_ports'):
                 call('sshd','-t')
                 require(call('sh','-c',"sshd -T | sed -n 's/^port //p'")==dst['ssh_ports'],'SSH ports changed')
@@ -4366,6 +4708,8 @@ def main(lang,automatic=None,choice=None,api=None):
                     stop_containers(remote)
                 s['affected']=[u for u in units if u not in sql_units]
                 backup.atomic_json(state,s)
+                if full:
+                    clone_users(remote,s,lambda:backup.atomic_json(state,s))
                 control(remote,s['affected'],True,s['id'])
                 if src.get('logical'):sql_snapshot(job,src,ssh,peer,False)
                 if api:
@@ -4376,6 +4720,7 @@ def main(lang,automatic=None,choice=None,api=None):
                     import https_api
                     https_api.isolate(job)
                 control(call,target_units(loaded),True,s['id'])
+                if full:backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
                 sync(ssh,peer,stage,s['paths'],True)
                 # Durable boundary: never re-run the cold copy against a live source.
                 phase('resume-source')
@@ -4413,6 +4758,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 else:
                     s.pop('cache_before_start',None)
                 start_applications(job,src,[u for u in units if u not in schedules])
+                if full:clone_user_services(job,True)
                 if 'runtime' in src:
                     restore_hooks(job,src['runtime']['firewall'])
                 if src['docker'] or 'docker.service' in units:
