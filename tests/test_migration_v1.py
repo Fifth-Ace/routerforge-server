@@ -958,7 +958,7 @@ class Planner(unittest.TestCase):
             m.recover_source(state,{},self.fail,phases.append)
             self.assertNotIn('releasing',state)
         stop.assert_called_once()
-        restore.assert_not_called()
+        restore.assert_called_once_with(state,{},self.fail,start=False)
         self.assertEqual(phases,['recovering','retry'])
         self.assertTrue(state['source_live'])
 
@@ -1078,9 +1078,10 @@ class Planner(unittest.TestCase):
             # A destination failure after resuming publish must not bounce the source.
             atomic(state,dict(data,phase='start'))
             with patch.object(m,'check_runtime',side_effect=ValueError('target failed')), \
-                 patch.object(m,'restore_source',side_effect=AssertionError('source restarted')), \
+                 patch.object(m,'restore_source',wraps=m.restore_source) as verify, \
                  self.assertRaisesRegex(ValueError,'target failed'):
                 m.main('en',automatic=job.name)
+            self.assertEqual(verify.call_args.kwargs,dict(start=False))
             self.assertEqual(active,dict(src=True,dst=False))
             self.assertEqual(json.loads(state.read_text())['phase'],'retry')
             active['dst']=True

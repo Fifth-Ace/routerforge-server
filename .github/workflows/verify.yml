@@ -23,7 +23,7 @@ jobs:
           python3 -B tests/test_migration.py -v
           sudo /usr/bin/python3 -B tests/test_migration_v1.py -v
       - name: Restricted token SSH and rsync with UFW, AntiScan and nftables
-        run: sudo /usr/bin/python3 -B tests/test_migration_firewall.py -v
+        run: sudo env RFS_TEST_CONTROL_PLANE=1 /usr/bin/python3 -B tests/test_migration_firewall.py -v
       - name: Native management API round trip
         run: sudo env RFS_REQUIRE_SYSTEMD=1 /usr/bin/python3 -B tests/test_management.py -v
       - name: Shared storage / dependency contract

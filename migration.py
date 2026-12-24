@@ -395,9 +395,11 @@ def package_plan(src,dst,protected):
 # Names allocated by api_grant, api_issue, api_queue, resume_timer and the
 # detached backup worker. Do not blanket-match rfs-* application units.
 INTERNAL_UNIT=re.compile(r'(?<![\w.@:-])(?:rfs-(?:(?:source|expire|mig|migration)-[\w.@:-]+|backup-[0-9a-f]{32})'
+                         r'|ssh(?:d)?(?:@[\w.:-]*)?|routerforge-(?:monitor|https-renew|management(?:-stream|-native)?(?:@[\w.:-]*)?)'
                          r'|routerforge-(?:software|package)-update-[0-9a-f]{32})\.(?:service|socket|timer)\b')
 INTERNAL_PATH=re.compile(r'^(?:/?run/(?:routerforge-migration|rfs-source-[\w-]+)(?:/|$)|'
-                         r'/?var/lib/routerforge-server/migration(?:/|$))')
+                         r'/?(?:etc|run)/systemd/system/[^/]+[.]d/90-rfs-[0-9a-f]{32}[.]conf$|'
+                         r'/?(?:var/lib|opt|etc)/routerforge-server(?:/|$)|/?etc/nginx/conf.d/routerforge-api[.]conf$)')
 
 
 def infrastructure(value):
@@ -410,6 +412,31 @@ def workloads(items):
 
 def transport_endpoint(owners):
     return bool(owners) and all(x in ('sshd','sshd-session') or infrastructure(x) for x in owners)
+
+
+def management_https():
+    import https_api
+    settings=https_api.read_state()
+    return settings if settings and settings['enabled'] else None
+
+
+def target_units(items):
+    return [u for u in workloads(items) if u!='nginx.service' or not management_https()]
+
+
+def reconcile_fences(state,https=False):
+    ident=state['id']
+    require(re.fullmatch('[a-f0-9]{32}',ident),'Invalid migration ID')
+    changed=False
+    for root in (UNIT_DIR,Path('/run/systemd/system')):
+        for path in root.glob('*.d/90-rfs-'+ident+'.conf'):
+            unit=path.parent.name[:-2]
+            if not (infrastructure(unit) or https and unit=='nginx.service'):continue
+            if path.is_symlink() or path.parent.resolve()!=path.parent or not path.is_file():continue
+            if path.read_text().strip()!='[Unit]\nConditionPathExists=/run/rfs-'+ident:continue
+            path.unlink(missing_ok=True)
+            changed=True
+    if changed:call('systemctl','daemon-reload')
 
 
 def clean_host(host):
@@ -430,6 +457,7 @@ def clean_host(host):
 
 def sanitize_operation(job,state,src,dst):
     import backup
+    reconcile_fences(state,bool(management_https()))
     for key in ('units','enabled','guarded','paths','affected','plannedUnits'):
         if key in state:state[key]=workloads(state[key])
     for name,host in [('source',src),('target',dst)]:
@@ -1360,7 +1388,10 @@ def dependency_inputs(remote,units):
     refs = re.findall(r'(?<![\w.])/(?:etc|opt|srv|usr/local|root|var/lib|var/www|usr/lib/systemd/system)/[\w+./@-]+',definitions)
     for name in required:
         optional.pop(name,None)
-    return list(dict.fromkeys(mounts)),refs,required,optional
+    for table in (required,optional):
+        for path in list(table):
+            if infrastructure(path):del table[path]
+    return workloads(dict.fromkeys(mounts)),workloads(refs),required,optional
 
 
 # One remote interpreter per batch. Only metadata crosses SSH, never file contents.
@@ -1790,7 +1821,10 @@ def docker_ready(cmd):
 
 
 def stop_destination(s,src):
-    units = workloads(sorted(set(s['units'])|set(s.get('enabled',[]))))
+    if management_https():
+        import https_api
+        https_api.isolate(ROOT/s['id'])
+    units = target_units(sorted(set(s['units'])|set(s.get('enabled',[]))))
     loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
     # Stop activation sources first so that the shutdown cannot enqueue new writers.
     triggers = [u for u in loaded if u.endswith(('.timer','.socket')) and u!='docker.socket']
@@ -1799,7 +1833,7 @@ def stop_destination(s,src):
         for trigger in triggers:
             for service in call('systemctl','show','--value','-p','Triggers',trigger).split():
                 if (service.endswith('.service') and UNIT.fullmatch(service) and
-                        not SYSTEM.match(service) and not infrastructure(service) and service not in units):
+                        not SYSTEM.match(service) and target_units([service]) and service not in units):
                     call('systemctl','stop',service)
                     units.append(service)
     docker = src.get('docker') or 'docker.service' in loaded
@@ -1860,8 +1894,9 @@ def source_checks(src,remote):
 
 def restore_source(s,src,remote,start=True):
     require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
-    units = workloads(s.get('affected',s['units']) if start else s['units'])
-    remove_guards(remote,s['id'],start)
+    units = workloads(s['units'])
+    affected=set(workloads(s.get('affected',units)))
+    remove_guards(remote,s['id'],start or s.get('phase')=='recovering')
     failures = {}
     def attempt(label,action):
         try:
@@ -1872,8 +1907,9 @@ def restore_source(s,src,remote,start=True):
             print('FAIL',label,detail,flush=True)
     def launch(unit):
         require(UNIT.fullmatch(unit) and not SYSTEM.match(unit),unit)
-        if start:
-            remote('systemctl','start',unit)
+        if start and unit in affected:
+            status=remote('systemctl','show','--value','-p','ActiveState',unit).strip()
+            if status!='active':remote('systemctl','start',unit)
 
     timers = [u for u in units if u.endswith('.timer')]
     groups = startup_groups([u for u in units if u not in timers])
@@ -1930,8 +1966,7 @@ def recover_source(s,src,remote,phase):
             firewall_restore(ROOT/s['id'])
         except (OSError,ValueError,subprocess.CalledProcessError) as error:
             print('Target firewall rollback incomplete:',type(error).__name__,flush=True)
-    if not s.get('source_live'):
-        restore_source(s,src,remote)
+    restore_source(s,src,remote,start=not s.get('source_live'))
     s.update(fenced=False,docker_frozen=False,sourceStopped=False,quiescing=False,source_recovered=True,source_live=True)
     phase('retry')
     print('Source restored. Target fenced. Staging retained. Target packages and system changes remain.')
@@ -2024,6 +2059,8 @@ def copy_tree(src,dst,mapping=(),exact=False):
         if exact:
             args.extend(['--delete','--checksum'])
         args.extend(['--exclude=.ssh','--exclude=90-rfs-*.conf'])
+        if dst==Path('/etc/nginx'):
+            args.append('--exclude=/conf.d/routerforge-api.conf')
         if dst==Path('/usr/local/bin'):
             args.extend(['--exclude=rfs','--exclude=vps-manager','--exclude=/python','--exclude=/python3'])
     call(*args,'--',str(src)+('/' if directory else ''),str(dst)+('/' if directory else ''))
@@ -2440,6 +2477,8 @@ def undo_packages(job,dst):
     present={native_package(row[3:]) for row in installed if row.startswith('ii ')}
     remove=sorted({native_package(n) for n in json.loads(added.read_text())} & present - original)
     remove=[n for n in remove if not backup.protected_package(n)]
+    if management_https():
+        remove=[n for n in remove if not n.startswith(('nginx','libnginx-'))]
     if remove:
         preview = call('apt-get','-s','remove',*remove)
         for line in preview.splitlines():
@@ -2454,14 +2493,16 @@ USER_TRIGGERS=('.config/systemd/user','.local/share/systemd/user','.config/autos
 
 
 def delayed_path(name):
-    return name.startswith(('/etc/cron','/var/spool/cron/','/var/lib/systemd/linger/')) or any(
+    if re.match(r'^/(?:etc|usr/lib)/systemd/system/nginx[.]service(?:[.]d(?:/|$)|$)',name):return True
+    if name.startswith(('/etc/letsencrypt','/etc/ssl/private','/root/cert','/root/.acme.sh')):return True
+    return name=='/etc/nginx' or name.startswith(('/etc/nginx/','/etc/cron','/var/spool/cron/','/var/lib/systemd/linger/')) or any(
         name.endswith('/'+d) or '/'+d+'/' in name for d in USER_TRIGGERS)
 
 
 def activation_guards(state,enabled,install):
     # Persistent, scoped conditions survive a reboot and are removed only
     # by explicit activation or rollback. Existing unrelated units stay live.
-    for unit in workloads(sorted(set(state['units'])|set(enabled))):
+    for unit in target_units(sorted(set(state['units'])|set(enabled))):
         require(UNIT.fullmatch(unit) and not SYSTEM.match(unit),'Invalid activation unit')
         folder=UNIT_DIR/(unit+'.d')
         require(folder.resolve()==folder,'Invalid unit directory')
@@ -2483,13 +2524,19 @@ def publish_workloads(s,src,enabled,job,phase,api):
     if not s.get('releasing') and api_read(job/'presentation.json').get('repairRequired'):
         s['defer']=True
     hold=s.get('defer',False) and not s.get('releasing')
+    if management_https() and not (job/'nginx.before').exists():
+        import https_api
+        https_api.isolate(job)
     if hold:
         if 'docker_store' in src:
             enabled=sorted(set(enabled)|{'docker.service','docker.socket','containerd.service'})
-        s['guarded']=sorted(set(enabled)|set(s['units']))
+        s['guarded']=target_units(sorted(set(enabled)|set(s['units'])))
         backup.atomic_json(ROOT/'current.json',s)
         activation_guards(s,enabled,True)
     dispatch(s)
+    if not hold and management_https():
+        import https_api
+        https_api.release(job)
     s['published']=True
     s.setdefault('enabled',[])
     if hold:
@@ -2541,7 +2588,7 @@ def worker(ident,operation):
             backup.atomic_json(account_file,{k:call('getent',k) for k in ('passwd','group')})
         mapping = identities(src)
     if not prepare:
-        for unit in s['units']:
+        for unit in target_units(s['units']):
             state = call('systemctl','show','-p','ActiveState','--value',unit).strip()
             require(state in ('inactive','failed'),unit+' still running')
     issues = set()
@@ -2564,6 +2611,7 @@ def worker(ident,operation):
                             copy_tree(source,Path(name)/trigger,mapping)
                     continue
             elif delayed_path(name):continue
+        if name=='/etc/nginx/conf.d/routerforge-api.conf':continue
         if name in FIREWALL_FILES or name in src.get('awg_tools',[]):
             continue
         if name.startswith(('/etc/apt/','/usr/share/keyrings/','/usr/src/'))!=prepare:
@@ -2685,6 +2733,11 @@ def successful_oneshot(cmd,unit):
 
 def control(cmd,units,stop,ident):
     units=workloads(units)
+    if stop and 'nginx.service' in units:
+        if cmd is call:
+            units=target_units(units)
+        elif cmd('sh','-c','if test -s /etc/routerforge-server/https/settings.json && test -s /etc/nginx/conf.d/routerforge-api.conf; then echo managed; fi').strip()=='managed':
+            units.remove('nginx.service')
     if not units:
         return
     for unit in units:
@@ -3272,6 +3325,7 @@ def api_status():
 
 def api_issue():
     import backup
+    backup.private_dir(API_RUN)
     ident=uuid.uuid4().hex
     folder=backup.private_dir(API_RUN/ident)
     try:
@@ -3938,6 +3992,7 @@ def main(lang,automatic=None,choice=None,api=None):
         if api:
             require(s.get('id')==api['id'] and api['op'] in api_actions(s) and API_ACTIONS[api['op']]==choice,'MIGRATION_STALE')
         if automatic and s.get('api_mode'):
+            if s.get('id')==automatic:reconcile_fences(s,bool(management_https()))
             resume_timer(automatic,False)
             return
         if automatic:
@@ -4188,6 +4243,9 @@ def main(lang,automatic=None,choice=None,api=None):
             call('systemctl','daemon-reload')
             if original and (s.get('fenced') or s.get('source_recovered')):
                 call('systemctl','start',*original)
+            if management_https():
+                import https_api
+                https_api.release(job,rollback=True)
             phase('cancelled')
             print(tr('Очистка завершена. На целевом сервере могли сохраниться изменения пакетов, ядра и системы.',
                      'Cleanup finished. Target package, kernel and system changes may remain.'))
@@ -4213,7 +4271,7 @@ def main(lang,automatic=None,choice=None,api=None):
             phase('prepare')
         if s['phase']=='prepare':
             # Keep newly installed services gated across maintainer scripts and reboots.
-            for unit in set(units)-set(dst['apps'])-set(sql_units):
+            for unit in target_units(set(units)-set(dst['apps'])-set(sql_units)):
                 guard = UNIT_DIR/(unit+'.d')/('90-rfs-'+s['id']+'.conf')
                 guard.parent.mkdir(mode=0o755,exist_ok=True)
                 guard.write_text('[Unit]\nConditionPathExists=/run/rfs-'+s['id']+'\n')
@@ -4314,7 +4372,10 @@ def main(lang,automatic=None,choice=None,api=None):
                     s['sourceStopped']=True
                     backup.atomic_json(state,s)
                 loaded = [u for u in units if call('systemctl','show','-p','LoadState','--value',u).strip()=='loaded']
-                control(call,loaded,True,s['id'])
+                if management_https():
+                    import https_api
+                    https_api.isolate(job)
+                control(call,target_units(loaded),True,s['id'])
                 sync(ssh,peer,stage,s['paths'],True)
                 # Durable boundary: never re-run the cold copy against a live source.
                 phase('resume-source')
@@ -4361,6 +4422,9 @@ def main(lang,automatic=None,choice=None,api=None):
                 verify_store(src)
                 network(job,src,dst)
                 check_runtime(job,src,dst,units)
+                if management_https():
+                    import https_api
+                    https_api.local_health(management_https())
                 if 'docker_store' in src:
                     reconcile_docker(call,src,job,False)
                 ensure_access(remote,dst)

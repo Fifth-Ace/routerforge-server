@@ -76,6 +76,109 @@ class RestrictedTransport(unittest.TestCase):
         self.assertEqual(self.original,self.inside('nft','list','table','inet','fixture'))
         self.assertTrue(m.api_revoke(grant['lease'])['revoked'])
 
+    def https_recovery(self,stack,root,job,stale,run_worker):
+        import backup,https_api as h,management,monitor
+        import http.client,json,secrets,socketserver,ssl,threading
+        from unittest.mock import patch
+        ident=job.name
+        token=secrets.token_urlsafe(32)
+        digest=management.digest_token(token)
+        class RPC(socketserver.StreamRequestHandler):
+            def handle(self):
+                management.broker(self.rfile,self.wfile,digest,
+                    lambda req:dict(ok=True,result=m.api_rpc(req)))
+        sock=str(self.root/'broker.sock')
+        broker=socketserver.UnixStreamServer(sock,RPC)
+        backend=monitor.Server(('127.0.0.1',18765),digest,limit=1200)
+        for server in (broker,backend):
+            threading.Thread(target=server.serve_forever,daemon=True).start()
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+        forward=management.forward
+        stack.enter_context(patch.object(management,'forward',lambda t,r:forward(t,r,sock)))
+        host='control.example.test'
+        key=self.root/'key.pem'
+        cert=self.root/'cert.pem'
+        m.call('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
+               '-subj','/CN='+host,'-addext','subjectAltName=DNS:'+host+',IP:127.0.0.1',
+               '-keyout',str(key),'-out',str(cert))
+        stack.enter_context(patch.dict(os.environ,SSL_CERT_FILE=str(cert)))
+        tls=ssl.create_default_context(cafile=str(cert))
+        settings=dict(host=host,port=18443,cert=str(cert),key=str(key),enabled=True,automatic=False)
+        self.assertFalse(h.CONFIG.exists())
+        self.assertFalse((h.STATE/'settings.json').exists())
+        before=h.MAIN.read_bytes()
+        active=subprocess.run(['systemctl','is-active','--quiet','nginx']).returncode==0
+        def guard(unit,owner=ident):
+            f=(m.UNIT_DIR if unit.endswith('.timer') else Path('/run/systemd/system'))/(unit+'.d')/('90-rfs-'+owner+'.conf')
+            f.parent.mkdir(exist_ok=True)
+            self.assertFalse(f.exists())
+            stack.callback(f.unlink,missing_ok=True)
+            f.write_text('[Unit]\nConditionPathExists=/run/rfs-'+owner+'\n')
+            return f
+        def cleanup():
+            h.CONFIG.unlink(missing_ok=True)
+            (h.STATE/'settings.json').unlink(missing_ok=True)
+            h.atomic(h.MAIN,before,0o644)
+            m.call('systemctl','daemon-reload')
+            m.call('systemctl','restart' if active else 'stop','nginx')
+        stack.callback(cleanup)
+        h.STATE.mkdir(mode=0o700,parents=True,exist_ok=True)
+        backup.atomic_json(h.STATE/'settings.json',settings)
+        h.write_config(h.render(settings).encode())
+        m.call('systemctl','stop','nginx')
+        old=guard(stale)
+        web=guard('nginx.service')
+        other=guard(stale,uuid.uuid4().hex)
+        timer=guard('hermes-fixture.timer')
+        m.call('systemctl','daemon-reload')
+        self.assertTrue(h.reconcile_migration(settings))
+        self.assertFalse(old.exists() or web.exists())
+        self.assertTrue(other.exists() and timer.exists())
+        # A previous worker left the management process running but fenced.
+        old=guard(stale)
+        web=guard('nginx.service')
+        m.call('systemctl','daemon-reload')
+        pid=m.call('systemctl','show','-p','MainPID','--value','nginx')
+        def post(op,**params):
+            conn=http.client.HTTPSConnection('127.0.0.1',18443,context=tls,timeout=15)
+            try:
+                conn.request('POST',management.PATH,json.dumps(dict(action='migration-'+op,**params)),
+                    {'Authorization':'Bearer '+token,'Content-Type':'application/json','Host':host})
+                reply=conn.getresponse()
+                data=json.loads(reply.read())
+                self.assertEqual(reply.status,200,data)
+                return data['result']
+            finally:conn.close()
+        self.assertEqual(post('status')['id'],ident)
+        stop=threading.Event()
+        errors=[]
+        samples=[]
+        def poll():
+            while not stop.wait(.35):
+                try:samples.append(post('status')['phase'])
+                except Exception as exc:errors.append(str(exc))
+        thread=threading.Thread(target=poll)
+        thread.start()
+        try:
+            grant,ssh,peer,folder=self.grant()
+            (folder/'identity').rename(folder/'key')
+            try:
+                task=post('resume',id=ident,ticket=folder.name,source='fixture',host=self.host,
+                          port=grant['port'],lease=grant['lease'],hostKey=grant['hostKey'],defer=True)
+                run_worker(task['run'],'rfs-source-'+grant['lease']+'.service')
+            finally:self.clean(grant)
+        finally:
+            stop.set()
+            thread.join()
+        self.assertFalse(errors,errors[:3])
+        self.assertTrue(samples)
+        self.assertEqual(post('status')['phase'],'deferred')
+        self.assertFalse(web.exists() or old.exists())
+        self.assertTrue(timer.exists() and other.exists())
+        self.assertEqual(pid,m.call('systemctl','show','-p','MainPID','--value','nginx'))
+        print('CONTROL PLANE PASS / HTTPS polls',len(samples),sorted(set(samples)),flush=True)
+
     def test_ready_undo_resume_token(self):
         import backup,contextlib
         from unittest.mock import patch
@@ -118,7 +221,11 @@ class RestrictedTransport(unittest.TestCase):
         lib=m.call('dpkg-query','-W',r'-f=${binary:Package}','libpopt0').strip()
         backup.atomic_json(job/'apt-added.json',[lib])
         original=m.call
+        queued=[]
         def local(*args):
+            if args[0]=='systemd-run' and '--api-run' in args:
+                queued.append(args[-1])
+                return ''
             if args[0]=='systemctl' and name in args:return 'inactive' if 'ActiveState' in args else 'not-found'
             return original(*args)
         leases=[]
@@ -204,7 +311,20 @@ class RestrictedTransport(unittest.TestCase):
             (job/'manifest').write_text(path[1:]+'\n'+path_old[1:]+'\n')
             backup.atomic_json(job/'application-repairs.json',dict(units=[stale],python=['Python / editable'],packages=['Zapret']))
             (payload/'changed').write_text('cold')
-            run('retry')
+            if os.environ.get('RFS_TEST_CONTROL_PLANE'):
+                # Replay the legacy stop error after the cold pass failed.
+                failure=subprocess.run(['systemctl','stop',stale],capture_output=True)
+                self.assertEqual(failure.returncode,5)
+                state.update(phase='recovering',source_live=False,fenced=True)
+                for field in ('units','plannedUnits','affected'):
+                    state.setdefault(field,[]).extend(['nginx.service',stale,'routerforge-monitor.service'])
+                backup.atomic_json(root/'current.json',state)
+                def execute(run_id,listener):
+                    self.assertEqual(queued,[run_id])
+                    leases.append(listener)
+                    m.api_run(run_id)
+                self.https_recovery(stack,root,job,stale,execute)
+            else:run('retry')
             expect('deferred')
             self.assertEqual((target/'changed').read_text(),'cold')
             self.assertTrue(m.api_read(root/'current.json')['source_live'])

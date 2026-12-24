@@ -138,11 +138,64 @@ def write_config(data):
     else: CONFIG.unlink(missing_ok=True)
 
 
+MAIN = Path('/etc/nginx/nginx.conf')
+
+
+def isolate(job):
+    """Use only the local management vhost while application activation is fenced."""
+    settings=read_state()
+    require(settings and settings['enabled'] and job.is_dir(),'HTTPS_MIGRATION_STATE')
+    require(MAIN.resolve()==MAIN and MAIN.is_file(),'HTTPS_NGINX_MAIN')
+    original=job/'nginx.before'
+    old=MAIN.read_bytes()
+    if not original.exists():atomic(original,old)
+    previous=config_snapshot()
+    write_config(render(settings).encode())
+    data=(MARKER+'events {}\nhttp { include '+str(CONFIG)+'; }\n').encode()
+    if old!=data:atomic(MAIN,data,0o644)
+    try:
+        nginx_reload()
+    except Exception:
+        atomic(MAIN,old,0o644)
+        write_config(previous)
+        raise
+
+
+def release(job,rollback=False):
+    saved=job/'nginx.before'
+    if not saved.exists():return
+    old=MAIN.read_bytes()
+    if rollback or old.startswith(MARKER.encode()):
+        atomic(MAIN,saved.read_bytes(),0o644)
+    try:
+        write_config(render(read_state()).encode())
+        nginx_reload()
+        local_health(read_state())
+    except Exception:
+        isolate(job)
+        raise
+    if rollback:saved.unlink()
+
+
+def reconcile_migration(settings):
+    import migration
+    state=migration.api_read(migration.ROOT/'current.json')
+    if not state or not settings['enabled']:return False
+    migration.reconcile_fences(state,True)
+    if state['phase'] not in ('final','resume-source','publish','recovering','retry','returned',
+                              'returning','deferred','undo','restart-source'):return False
+    isolate(migration.ROOT/state['id'])
+    local_health(settings)
+    return True
+
+
 def nginx_reload():
     result = run('nginx','-t',capture=True).stdout
     require('conflicting server name' not in result, 'HTTPS_HOST_CONFLICT: nginx already serves this name/port')
-    run('systemctl','enable','--now','nginx')
-    run('systemctl','reload','nginx')
+    run('systemctl','enable','nginx')
+    active=subprocess.run(['systemctl','is-active','--quiet','nginx']).returncode==0
+    run('systemctl','reload' if active else 'start','nginx')
+    run('systemctl','is-active','--quiet','nginx')
 
 
 def local_health(s):
@@ -451,7 +504,9 @@ def main():
         if a.action=='disable':
             if not old: print('HTTPS API: OFF');return
             configure(dict(old,enabled=False));return
-        if a.action=='reconcile': configure(old);return
+        if a.action=='reconcile':
+            if not reconcile_migration(old):configure(old)
+            return
         if a.action=='enable' and old:
             print('HTTPS: https://'+old['host']+':'+str(old['port']))
             configure(dict(old,enabled=True),obtain=old['automatic']);return
