@@ -137,3 +137,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash tests/clone_system.sh
+
+  activation-ufw:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ipset ufw openssh-server rsync iproute2
+          sudo env RFS_TEST_UFW=disposable /usr/bin/python3 -B tests/activation_ufw.py

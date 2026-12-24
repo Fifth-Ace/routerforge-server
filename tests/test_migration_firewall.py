@@ -906,6 +906,17 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
             self.assertLess((target/'other/sparse').stat().st_blocks*512,sparse.stat().st_size//2)
             self.assertEqual(m.call(str(target/'unknown/app/venv/bin/python'),'-c','import local_app;print(local_app.value)').strip(),'391')
             m.call('openssl','verify','-CAfile',str(target/'etc/ssl/fifthace/cert.pem'),str(target/'etc/ssl/fifthace/cert.pem'))
+            saved=dict(resumed,phase='retry',source_live=True,fenced=False)
+            m.view_update(job,originalError=dict(phase='start',op='activate',command='ufw',rc=1))
+            self.assertTrue(m.activation_retry(job,saved))
+            self.assertFalse(m.activation_retry(job,dict(saved,published=False)))
+            inode=(target/'other/hardlink').stat().st_ino
+            (stage/'other/late').write_text('delta after failed activation')
+            with patch.object(m,'clone_packages',side_effect=AssertionError),patch.object(m,'clone_apply',side_effect=AssertionError):
+                m.refresh_activation(job,saved,common,common,target)
+            self.assertEqual((target/'other/late').read_text(),'delta after failed activation')
+            self.assertEqual((target/'other/hardlink').stat().st_ino,inode)
+            print('START RETRY PASS / saved clone / delta only',flush=True)
             print('FULL ROOT PASS / token SSH / deferred delta / hardlinks ACL sparse xattrs / venv TLS',flush=True)
         finally:
             subprocess.run([*ssh,'-O','exit',peer])

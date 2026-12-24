@@ -1052,6 +1052,10 @@ def restore_hooks(job,expected,cmd=None):
 
 
 def firewall_restore(job):
+    path=UNIT_DIR/'ufw.service.d'/('90-rfs-ipset-'+job.name+'.conf')
+    if path.is_file():
+        path.unlink()
+        call('systemctl','daemon-reload')
     marker = job/'ufw-previous.json'
     hooks = job/'hooks.json'
     if hooks.exists():
@@ -1073,6 +1077,40 @@ def firewall_restore(job):
     if previous['state']=='masked':
         call('systemctl','mask','ufw.service')
     marker.unlink()
+
+
+def restore_antiscan(job,units,ufw):
+    # A successful oneshot may already be inactive in the source snapshot.
+    # The transferred rules, not ActiveState, declare the set dependency.
+    rules=job/'stage/etc/ufw'
+    sets=set()
+    if ufw:
+        for path in rules.glob('*.rules'):
+            for line in path.read_text().splitlines():
+                sets.update(re.findall(r'--match-set\s+([^\s]+)',line.partition('#')[0]))
+    config=Path('/etc/ipset.conf')
+    if not sets and not any('antiscan' in u.lower() for u in units):return
+    if not config.is_file() or not (job/'stage/etc/ipset.conf').is_file():
+        require(not sets,'Missing AntiScan ipset.conf: '+', '.join(sorted(sets)))
+        return
+    call('ipset','restore','-exist','-f',str(config))
+    if not sets:return
+    missing=sets-set(call('ipset','list','-name').splitlines())
+    require(not missing,'Missing AntiScan sets: '+', '.join(sorted(missing)))
+    # UFW starts in early boot. Ordering it after an ordinary application
+    # unit can form a network-pre cycle. Run the same restore in its job.
+    folder=UNIT_DIR/'ufw.service.d'
+    folder.mkdir(exist_ok=True)
+    name='90-rfs-ipset-'+job.name+'.conf'
+    path=folder/name
+    require(folder.resolve()==folder and not path.is_symlink(),'Invalid UFW drop-in')
+    path.write_text('[Service]\nExecStartPre=/usr/sbin/ipset restore -exist -f /etc/ipset.conf\n')
+    call('systemctl','daemon-reload')
+
+
+def activate_firewall(job,src,dst,units):
+    restore_antiscan(job,units,ufw_required(src))
+    configure_firewall(job,src,dst)
 
 
 def configure_firewall(job,src,dst,rules_only=False):
@@ -2635,7 +2673,8 @@ def publish_workloads(s,src,dst,enabled,job,phase,api):
     if s.get('fullRoot'):
         require(not s.get('switching') or not api_read(job/'presentation.json').get('repairRequired'),
                 'Missing application services')
-        clone_publish(job,s,src,dst)
+        if s.get('activationRetry'):refresh_activation(job,s,src,dst)
+        else:clone_publish(job,s,src,dst)
     hold=s.get('defer',False) and not s.get('releasing')
     if management_https() and not (job/'nginx.before').exists():
         import https_api
@@ -3370,13 +3409,17 @@ def clone_apply(stage,target,job):
         install_clone(stage,target,job,db)
 
 
-def install_clone(stage,target,job,db):
+def copy_clone_changes(stage,target,job,rollback):
     plan=clone_plan(stage,target,job)
-    rollback=job/'clone-rollback'
     call('rsync','-aHAXS','--numeric-ids',*clone_owner_args(job),'--checksum','--no-recursive','--dirs',
          '--no-implied-dirs','--from0','--files-from='+str(plan),'--delay-updates',
          '--backup','--backup-dir='+str(rollback),str(stage)+'/',str(target)+'/')
     clone_acls(stage,target,plan,job)
+
+
+def install_clone(stage,target,job,db):
+    rollback=job/'clone-rollback'
+    copy_clone_changes(stage,target,job,rollback)
     call('rsync','-aAX','--numeric-ids','--checksum','--backup','--backup-dir='+str(rollback/'etc'),
          *(str(job/'clone-accounts'/name) for name in ('group','gshadow','shadow','passwd')),str(target/'etc')+'/')
     call('rsync','-aHAX','--checksum','--delay-updates','--delete-delay','--backup',
@@ -3649,6 +3692,31 @@ def clone_config(stage,src,dst):
     import backup
     backup.atomic_json(stage.parent/'review-files.json',tracked)
     backup.atomic_json(stage.parent/'review.json',[(str(Path(p).relative_to(stage)),n) for p,n in sorted(issues)])
+
+
+def activation_retry(job,s):
+    if not (s.get('fullRoot') and s.get('published') and s.get('phase')=='retry'
+            and s.get('source_live') and not s.get('fenced') and s.get('paths')==['/']):return False
+    error=api_read(job/'presentation.json').get('originalError') or {}
+    return ((s.get('activationRetry') or error.get('phase')=='start' and error.get('op')=='activate') and
+            all((job/name).is_file() for name in ('clone-plan','clone-ids.json','clone-keep.json',
+                                                 'clone-versions.json','clone-packages.json')))
+
+
+def refresh_activation(job,s,src,dst,target=Path('/')):
+    stage=job/'stage'
+    expected=api_read(job/'clone-versions.json')
+    policy=api_read(job/'clone-packages.json')
+    retained=set(policy['retained'])
+    excluded=retained|set(policy['excluded'])
+    incoming={p:v for p,v in clone_validate(stage).items() if p not in excluded}
+    require(clone_validate(target)==expected and incoming=={p:v for p,v in expected.items() if p not in retained},
+            'Package versions changed since publish')
+    require(not clone_sqlite(job,s.get('activeSQLite',[])),'Active database verification failed')
+    clone_config(stage,src,dst)
+    copy_clone_changes(stage,target,job,job/'activation-rollback')
+    call('systemctl','daemon-reload')
+    call('sshd','-t')
 
 
 def clone_publish(job,s,src,dst,target=Path('/')):
@@ -5037,11 +5105,12 @@ def main(lang,automatic=None,choice=None,api=None):
             def repair(paths):
                 sync(ssh,peer,stage,paths,False,repair=True)
             if full:
+                s['activationRetry']=activation_retry(job,s)
                 s['publishPending']=False
                 require(clone_platform(platform_pair(remote,call)),'Clone platform changed')
                 clone_validate(stage)
                 backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
-                if s['phase']=='retry':sync(ssh,peer,stage,['/'],False,repair='refresh')
+                if s['phase']=='retry' and not s['activationRetry']:sync(ssh,peer,stage,['/'],False,repair='refresh')
             else:
                 s['paths'] = refresh_manifest(src,dst,remote,job,repair,backup.atomic_json)
                 if s['phase']=='retry' and s['paths']:
@@ -5090,7 +5159,7 @@ def main(lang,automatic=None,choice=None,api=None):
             if full:s['activeSQLite']=open_sqlite(remote)
             s['affected']=[]
             resume_timer(s['id'],True)
-            if full and (not s.get('defer',True) or api and api['op']=='activate'):
+            if full and (s.get('activationRetry') or not s.get('defer',True) or api and api['op']=='activate'):
                 s.update(switching=True,releasing=True,source_recovered=False)
             s.update(fenced=True,source_live=False,sourceStopped=False,quiescing=False)
             phase('final')
@@ -5155,10 +5224,8 @@ def main(lang,automatic=None,choice=None,api=None):
                 # Release only this operation's auxiliary timer/socket guards.
                 for unit in set(s.get('enabled',[]))-set(units):
                     (UNIT_DIR/(unit+'.d')/('90-rfs-'+s['id']+'.conf')).unlink(missing_ok=True)
-                configure_firewall(job,src,dst)
+                activate_firewall(job,src,dst,units)
                 ensure_access(remote,dst)
-                if any('antiscan' in u.lower() for u in units) and Path('/etc/ipset.conf').is_file():
-                    call('ipset','restore','-exist','-f','/etc/ipset.conf')
                 # Keep copied schedules fenced while the destination is unverified.
                 schedules = [u for u in units if scheduled(u)]
                 cache = Path('/')/WEB_CACHE
@@ -5199,6 +5266,11 @@ def main(lang,automatic=None,choice=None,api=None):
                                 endpoints=len(src.get('runtime',{}).get('ports',[])) if checked else None,
                                 dockerChecked='docker_store' in src,sshChecked=bool(dst.get('verified_ssh')),
                                 reportReady=False)
+                if s.pop('activationRetry',False):
+                    view=api_read(job/'presentation.json')
+                    view.pop('originalError',None)
+                    view.pop('failedStep',None)
+                    backup.atomic_json(job/'presentation.json',view)
                 if s.pop('switching',False):s.update(cutover=True,sourceStopped=True,source_live=False)
                 phase('done')
         except Exception as error:
