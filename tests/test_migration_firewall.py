@@ -655,14 +655,47 @@ class RestrictedTransport(unittest.TestCase):
             marker=job/'stage/var/lib/systemd/linger'/user
             marker.parent.mkdir(parents=True)
             marker.touch()
+            server=Path('/home')/user/'delayed.py'
+            server.write_text("""import socket,time
+time.sleep(21)
+listeners=[]
+for family,addr,port in ((2,'0.0.0.0',8642),(2,'0.0.0.0',8644),(10,'::',8644)):
+    s=socket.socket(family)
+    if family==10:s.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+    s.bind((addr,port))
+    s.listen()
+    listeners.append(s)
+time.sleep(180)
+""")
             for base in (Path('/'),job/'stage'):
                 folder=base/'home'/user/'.config/systemd/user'
                 wants=folder/'default.target.wants'
                 wants.mkdir(parents=True)
-                (folder/name).write_text('[Service]\nExecStart=/bin/sleep infinity\n')
+                (folder/name).write_text('[Service]\nExecStart=/usr/bin/python3 '+str(server)+'\n')
                 (wants/name).symlink_to('../'+name)
             m.clone_user_services(job,True)
             m.unit_status(m.call,unit)
+            runtime=dict(firewall=dict(active=False,families={}),vpn=[],tables=[],fixed_bindings=True,
+                ports=[[4,'tcp','0.0.0.0',8642,['python3']],[4,'tcp','0.0.0.0',8644,['python3']],[6,'tcp','::',8644,['python3']]])
+            src=dict(runtime=runtime,live_ssh=[])
+            self.assertEqual(len(m.source_checks(src,m.call)),3)
+            m.check_runtime(job,src,src,[])
+            m.call('systemctl','restart',unit)
+            errors=m.source_checks(src,m.call)
+            self.assertTrue(errors)
+            self.assertFalse(m.wait_listeners(src,m.call,lambda:m.source_checks(src,m.call),errors))
+            broken=Path('/home')/user/'.config/systemd/user/hermes-fixture.service'
+            broken.write_text('[Service]\nExecStart=/usr/bin/python3 -c "import rfs_missing_module"\n')
+            prefix=['runuser','-u',user,'--','env','XDG_RUNTIME_DIR=/run/user/'+str(uid),'systemctl','--user']
+            m.call(*prefix,'daemon-reload')
+            subprocess.run([*prefix,'start',broken.name])
+            for _ in range(20):
+                if m.call(*prefix,'show','--value','-p','ActiveState',broken.name).strip()=='failed':break
+                time.sleep(.2)
+            detail=m.listener_diagnostics(src,m.call,['IPv4 tcp/8644'])
+            self.assertIn('hermes-fixture.service failed',detail)
+            self.assertIn('environment',detail)
+            print('DELAYED LISTENERS PASS / 8642 v4 / 8644 v4 + v6 / both directions',flush=True)
             m.clone_user_services(job,False)
             self.assertTrue(guard.exists())
             m.call('systemctl','start',unit)
@@ -911,11 +944,19 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
             self.assertTrue(m.activation_retry(job,saved))
             self.assertFalse(m.activation_retry(job,dict(saved,published=False)))
             inode=(target/'other/hardlink').stat().st_ino
-            (stage/'other/late').write_text('delta after failed activation')
+            (source/'other/late').write_text('delta after failed activation')
+            (target/'manual/runtime').write_text('destination unchanged by retry')
+            state.update(activationRetry=True)
+            phase('final')
+            with patch.object(m,'api_transfer',rooted):
+                m.sync(ssh,peer,stage,['/'],True)
+            self.assertIn(Path('other/late'),m.activation_changes(job))
+            self.assertNotIn(Path('manual/runtime'),m.activation_changes(job))
             with patch.object(m,'clone_packages',side_effect=AssertionError),patch.object(m,'clone_apply',side_effect=AssertionError):
                 m.refresh_activation(job,saved,common,common,target)
             self.assertEqual((target/'other/late').read_text(),'delta after failed activation')
             self.assertEqual((target/'other/hardlink').stat().st_ino,inode)
+            self.assertEqual((target/'manual/runtime').read_text(),'destination unchanged by retry')
             print('START RETRY PASS / saved clone / delta only',flush=True)
             print('FULL ROOT PASS / token SSH / deferred delta / hardlinks ACL sparse xattrs / venv TLS',flush=True)
         finally:

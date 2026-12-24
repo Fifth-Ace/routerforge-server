@@ -1051,6 +1051,32 @@ def restore_hooks(job,expected,cmd=None):
                 apply(['-I',rule[1],'1',*rule[2:]],['-D',*rule[1:]])
 
 
+def management_ports(ports):
+    settings=management_https()
+    return sorted(set(ports)|({settings['port']} if settings else set()))
+
+
+def ufw_addresses(text,src,dst):
+    mapping=address_map(src,dst)
+    if len(dst.get('public_ipv6',[]))==1:
+        mapping.update(dict.fromkeys(src.get('public_ipv6',[]),dst['public_ipv6'][0]))
+    # Preserve subnet ACLs, comments and rule order. Rewrite only host tokens
+    # (including the tuples used by the UFW command-line client).
+    def replace(match):
+        host,mask=match.groups()
+        if mask and mask!=('/128' if ':' in host else '/32'):return match[0]
+        return mapping.get(host,host)+(mask or '')
+    return ''.join(re.sub(r'(?<!\S)([0-9a-fA-F:.]+)(/\d+)?(?=\s|$)',replace,line)
+        if line.startswith(('-A ','### tuple ### ')) else line for line in text.splitlines(True))
+
+
+def protect_ufw(ports):
+    for file in ('before.rules','before6.rules'):
+        rules=Path('/etc/ufw')/file
+        if rules.is_file() and not rules.is_symlink():
+            rules.write_text(ssh_before_rules(rules.read_text(),ports))
+
+
 def firewall_restore(job):
     path=UNIT_DIR/'ufw.service.d'/('90-rfs-ipset-'+job.name+'.conf')
     if path.is_file():
@@ -1070,6 +1096,7 @@ def firewall_restore(job):
     for name in FIREWALL_FILES:
         copy_tree(job/'ufw-original'/name[1:],Path(name),exact=True)
     if previous['active']:
+        if management_https():protect_ufw(management_ports(ssh_listeners(call)))
         call('ufw','--force','enable')
         call('ufw','reload')
     if previous['state']!='enabled':
@@ -1111,6 +1138,9 @@ def restore_antiscan(job,units,ufw):
 def activate_firewall(job,src,dst,units):
     restore_antiscan(job,units,ufw_required(src))
     configure_firewall(job,src,dst)
+    if settings:=management_https():
+        import https_api
+        https_api.local_health(settings)
 
 
 def configure_firewall(job,src,dst,rules_only=False):
@@ -1134,21 +1164,36 @@ def configure_firewall(job,src,dst,rules_only=False):
     else:
         for name in FIREWALL_FILES:
             copy_tree(job/'stage'/name[1:],Path(name))
-    for file in ('before.rules','before6.rules'):
-        rules = Path('/etc/ufw')/file
-        if rules.is_file() and not rules.is_symlink():
-            rules.write_text(ssh_before_rules(rules.read_text(),ports))
+    # Read the actual source even if the destination had the same mtime and
+    # size. Do not have 'ufw prepend' reserialize imported custom rules.
+    imported={}
+    for file in ('user.rules','user6.rules','before.rules','before6.rules','after.rules','after6.rules'):
+        source=job/'stage/etc/ufw'/file
+        if not source.is_file() or source.is_symlink():continue
+        rules=Path('/etc/ufw')/file
+        require(not rules.is_symlink(),'Invalid UFW file '+file)
+        text=ufw_addresses(source.read_text(),src,dst)
+        rules.write_text(text)
+        if file.startswith('user'):imported[file]=text
+    protect_ufw(management_ports(ports))
     config = Path('/etc/ufw/ufw.conf')
     config.write_text(re.sub(r'(?m)^ENABLED=.*$','ENABLED=no',config.read_text()))
-    enable_ufw(ports,config)
+    enable_ufw(ports,config,imported=True)
+    for name,text in imported.items():
+        require((Path('/etc/ufw')/name).read_text()==text,'UFW rewrote '+name)
+        tool='ip6tables' if name=='user6.rules' else 'iptables'
+        if tool=='ip6tables' and not src['runtime']['firewall'].get('families',{}).get('6',{}).get('ufw',True):continue
+        for line in text.splitlines():
+            if line.startswith('-A '):
+                call(tool,'-w','10','-C',*shlex.split(line)[1:])
 
 
-def enable_ufw(ports,config):
+def enable_ufw(ports,config,imported=False):
     call('systemctl','unmask','ufw.service')
     call('systemctl','daemon-reload')
     call('systemctl','enable','ufw.service')
     # Write SSH exceptions into both persistent rulesets before enabling filtering.
-    for port in ports:
+    for port in ([] if imported else ports):
         call('ufw','--force','prepend','allow',str(port)+'/tcp')
     call('ufw','--force','enable')
     call('systemctl','start','ufw.service')
@@ -1222,6 +1267,57 @@ def start_applications(job,src,units):
         control(call,units,False,job.name)
 
 
+def listener_diagnostics(src,cmd,errors):
+    owners=sorted({name for f,p,_,n,names in src.get('runtime',{}).get('ports',[])
+                   if f'IPv{f} {p}/{n}' in errors for name in names})
+    details=['owners='+','.join(owners)] if owners else []
+    # Report only service names, state and error categories, never environment
+    # values or arbitrary journal messages.
+    script=r'''
+import pathlib,pwd,subprocess,re
+def run(*a):
+    return subprocess.run(a,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,errors='replace',timeout=6).stdout
+for marker in pathlib.Path('/var/lib/systemd/linger').glob('*'):
+    try:u=pwd.getpwnam(marker.name)
+    except KeyError:continue
+    uid=str(u.pw_uid)
+    prefix=['runuser','-u',u.pw_name,'--','env','XDG_RUNTIME_DIR=/run/user/'+uid,'systemctl','--user']
+    listing=run(*prefix,'list-units','--all','--type=service','--plain','--no-legend','--no-pager')
+    if not listing:print(u.pw_name,'user manager unavailable')
+    for line in listing.splitlines():
+        fields=line.split()
+        if len(fields)<4 or ('hermes' not in fields[0].lower() and fields[2]!='failed'):continue
+        unit=fields[0]
+        status=run(*prefix,'show',unit,'-p','Result,ExecMainStatus,NRestarts').splitlines()
+        log=run('journalctl','-b','--since=-3min','-n','60','-o','cat','_UID='+uid,'_SYSTEMD_USER_UNIT='+unit).lower()
+        reason=next((key for key,pattern in [('environment',r'modulenotfounderror|importerror|environment file|failed at step exec|no such file'),
+            ('configuration',r'invalid config|configuration error|parse error|validationerror|yamlerror'),
+            ('bind',r'address already in use|cannot assign requested address'),
+            ('permissions',r'permission denied')] if re.search(pattern,log)),None)
+        print(u.pw_name,unit,fields[2],fields[3],*status,reason or '')
+'''
+    try:details.extend(cmd('python3','-I','-c',script).strip().splitlines())
+    except (OSError,subprocess.CalledProcessError):details.append('user service diagnostics unavailable')
+    return '; '.join(details)[:480]
+
+
+def wait_listeners(src,cmd,check,errors):
+    initial=time.monotonic()
+    for _ in range(24):
+        if not errors or not all(re.fullmatch(r'IPv[46] (tcp|udp)/\d+',e) for e in errors):break
+        remaining=120-(time.monotonic()-initial)
+        if remaining<=0:break
+        time.sleep(min(5,remaining))
+        errors=check()
+        if not errors:
+            print('Listeners ready after',round(time.monotonic()-initial,1),'s',flush=True)
+            return []
+    if any(re.match(r'IPv[46] (tcp|udp)/',e) for e in errors):
+        reason='listener readiness timeout' if time.monotonic()-initial>=119 else 'listener diagnostics'
+        errors.append(reason+' / '+listener_diagnostics(src,cmd,errors))
+    return errors
+
+
 def check_runtime(job,src,dst,units):
     if 'runtime' not in src:
         return
@@ -1243,7 +1339,7 @@ def check_runtime(job,src,dst,units):
                         control(call,[unit],False,job.name)
                 network(job,src,dst)
         time.sleep(5)
-    errors = runtime_errors(src,dst)
+    errors = wait_listeners(src,call,lambda:runtime_errors(src,dst),runtime_errors(src,dst))
     require(not errors,'Runtime missing: '+', '.join(errors))
 
 
@@ -2096,6 +2192,8 @@ def restore_source(s,src,remote,start=True):
     if errors and start:
         time.sleep(5)
         errors = attempt('runtime',lambda:source_checks(src,remote)) or []
+    if errors and 'runtime' in src:
+        errors=attempt('listeners',lambda:wait_listeners(src,remote,lambda:source_checks(src,remote),errors)) or []
     errors.extend(f'{name}: {detail}' for name,detail in failures.items())
     require(not errors,'Source recovery incomplete: '+'; '.join(errors))
 
@@ -2115,6 +2213,13 @@ def recover_source(s,src,remote,phase):
             print('Target firewall rollback incomplete:',type(error).__name__,flush=True)
     restore_source(s,src,remote,start=not s.get('source_live'))
     s.update(fenced=False,docker_frozen=False,sourceStopped=False,quiescing=False,source_recovered=True,source_live=True)
+    job=ROOT/s['id']
+    if s.get('fullRoot') and (job/'presentation.json').is_file():
+        import backup
+        view=api_read(job/'presentation.json')
+        if (view.get('rollbackError') or {}).get('phase')=='recovering':
+            view.pop('rollbackError')
+            backup.atomic_json(job/'presentation.json',view)
     phase('retry')
     print('Source restored. Target fenced. Staging retained. Target packages and system changes remain.')
 
@@ -3366,14 +3471,15 @@ def rows_tab(text):
     return (line.split('\t') for line in text.splitlines() if line.count('\t')==2)
 
 
-def clone_plan(stage,target,job):
+def clone_plan(stage,target,job,changed=None):
     # Build a NUL-delimited plan before touching the destination. Do not copy
     # a directory recursively from this plan: every child must pass separately.
     protect=CLONE_RUNTIME+CLONE_HOST+CLONE_CONTROL+('/etc/ufw','/usr/lib/modules',
         '/var/lib/dpkg','/etc/default/nginx','/etc/passwd','/etc/shadow','/etc/group','/etc/gshadow',
         '/etc/passwd-','/etc/shadow-','/etc/group-','/etc/gshadow-')
     protected_packages=set(api_read(job/'clone-keep.json'))
-    plan=job/'clone-plan'
+    plan=job/('clone-plan' if changed is None else 'activation-plan')
+    parents={parent for rel in changed for parent in rel.parents} if changed is not None else set()
     with plan.open('wb') as out:
         for folder,dirs,files in os.walk(stage):
             base=Path(folder)
@@ -3386,6 +3492,9 @@ def clone_plan(stage,target,job):
                         name in protected_packages):
                     if entry in dirs:dirs.remove(entry)
                     continue
+                if changed is not None:
+                    if entry in dirs and rel not in parents:dirs.remove(entry)
+                    if rel not in changed:continue
                 require(dest.parent.resolve()==dest.parent,'Unsafe target parent: '+name)
                 if dest.is_symlink() and path.is_symlink() and os.readlink(dest)==os.readlink(path):continue
                 require(not exists(dest) or dest.is_symlink() or path.is_symlink() or
@@ -3409,8 +3518,8 @@ def clone_apply(stage,target,job):
         install_clone(stage,target,job,db)
 
 
-def copy_clone_changes(stage,target,job,rollback):
-    plan=clone_plan(stage,target,job)
+def copy_clone_changes(stage,target,job,rollback,changed=None):
+    plan=clone_plan(stage,target,job,changed)
     call('rsync','-aHAXS','--numeric-ids',*clone_owner_args(job),'--checksum','--no-recursive','--dirs',
          '--no-implied-dirs','--from0','--files-from='+str(plan),'--delay-updates',
          '--backup','--backup-dir='+str(rollback),str(stage)+'/',str(target)+'/')
@@ -3473,7 +3582,11 @@ def clone_user_services(job,activate):
         active[user]=units
         backup.atomic_json(journal,active)
         account=dict(name=user,uid=row.pw_uid,gid=row.pw_gid,group=grp.getgrgid(row.pw_gid).gr_name,home=str(home))
-        backup.activate_user(dict(account=account,units=units),backup.deploy_command)
+        try:
+            backup.activate_user(dict(account=account,units=units),backup.deploy_command)
+        except backup.Failure as exc:
+            detail=listener_diagnostics({},call,[])
+            raise ValueError(f'User services {user}: {exc} / {detail}') from exc
 
 
 def clone_users(remote,state,save):
@@ -3703,6 +3816,20 @@ def activation_retry(job,s):
                                                  'clone-versions.json','clone-packages.json')))
 
 
+def activation_changes(job):
+    # The receiver appends across retries. A failed transfer must not lose
+    # changes already written to staging before the next rsync quick check.
+    changes=set()
+    with (job/'activation-rsync.log').open('rb') as stream:
+        for line in stream:
+            _,marker,raw=line.partition(b'RFS-CHANGE:')
+            if not marker:continue
+            raw=re.sub(rb'\\#([0-7]{3})',lambda m:bytes([int(m[1],8)]),raw.rstrip(b'\r\n'))
+            rel=Path(os.fsdecode(raw))
+            if rel.parts and not rel.is_absolute() and '..' not in rel.parts:changes.add(rel)
+    return changes
+
+
 def refresh_activation(job,s,src,dst,target=Path('/')):
     stage=job/'stage'
     expected=api_read(job/'clone-versions.json')
@@ -3714,7 +3841,22 @@ def refresh_activation(job,s,src,dst,target=Path('/')):
             'Package versions changed since publish')
     require(not clone_sqlite(job,s.get('activeSQLite',[])),'Active database verification failed')
     clone_config(stage,src,dst)
-    copy_clone_changes(stage,target,job,job/'activation-rollback')
+    changed=activation_changes(job)
+    rollback=job/'activation-rollback'
+    # Only retire previously published working files removed at the source.
+    # Never recursively delete a directory or a destination-only file.
+    published=set((job/'clone-plan').read_bytes().split(b'\0'))
+    for rel in changed:
+        if exists(stage/rel) or os.fsencode(rel) not in published:continue
+        dest=target/rel
+        if not (dest.is_file() or dest.is_symlink()):continue
+        require(dest.parent.resolve()==dest.parent,'Unsafe target parent: '+str(rel))
+        saved=rollback/'removed'/rel
+        saved.parent.mkdir(parents=True,exist_ok=True)
+        import shutil
+        shutil.move(str(dest),str(saved))
+    copy_clone_changes(stage,target,job,rollback,changed)
+    (job/'activation-rsync.log').unlink()
     call('systemctl','daemon-reload')
     call('sshd','-t')
 
@@ -3766,7 +3908,12 @@ def sync_pass(ssh,peer,stage,paths,final,repair=False):
         args=[*clone_rsync(excluded),'--copy-dest=/','-e',shlex.join(ssh)]
 
         if repair:args.remove('--delete-delay')
-    if final and '--checksum' not in args:
+    retry_start=final and paths==['/'] and api_read(stage.parent.parent/'current.json').get('activationRetry')
+    if retry_start:
+        args.remove('--checksum')
+        args.extend(['--modify-window=-1','--log-file='+str(stage.parent/'activation-rsync.log'),
+                     '--log-file-format=RFS-CHANGE:%n'])
+    if final and not retry_start and '--checksum' not in args:
         args.append('--checksum')
     streaming='-F' in ssh and '/dev/null' in ssh
     args.extend(['--timeout=120','--stats','--outbuf=N' if streaming else '--outbuf=L'])

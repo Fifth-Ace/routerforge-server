@@ -144,5 +144,5 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ipset ufw openssh-server rsync iproute2
+          sudo apt-get install -y --no-install-recommends ipset ufw openssh-server rsync iproute2 nginx openssl curl
           sudo env RFS_TEST_UFW=disposable /usr/bin/python3 -B tests/activation_ufw.py
