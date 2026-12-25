@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0 — Stable
+
+- [Полный список изменений (RU)](docs/RELEASE_NOTES_1.2.0_RU.md) · [Full release notes (EN)](docs/RELEASE_NOTES_1.2.0_EN.md).
+
 ## 1.1.0 — Stable
 
 - Мониторинг и API, управление Nginx, программным обеспечением и совместимыми обновлениями RouterForge Server.

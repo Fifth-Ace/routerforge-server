@@ -10,8 +10,8 @@ for p in "$app" "$state" /usr/local/bin/rfs /usr/local/bin/vps-manager /etc/syst
 done
 D=$(mktemp -d "${RUNNER_TEMP:?}/rfs-release.XXXXXXXX")
 trap 'rm -rf -- "$D"' EXIT
-old=$(git rev-parse 'v1.0.0^{commit}')
-[[ "$old" == fa8906b6b5c9bba9456c4652ab05334ff258a1e4 ]]
+old=$(git rev-parse 'v1.1.0^{commit}')
+[[ "$old" == cb258d39c17dafa7ba608a8eded5cfcf6ba5ad1d ]]
 new=$(git rev-parse HEAD)
 mkdir "$D/old" "$D/mockbin"
 git archive "$old" | tar -xf - -C "$D/old"
@@ -43,7 +43,7 @@ fixture_bootstrap(){
   sudo env PATH="$D/mockbin:/usr/sbin:/usr/bin:/sbin:/bin" RFS_FIXTURE_SHA="$new" RFS_FIXTURE_ARCHIVE="$D/new.tar.gz" bash "$@"
 }
 verify_new(){
-  [[ $(sudo /usr/local/bin/rfs --version) == 1.1.0 ]]
+  [[ $(sudo /usr/local/bin/rfs --version) == 1.2.0 ]]
   [[ $(sudo cat "$app/channel") == main && $(sudo cat "$app/revision") == "$new" ]]
   for f in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py routerforge-monitor.service monitor-control.sh; do
     sudo cmp -s "$f" "$app/$f"
@@ -60,11 +60,11 @@ echo 'RFS_CLEAN_INSTALL: PASS'
 sudo rm -f /usr/local/bin/rfs /usr/local/bin/vps-manager
 sudo rm -rf -- "$app"
 sudo env RFS_SOURCE_SHA="$old" RFS_SOURCE_CHANNEL=main RFS_LANG=ru bash "$D/old/install.sh"
-[[ $(sudo /usr/local/bin/rfs --version) == 1.0.0 ]]
+[[ $(sudo /usr/local/bin/rfs --version) == 1.1.0 ]]
 sudo install -d -m 0750 "$state/reports"
 printf 'release-upgrade-fixture\n' | sudo tee "$state/reports/fixture.txt" >/dev/null
 fixture_bootstrap "$D/old/bootstrap.sh" --channel=main --lang=en --update
 verify_new
 [[ $(sudo cat "$app/language") == ru ]]
 [[ $(sudo cat "$state/reports/fixture.txt") == release-upgrade-fixture ]]
-echo 'RFS_STABLE_UPGRADE_1.0.0_TO_1.1.0: PASS'
+echo 'RFS_STABLE_UPGRADE_1.1.0_TO_1.2.0: PASS'

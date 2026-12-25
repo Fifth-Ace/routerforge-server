@@ -8,7 +8,7 @@
 
 [🇷🇺 Русский](README.md) · [🇬🇧 English](README.en.md)
 
-[![Stable](https://img.shields.io/badge/release-v1.1.0-38bdf8?style=flat-square)](https://github.com/Fifth-Ace/routerforge-server/releases/tag/v1.1.0)
+[![Stable](https://img.shields.io/badge/release-v1.2.0-38bdf8?style=flat-square)](https://github.com/Fifth-Ace/routerforge-server/releases/tag/v1.2.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/Fifth-Ace/routerforge-server/verify.yml?branch=main&style=flat-square&label=Verify)](https://github.com/Fifth-Ace/routerforge-server/actions/workflows/verify.yml)
 
 </div>
@@ -34,12 +34,12 @@ RouterForge Server — консольный менеджер Linux-сервер�
 - Меню установщиков: классический 3x-ui, LucX-UI, RKN Guard, MTProxyL. Внешние установщики запускаются только после подтверждения; перезапись существующего x-ui заблокирована.
 - Самообновление и автоматическая проверка новых коммитов. **Автоматического обновления без разрешения нет.**
 
-## Установка стабильной версии 1.1.0
+## Установка стабильной версии 1.2.0
 
 Проверьте исходник перед запуском с привилегиями root. Пример команды для ознакомления и установки:
 
 ```bash
-curl -fsSLo /tmp/rfs-bootstrap.sh https://raw.githubusercontent.com/Fifth-Ace/routerforge-server/v1.1.0/bootstrap.sh
+curl -fsSLo /tmp/rfs-bootstrap.sh https://raw.githubusercontent.com/Fifth-Ace/routerforge-server/v1.2.0/bootstrap.sh
 sudo bash /tmp/rfs-bootstrap.sh --channel=main --install
 rfs
 ```
@@ -113,7 +113,7 @@ API по умолчанию выключен, слушает только `127.0
 
 Удалённое обновление через Server Manager поддерживает совместимые изменения исходников в текущем канале (`main` или `dev`), проверяет успешный CI для точной ревизии и этого канала, сохраняет резервные копии и результаты. Изменения установщика, состава поставки, CLI или работающих служб требуют обычного контролируемого обновления через терминал. Переключение канала удалённым обновлением запрещено. Установка и обновление не перезапускают SSH, UFW или мониторинг автоматически. Если в журнале есть незавершённая операция, сначала завершите восстановление; не запускайте повторное обновление вслепую.
 
-[Полный список изменений 1.1.0](docs/RELEASE_NOTES_1.1.0_RU.md) · [English release notes](docs/RELEASE_NOTES_1.1.0_EN.md)
+[Полный список изменений 1.2.0](docs/RELEASE_NOTES_1.2.0_RU.md) · [English release notes](docs/RELEASE_NOTES_1.2.0_EN.md)
 
 ## Backup Engine / W4.9A (historical baseline)
 

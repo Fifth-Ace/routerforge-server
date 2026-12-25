@@ -8,7 +8,7 @@
 
 [🇷🇺 Русский](README.md) · [🇬🇧 English](README.en.md)
 
-[![Stable](https://img.shields.io/badge/release-v1.1.0-38bdf8?style=flat-square)](https://github.com/Fifth-Ace/routerforge-server/releases/tag/v1.1.0)
+[![Stable](https://img.shields.io/badge/release-v1.2.0-38bdf8?style=flat-square)](https://github.com/Fifth-Ace/routerforge-server/releases/tag/v1.2.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/Fifth-Ace/routerforge-server/verify.yml?branch=main&style=flat-square&label=Verify)](https://github.com/Fifth-Ace/routerforge-server/actions/workflows/verify.yml)
 
 </div>
@@ -31,12 +31,12 @@ RouterForge Server is a terminal-based Linux server management tool. Stable rele
 - Optional third-party installers: classic 3x-ui, LucX-UI, RKN Guard, and MTProxyL. Existing x-ui installations are protected against automatic replacement.
 - Update checks and user-confirmed self-updates. No unattended update installation.
 
-## Install stable version 1.1.0
+## Install stable version 1.2.0
 
 Download and inspect the bootstrap before running it as root:
 
 ```bash
-curl -fsSLo /tmp/rfs-bootstrap.sh https://raw.githubusercontent.com/Fifth-Ace/routerforge-server/v1.1.0/bootstrap.sh
+curl -fsSLo /tmp/rfs-bootstrap.sh https://raw.githubusercontent.com/Fifth-Ace/routerforge-server/v1.2.0/bootstrap.sh
 sudo bash /tmp/rfs-bootstrap.sh --channel=main --install
 rfs
 ```
@@ -92,4 +92,4 @@ Use `main` for Stable; `dev` remains the development channel. `sudo rfs self-upd
 
 Remote updates through Server Manager support compatible source changes in the installed channel (`main` or `dev`), require successful CI for the exact revision and channel, and retain backups and results. Changes to the installer, installed layout, CLI or running service code require the normal supervised terminal update. Remote updates cannot switch channels. Installation and updates do not automatically restart SSH, UFW or monitoring. Resolve unfinished operations before starting an update; do not blindly retry.
 
-[Full 1.1.0 release notes](docs/RELEASE_NOTES_1.1.0_EN.md) · [Русский](docs/RELEASE_NOTES_1.1.0_RU.md)
+[Full 1.2.0 release notes](docs/RELEASE_NOTES_1.2.0_EN.md) · [Русский](docs/RELEASE_NOTES_1.2.0_RU.md)
