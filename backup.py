@@ -26,8 +26,10 @@ import signal
 ROOT = Path('/var/lib/routerforge-server/backup-engine')
 ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\Z')
 SNAPSHOT = re.compile(r'[0-9a-f]{64}\Z')
+MANAGED_SWAP = '/var/lib/routerforge-server/swap/swapfile'
 SWAP_FILES = ('/swapfile', '/swap.img')
-EXCLUDED = ('/dev', '/proc', '/sys', '/run', '/tmp', '/var/tmp', '/mnt', '/media', '/lost+found') + SWAP_FILES
+SWAP_CONTROL = (MANAGED_SWAP, str(PurePosixPath(MANAGED_SWAP).parent), '/etc/sysctl.d/99-routerforge-swap.conf')
+EXCLUDED = ('/dev', '/proc', '/sys', '/run', '/tmp', '/var/tmp', '/mnt', '/media', '/lost+found') + SWAP_FILES + SWAP_CONTROL
 RECOVERY_RSYNC = ('rsync', '-aHAXS', '--numeric-ids')
 SQLITE_SUFFIXES = ('.db', '.sqlite', '.sqlite3', '.db3')
 SQLITE_HEADER = b'SQLite format 3\0'
@@ -507,15 +509,20 @@ def sqlite_copy(source, target):
             need(sqlite_check(dst) is None, 'SQLITE_INTEGRITY_FAILED')
 
 
-def dump_database(kind, name, target):
+def logical_dump_command(kind,name,mysql=None,remote=False):
     need(DB.fullmatch(name), 'INVALID_DATABASE_NAME')
-    # Use local authentication configured by the administrator. Never place passwords in argv.
-    if kind == 'postgresql':
-        cmd = ['/usr/sbin/runuser','-u','postgres','--','/usr/bin/pg_dump','--no-password','--format=custom','--dbname',name]
-    else:
-        exe = shutil.which('mysqldump') or shutil.which('mariadb-dump')
-        need(exe, 'MYSQL_DUMP_NOT_INSTALLED')
-        cmd = [exe,'--single-transaction','--quick','--routines','--events','--triggers','--databases','--',name]
+    if kind=='postgresql':
+        return ['runuser' if remote else '/usr/sbin/runuser','-u','postgres','--',
+                'pg_dump' if remote else '/usr/bin/pg_dump','--no-password','--format=custom','--dbname',name]
+    need(kind=='mysql','DEPLOY_DATABASE_KIND_INVALID')
+    exe=mysql or shutil.which('mysqldump') or shutil.which('mariadb-dump')
+    need(exe,'MYSQL_DUMP_NOT_INSTALLED')
+    return [exe,'--single-transaction','--quick','--routines','--events','--triggers','--databases','--',name]
+
+
+def dump_database(kind, name, target):
+    # Keep both capture adapters on the format consumed by env_database_restore.
+    cmd=logical_dump_command(kind,name)
     env = {'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/root','LC_ALL':'C.UTF-8'}
     if kind == 'postgresql': env['HOME']='/var/lib/postgresql'
     with target.open('wb') as out:
@@ -988,6 +995,10 @@ def run_get(e, ident):
     return read_json(p,private=True)
 
 
+def recovery_result(verified,warnings=False):
+    return 'partial' if not verified else 'warnings' if warnings else 'success'
+
+
 def unit_active(ident):
     r = subprocess.run(['/usr/bin/systemctl','show',unit_name(ident),'--property=ActiveState','--value'],capture_output=True,text=True,timeout=10)
     need(r.returncode == 0 or r.stdout.strip() == 'inactive', 'SYSTEMD_STATUS_UNAVAILABLE')
@@ -1003,7 +1014,7 @@ def observed_run_state(run):
 
 @contextlib.contextmanager
 def target_deploy_lock(e,operation):
-    if operation!='recovery-deploy':
+    if operation not in ('recovery-deploy','swap-size'):
         yield
         return
     # Live Migrator may dispatch this engine while holding the target
@@ -1100,12 +1111,13 @@ def runs(e):
 
 
 def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
-    need(operation in ('backup','check','restore','portable-export','recovery-stage','dependency-install','recovery-deploy','recovery-cleanup','migration'), 'INVALID_OPERATION')
+    target_jobs=('dependency-install','recovery-deploy','recovery-cleanup','migration','swap-size')
+    need(operation in ('backup','check','restore','portable-export','recovery-stage',*target_jobs), 'INVALID_OPERATION')
     with target_deploy_lock(e,operation),e.lock():
         lifecycle_idle(e)
         t = task_get(e,name) if operation=='backup' else None
         profile = t['profile'] if t else name
-        spec = e.profile(profile) if operation not in ('recovery-stage','dependency-install','recovery-deploy','recovery-cleanup','migration') else None
+        spec = e.profile(profile) if operation not in ('recovery-stage',*target_jobs) else None
         if t:
             need(t.get('enabled',True),'TASK_PAUSED')
             need(spec.get('enabled',True),'STORAGE_PAUSED')
@@ -1113,6 +1125,8 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
             need(re.fullmatch('[a-f0-9]{32}',name) and snapshot in ('prepare','publish','undo'),'INVALID_MIGRATION')
         elif operation=='dependency-install':
             need(name in DEPENDENCY_PACKAGES,'DEPENDENCY_UNSUPPORTED')
+        elif operation=='swap-size':
+            need(snapshot=='auto' or type(snapshot) is int and snapshot>0,'SWAP_INVALID_SIZE')
         elif operation=='recovery-cleanup':
             deploy_stage(e,snapshot)
         elif operation=='recovery-deploy':
@@ -1126,7 +1140,7 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
             if storage.startswith('nas:'): e.profile(storage[4:])
             rff_dependencies()
         else: e.destination(spec)
-        if operation in ('dependency-install','recovery-deploy','recovery-cleanup','migration'):pass
+        if operation in target_jobs:pass
         elif operation=='recovery-stage' or t and t.get('format')=='rff':rff_dependencies()
         else:
             need(not direct_profile(spec),'RESTIC_REPOSITORY_REQUIRED')
@@ -1181,6 +1195,10 @@ def execute(e, ident):
                         if data['task'].get('format')=='rff':data.update(result_archive=result,storage='nas:'+data['profile'])
                         else:data['result_snapshot']=result
                     elif data['operation']=='dependency-install': install_dependency(data['profile'])
+                    elif data['operation']=='swap-size':
+                        import swap_manager
+                        try:data['swap']=swap_manager.SwapManager().change('size',data['snapshot'])
+                        except swap_manager.Failure as exc:raise Failure(str(exc)) from exc
                     elif data['operation']=='migration':
                         import migration
                         import backup as engine_module
@@ -1225,7 +1243,7 @@ def cancel(e, ident):
     data=run_get(e,ident)
     need(data['state'] not in TERMINAL,'RUN_ALREADY_FINISHED')
     need(data['operation']!='dependency-install','DEPENDENCY_INSTALL_NOT_CANCELLABLE')
-    need(data['operation'] not in ('recovery-deploy','recovery-cleanup','migration'),'DEPLOY_NOT_CANCELLABLE')
+    need(data['operation'] not in ('recovery-deploy','recovery-cleanup','migration','swap-size'),'DEPLOY_NOT_CANCELLABLE')
     need(unit_active(ident),'RUN_NOT_ACTIVE')
     subprocess.run(['/usr/bin/systemctl','stop',unit_name(ident)],check=True,timeout=45,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     data=run_get(e,ident)
@@ -1614,7 +1632,7 @@ def lifecycle_idle(e):
         if r['state'] not in TERMINAL:
             state=run_status(e,r['id'])
             need(state['state'] in TERMINAL,'BACKUP_ENGINE_BUSY')
-            if state['state']=='interrupted' and state['operation']=='recovery-deploy':
+            if state['state']=='interrupted' and state['operation'] in ('recovery-deploy','swap-size'):
                 atomic_json(run_path(e,r['id']),state)
 
 
@@ -1767,6 +1785,13 @@ def shared_storage_export(e,name):
 def rpc(e, req):
     need(isinstance(req,dict) and isinstance(req.get('action'),str),'INVALID_RPC_REQUEST')
     action=req['action']
+    if action=='swap-size':
+        need(set(req)=={'action','gib'},'SWAP_INVALID_REQUEST')
+        return start(e,'swap-size','swap',req['gib'])
+    if action.startswith('swap-'):
+        import swap_manager
+        try:return swap_manager.rpc(req)
+        except swap_manager.Failure as exc:raise Failure(str(exc)) from exc
     if action.startswith('migration-'):
         import migration
         try:return migration.api_rpc(req,e)
@@ -3516,7 +3541,7 @@ def deploy_create_account(account,call=deploy_command):
     need(deploy_account_state(account)=='ready','DEPLOY_ACCOUNT_VERIFY_FAILED')
 
 
-def deploy_rsync(source,dest,call=deploy_command,home=False):
+def deploy_rsync(source,dest,call=deploy_command,home=False,excludes=()):
     # Restore a verified tree without following archived links. Do not preserve
     # source SSH authorizations or passwords on a different VPS.
     need(source.is_dir() and source.resolve()==source and dest.is_dir() and dest.resolve()==dest,'DEPLOY_COPY_PATH_INVALID')
@@ -3528,6 +3553,7 @@ def deploy_rsync(source,dest,call=deploy_command,home=False):
     need(not special.strip(),'DEPLOY_DEVICE_NODE_REQUIRES_OFFLINE_RECOVERY')
     args=[*RECOVERY_RSYNC,'--one-file-system','--info=progress2','--outbuf=L','--no-inc-recursive','--no-devices']
     if home:args.extend(['--exclude=/.ssh/','--exclude=/.ssh','--exclude=/.gnupg/'])
+    args.extend('--exclude='+re.sub(r'([*?\[\\])',r'\\\1',p) for p in excludes)
     call([*args,'--',str(source)+'/',str(dest)+'/'],timeout=7200)
 
 
@@ -3696,7 +3722,17 @@ def cli_copy(root,item,target):
     return 0
 
 
+def staged_swap_files(root):
+    # An archived fstab is data. In particular, never follow an archived link
+    # into the destination while discovering files excluded from restoration.
+    path=root/'etc/fstab'
+    return swap_files('',read_swap_file(path) if path.resolve()==path else '') | set(SWAP_CONTROL)
+
+
 def deploy_copy_item(root,item,target=Path('/'),call=deploy_command,account_create=deploy_create_account,inventory=None):
+    excluded=staged_swap_files(root)
+    name=item['name']
+    need(not any(name==p or name.startswith(p+'/') for p in excluded),'SWAP_SOURCE_EXCLUDED')
     if item.get('cli_source'):return cli_copy(root,item,target)
     source=deploy_inside(root,item['name']);dest=deploy_inside(target,item['name'])
     if item.get('bind_only'):
@@ -3718,7 +3754,8 @@ def deploy_copy_item(root,item,target=Path('/'),call=deploy_command,account_crea
     if item.get('account'):account_create(item['account'],call)
     with tempfile.TemporaryDirectory(prefix='.rfs-deploy-',dir=dest.parent) as tmp:
         staging=Path(tmp)/'data';staging.mkdir(mode=0o700)
-        deploy_rsync(source,staging,call,home=item['name'].startswith('/home/'))
+        deploy_rsync(source,staging,call,home=name.startswith('/home/'),
+                     excludes=[p[len(name):] for p in sorted(excluded) if p.startswith(name+'/')])
         count=deploy_sqlite(root,inventory or {},item['name'],staging)
         if (inventory or {}).get('_portable') and target==Path('/'):
             with tempfile.TemporaryDirectory(dir=tmp) as work:
@@ -4062,6 +4099,11 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     report['unavailable_count']=len(unavailable)
     data['deployment']=report
     native_runtime=call is deploy_command
+    swaps=None
+    if native_runtime and target==Path('/'):
+        import swap_manager
+        swap=swap_manager.SwapManager()
+        swaps={p:r['type'] for p,r in swap.active().items()}
     src=runtime_source(inventory)
     if native_runtime and target==Path('/'):
         prior=root.parent/'ip-review.json'
@@ -4174,6 +4216,9 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
     if report['ip_review']:print('WARNING / DEPLOY_IP_REVIEW_REQUIRED',flush=True)
     progress.begin('deploy-verify')
     need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
+    if swaps is not None:
+        try:report['swap']=swap.recover(swaps)
+        except swap_manager.Failure as exc:raise Failure(str(exc)) from exc
     final_health(chosen,report,incomplete,call,observe=target==Path('/') and native_runtime)
     matches=existing_content_matches(root,target,plan['items'])
     if matches:
@@ -4203,7 +4248,11 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
             except Failure as exc:
                 report.setdefault('prior_timer_warnings',[]).append(timer['service'])
                 print('WARNING /',timer['service'],str(exc)[:160],flush=True)
-    report['control_services_verified']=control;report['selected_items_verified']=len(chosen)-len(incomplete);persist()
+    report['control_services_verified']=control;report['selected_items_verified']=len(chosen)-len(incomplete)
+    report['outcome']=recovery_result(not incomplete and not any(
+        row.get('kind')=='container' and row.get('awg_interface')=='unverified' for row in report['items']),
+        bool(report.get('prior_timer_warnings') or report['ip_review']))
+    persist()
     if incomplete:raise Failure('DEPLOY_PARTIAL / '+str(len(chosen)-len(incomplete))+'/'+str(len(chosen))+' / '+', '.join(incomplete.values())[:300])
     progress.report(force=True,entries=len(chosen))
     for x in plan['items']:
@@ -4790,7 +4839,7 @@ def env_merge_restore(root,item,target,inventory,call=deploy_command):
     parent=dst.parent.stat();need(parent.st_uid==os.geteuid() and not parent.st_mode&0o022,'DEPLOY_MERGE_TARGET_UNSAFE')
     with tempfile.TemporaryDirectory(prefix='.rfs-merge-',dir=dst.parent) as tmp:
         staging=Path(tmp)/'data';staging.mkdir(mode=0o700)
-        deploy_rsync(src,staging,call)
+        deploy_rsync(src,staging,call,excludes=[p[len(name):] for p in sorted(staged_swap_files(root)) if p.startswith(name+'/')])
         count=deploy_sqlite(root,inventory,name,staging)
         # Do not publish an archived symlink pointing outside the restored web tree.
         for directory,dirs,files in os.walk(staging,followlinks=False):

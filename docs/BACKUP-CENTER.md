@@ -63,6 +63,33 @@ worker. Применение RFF возвращает статус занято�
 
 ## Portable Server RFF V2 / Переносимый серверный архив
 
+### Destination SWAP policy
+
+Use **System and diagnostics → SWAP Manager** or `rfs swap status`.
+`rfs swap size auto` chooses a recommended size from RAM. An integer sets the
+size in GiB. `enable`, `disable`, and `remove` apply to the dedicated managed
+file. The status includes foreign devices and persistent entries. `rfs swap
+swappiness 60` saves the kernel setting in the RouterForge sysctl file.
+
+`rfs swap policy preserve` uses the destination configuration by default.
+`rfs swap policy auto` or `rfs swap policy manual 4` provisions swap when none
+is active. Both RFF application and Live Migrator check the destination swap.
+Preparation excludes source SWAP and its managed configuration. Application
+also excludes SWAP paths listed in older staged archives.
+
+The existing full-access backup RPC supports `swap-status`, `swap-size`,
+`swap-enable`, `swap-disable`, `swap-remove`, `swap-swappiness`, and
+`swap-policy`. Read `swap-size` progress with the existing `run` action.
+
+### SWAP назначения
+
+Пункт «Управление SWAP» доступен в разделе «Система и диагностика».
+Размер можно выбрать автоматически или задать в ГиБ. Включение, отключение
+и удаление действуют на файл RouterForge. Состояние показывает и сторонние
+разделы. По умолчанию восстановление сохраняет SWAP назначения. Политики
+`auto` и `manual` создают подкачку, если на назначении она не активна.
+Ошибка нехватки памяти при отключении сохраняет работающий SWAP.
+
 A portable archive is a verified Restic snapshot in a server-specific RFF V2
 container, not an Entware backup or a bootable disk image. The original Restic
 repository is not required for importing it. Export stages the restored

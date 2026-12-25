@@ -236,9 +236,8 @@ def sql_snapshot(job,src,ssh,peer,probe):
     for item in src.get('logical',[]):
         name=item['name']
         pg=item['kind']=='postgresql'
-        command=(['runuser','-u','postgres','--','pg_dump','-w','-Fc','--dbname',name] if pg else
-                 ['mariadb-dump' if item['package']=='mariadb-server' else 'mysqldump','--single-transaction',
-                  '--quick','--routines','--events','--triggers','--databases','--',name])
+        command=backup.logical_dump_command(item['kind'],name,
+            mysql='mariadb-dump' if item['package']=='mariadb-server' else 'mysqldump',remote=True)
         path=folder/item['file']
         temp=path.with_suffix('.partial')
         with temp.open('wb') as out:
@@ -3285,16 +3284,21 @@ def clone_exclusions(remote):
 def clone_target_swap(target):
     import backup
     swaps=backup.read_swap_file(Path('/proc/swaps')) if target==Path('/') else ''
-    return backup.swap_files(swaps,backup.read_swap_file(target/'etc/fstab')),backup.active_swap(swaps)
+    paths=backup.swap_files(swaps,backup.read_swap_file(target/'etc/fstab')) | set(backup.SWAP_CONTROL)
+    return paths,backup.active_swap(swaps)
 
 
 def clone_preserved(job,target):
     return set(api_read(job/'clone-excludes.json')) | clone_target_swap(target)[0]
 
 
-def verify_clone_swap(target,before):
+def verify_clone_swap(target,before,job=None):
     after=clone_target_swap(target)[1]
     require(all(after.get(path)==kind for path,kind in before.items()),'Destination swap is no longer active')
+    if target==Path('/'):
+        from swap_manager import SwapManager
+        result=SwapManager().recover(before,after)
+        if job is not None:view_update(job,swap=result)
 
 
 def clone_filters(excluded):
@@ -3499,7 +3503,7 @@ def clone_apply(stage,target,job):
         require((db/'status').read_bytes()==(job/'status.before').read_bytes() and
                 not any((db/'updates').glob('[0-9]*')),'Destination packages changed')
         install_clone(stage,target,job,db)
-        verify_clone_swap(target,swaps)
+        verify_clone_swap(target,swaps,job)
 
 
 def copy_clone_changes(stage,target,job,rollback,changed=None):
@@ -3844,7 +3848,7 @@ def refresh_activation(job,s,src,dst,target=Path('/')):
         import shutil
         shutil.move(str(dest),str(saved))
     copy_clone_changes(stage,target,job,rollback,changed)
-    verify_clone_swap(target,swaps)
+    verify_clone_swap(target,swaps,job)
     (job/'activation-rsync.log').unlink()
     call('systemctl','daemon-reload')
     call('sshd','-t')
@@ -4590,7 +4594,7 @@ def api_status_unlocked():
 def require_recovery_idle(rows):
     import backup
     for row in rows:
-        if row['operation']=='recovery-deploy':
+        if row['operation'] in ('recovery-deploy','swap-size'):
             require(backup.observed_run_state(row) in backup.TERMINAL,'MIGRATION_BUSY')
 
 
@@ -5423,7 +5427,8 @@ def main(lang,automatic=None,choice=None,api=None):
                     restored_apps=sorted({row['name'] for row in src.get('software',{}).get('rows',[])
                         if row.get('kind')=='application' and re.fullmatch(r'[\w@. +:/-]{1,96}',row.get('name',''),re.ASCII)
                         and any(service.get('name') in units for service in row.get('services',[]))})
-                    view_update(job,accepted=checked,restoredApps=restored_apps[:60],restored=sorted(units)[:100],restoredCount=len(units),
+                    result=backup.recovery_result(checked,bool(api_read(job/'presentation.json').get('sqliteWarnings')))
+                    view_update(job,accepted=checked,verification=result,restoredApps=restored_apps[:60],restored=sorted(units)[:100],restoredCount=len(units),
                                 endpoints=len(src.get('runtime',{}).get('ports',[])) if checked else None,
                                 dockerChecked='docker_store' in src,sshChecked=bool(dst.get('verified_ssh')),
                                 reportReady=False)

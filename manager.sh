@@ -799,19 +799,27 @@ help_text(){
 RouterForge Server
 Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
+SWAP: rfs swap status | size auto|GIB | enable | disable | remove | swappiness VALUE | policy preserve|auto|manual GIB
 TXT
  else
   cat <<'TXT'
 RouterForge Server
 Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
+SWAP: rfs swap status | size auto|ГИБ | enable | disable | remove | swappiness ЗНАЧЕНИЕ | policy preserve|auto|manual ГИБ
 TXT
  fi
+}
+swap(){
+ local script="$APP_DIR/swap_manager.py"
+ [[ -r "$script" ]] || script="$(dirname "${BASH_SOURCE[0]}")/swap_manager.py"
+ [[ "${1:-status}" == status ]] || root || return 1
+ python3 -B "$script" "${@:-status}"
 }
 main(){
  case "${1:-menu}" in
  menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; management) shift; management "$@";; https) shift; https_api "$@";; proxy) shift; proxy "$@";; backup) shift; backup "$@";; backup-install) backup_install;; apt-refresh) apt_refresh;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
- scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
+ swap) shift; swap "$@";; scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
  check-update) rfs_check_update;; language) rfs_language_menu;; lang) [[ "${2:-}" == ru || "${2:-}" == en ]] || return 2; [[ "$EUID" == 0 ]] || return 1; local tmp; tmp=$(mktemp "$APP_DIR/.language.XXXXXX"); printf "%s\n" "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$APP_DIR/language";; version|--version) echo "$VERSION";; help|--help|-h) help_text;; *) help_text; return 2;;
  esac
 }

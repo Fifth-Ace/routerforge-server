@@ -59,6 +59,7 @@ https_api(){
 }
 backup(){ printf 'MOCK_BACKUP %s\n' "$*"; }
 proxy(){ printf 'MOCK_PROXY %s\n' "$*"; }
+swap(){ printf 'MOCK_SWAP %s\n' "$*"; }
 python3(){
  if [[ "$1" == -B && "$2" == "$APP_DIR/migration.py" ]]; then
    printf 'MOCK_MIGRATION %s %s %s\n' "$3" "$4" "$5"
@@ -153,6 +154,20 @@ class TUI(unittest.TestCase):
             self.assertLess(len(re.sub(r'\x1b\[\d+m','',line.decode())),40)
         self.send('0\n');self.frame('RFS> ');self.send('0\n');self.wait_for('CLEAN_EXIT')
 
+    def test_operational_swap_submenu(self):
+        self.send('1\n');self.frame()
+        self.send('5\n');data=self.submenu()
+        self.assertIn('Управление SWAP'.encode(),data)
+        self.action(1,'MOCK_SWAP status --human ru')
+        self.send('2\n')
+        self.wait_for('Размер в ГиБ')
+        self.send('4\n')
+        self.wait_for('MOCK_SWAP size 4')
+        self.wait_for(CONTINUE_PROMPT);self.send('\n');self.submenu()
+        self.send('0\n');self.frame()
+        self.send('0\n');self.frame(ROOT_PROMPT)
+        self.send('0\n');self.wait_for('CLEAN_EXIT')
+
     def test_operational_api_toggles_and_token_pause(self):
         self.send('1\n');self.frame();self.send('4\n');data=self.submenu()
         for number,label in [(1,'Мониторинг'),(3,'Управление через API'),(5,'Полный доступ'),(6,'Внешний HTTPS API')]:self.assert_toggle(data,number,label,False)
@@ -241,7 +256,7 @@ apt-get(){ :; }; updates
         self.send('0\n');self.wait_for('CLEAN_EXIT')
     def test_all_sections_restart_at_one_and_share_header(self):
         import re
-        expected=[4,2,4,4,4,2]
+        expected=[5,2,4,4,4,2]
         names=['Система и диагностика','Управление сервером','SSH и защита','Установка сервисов','Сканирование и отчёты','Настройки']
         self.assertIn(CLEAR,self.initial)
         initial=self.initial.rsplit(CLEAR,1)[-1]

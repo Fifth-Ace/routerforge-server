@@ -84,7 +84,7 @@ def backup_rpc(request, app=APP):
         return error('RPC_REQUEST_SIZE')
     env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LC_ALL': 'C.UTF-8'}
     args=[sys.executable, '-B', str(app/'backup.py'), 'rpc']
-    if str(request.get('action','')).startswith('migration-') and not native_full_enabled():
+    if str(request.get('action','')).startswith(('migration-', 'swap-')) and not native_full_enabled():
         return error('RFS_FULL_ACCESS_DISABLED')
     if request.get('action') in ('recovery-deploy-plan','recovery-deploy-start','recovery-cleanup-start') and not native_full_enabled():return error('RFS_FULL_ACCESS_DISABLED')
     if request.get('action')=='shared-storage-export':

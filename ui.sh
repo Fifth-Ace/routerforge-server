@@ -65,7 +65,7 @@ rfs_geometry(){
 rfs_menu_entries(){
  case "$1" in
  '') printf '%s\n' '1|Система и диагностика|VPS, Ubuntu, APT, мониторинг' '2|Управление сервером|бэкапы, Reverse Proxy' '3|SSH и защита|SSH, UFW, ICMP' '4|Установка сервисов|приложения и панели' '5|Сканирование и отчёты|TLS, GeoIP, отчёты' '7|Настройки|язык, проверка версии' 'update|Обновить RFS|установка новой сборки' '22|Миграция сервера|SSH + rsync';;
- 1) printf '%s\n' '1|Состояние VPS|ресурсы и сеть' '2|Обновить Ubuntu|системные пакеты' '21|Обновить кэш APT|списки пакетов' '18|API RouterForge|мониторинг и управление';;
+ 1) printf '%s\n' '1|Состояние VPS|ресурсы и сеть' '2|Обновить Ubuntu|системные пакеты' '21|Обновить кэш APT|списки пакетов' '18|API RouterForge|мониторинг и управление' '23|Управление SWAP';;
  2) printf '%s\n' '20|Резервное копирование|RFF, NAS, снимки' '19|Reverse Proxy Manager|конфигурация Nginx';;
  3) printf '%s\n' '3|Подготовить SSH: указать порт вручную (без рестарта)|настройка порта' '4|Статус UFW|правила файрвола' '5|Разрешить действующие SSH-порты|правила UFW' '6|ICMP DROP (опасно — отдельно подтверждается)|фильтрация ICMP';;
  4) printf '%s\n' '11|Классический 3x-ui (MHSanaei)|установка панели' '12|LucX-UI (AlexeyLCP)|установка панели' '13|RKN Guard (Flecksis)|установка сервиса' '14|MTProxyL (Liafanx)|установка сервиса';;
@@ -283,6 +283,41 @@ rfs_update_display(){
  fi
  printf ' %s%s%s\n' "$state_color" "$line" "$RFS_RESET"
 }
+rfs_swap_menu(){
+ local value
+ while :; do
+  rfs_submenu_start 'Управление SWAP'
+  rfs_submenu_option '1|Состояние SWAP'
+  rfs_submenu_option '2|Выбрать размер SWAP'
+  rfs_submenu_option '3|Включить управляемый SWAP'
+  rfs_submenu_option '4|Отключить управляемый SWAP'
+  rfs_submenu_option '5|Удалить управляемый SWAP'
+  rfs_submenu_option '6|Настроить swappiness'
+  rfs_submenu_option '7|Политика SWAP при восстановлении'
+  rfs_submenu_option '0|Назад'
+  rfs_submenu_read || return 0
+  case "$RFS_SUBMENU_CHOICE" in
+   1) rfs_submenu_action swap status --human "$RFS_LANG";;
+   2) read -r -p "$(rfs_t 'Размер в ГиБ [auto / 1 / 2 / 4 / 8 / 16]: ')" value || return 0
+      rfs_submenu_action swap size "${value:-auto}";;
+   3) rfs_submenu_action swap enable;;
+   4) rfs_submenu_action swap disable;;
+   5) confirm "$(rfs_t 'Удалить управляемый SWAP?')" && rfs_submenu_action swap remove;;
+   6) read -r -p 'swappiness [0–200]: ' value || return 0
+      rfs_submenu_action swap swappiness "$value";;
+   7) read -r -p "$(rfs_t 'Политика [preserve / auto / manual]: ')" value || return 0
+      if [[ "$value" == manual ]]; then
+       read -r -p "$(rfs_t 'Размер в ГиБ [auto / 1 / 2 / 4 / 8 / 16]: ')" value || return 0
+       rfs_submenu_action swap policy manual "$value"
+      else
+       rfs_submenu_action swap policy "${value:-preserve}"
+      fi;;
+   0|'') return 0;;
+   *) rfs_submenu_action info 'Неизвестный пункт';;
+  esac
+ done
+}
+
 rfs_migration_menu(){
  local choice
  while :; do
@@ -370,6 +405,7 @@ rfs_menu(){
     19) proxy_menu || info "STATE: FAIL / RC=$?";;
     20) backup_menu || info "STATE: FAIL / RC=$?";;
     22) rfs_migration_menu || info "STATE: FAIL / RC=$?";;
+    23) rfs_swap_menu || info "STATE: FAIL / RC=$?";;
     21) rfs_action apt_refresh;;
     11) rfs_action rfs_install_third_party 3x-ui;;
     12) rfs_action rfs_install_third_party lucx-ui;;
@@ -377,7 +413,7 @@ rfs_menu(){
     14) rfs_action rfs_install_third_party mtproxyl;;
     *) info 'Неизвестный пункт';;
    esac
-   case "$choice" in 9|17|18|19|20|22) ;; *) rfs_pause;; esac
+   case "$choice" in 9|17|18|19|20|22|23) ;; *) rfs_pause;; esac
   done
   # Return a distinct status after alternate-screen EXIT cleanup.
   # Parent shell execs fresh code instead of reusing previously sourced functions.

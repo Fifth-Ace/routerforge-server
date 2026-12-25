@@ -42,6 +42,8 @@ jobs:
         run: sudo env RFS_REQUIRE_SFTP=1 /usr/bin/python3 -B tests/test_managed_sftp.py -v
       - name: Prepared recovery deployment / real filesystem copy and Compose contract
         run: sudo /usr/bin/python3 -B tests/test_recovery_deploy.py -v
+      - name: Managed swapfile lifecycle and recovery exclusions
+        run: sudo env RFS_TEST_SWAP=1 /usr/bin/python3 -B tests/test_swap_manager.py -v
       - name: Server environment migration / package, database and native service contracts
         run: sudo /usr/bin/python3 -B tests/test_environment_recovery.py -v
       - name: W4.16A web data merge and standalone container contracts

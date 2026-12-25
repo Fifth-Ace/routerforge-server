@@ -203,6 +203,18 @@ RFS_EN['Подтвердить выполнение установщика']='Co
 RFS_EN['Внешний установщик может изменить firewall, Docker, сервисы и порты.']='External installer may change firewall, Docker, services and ports.'
 RFS_EN['RouterForge Server не контролирует изменения, выполняемые внешним проектом.']='RouterForge Server does not control changes performed by the external project.'
 
+RFS_EN['Управление SWAP']='SWAP Manager'
+RFS_EN['Состояние SWAP']='SWAP status'
+RFS_EN['Выбрать размер SWAP']='Set SWAP size'
+RFS_EN['Включить управляемый SWAP']='Enable managed SWAP'
+RFS_EN['Отключить управляемый SWAP']='Disable managed SWAP'
+RFS_EN['Удалить управляемый SWAP']='Remove managed SWAP'
+RFS_EN['Удалить управляемый SWAP?']='Remove managed SWAP?'
+RFS_EN['Настроить swappiness']='Set swappiness'
+RFS_EN['Политика SWAP при восстановлении']='SWAP recovery policy'
+RFS_EN['Размер в ГиБ [auto / 1 / 2 / 4 / 8 / 16]: ']='Size in GiB [auto / 1 / 2 / 4 / 8 / 16]: '
+RFS_EN['Политика [preserve / auto / manual]: ']='Policy [preserve / auto / manual]: '
+
 rfs_t(){
  if [[ "$RFS_LANG" == en && -n "${RFS_EN[$1]+present}" ]]; then
    printf '%s' "${RFS_EN[$1]}"
