@@ -87,6 +87,10 @@ class SwapPolicy(unittest.TestCase):
             backup.deploy_copy_item(root,{'name':'/srv/app'},path)
             self.assertEqual((path/'srv/app/live').read_text(),'application')
             self.assertFalse((path/'srv/app/old swap').exists())
+            (app/'added').write_text('application update')
+            backup.env_merge_restore(root,{'name':'/srv/app','policy':'missing-only'},path,{})
+            self.assertEqual((path/'srv/app/added').read_text(),'application update')
+            self.assertFalse((path/'srv/app/old swap').exists())
 
 
 @unittest.skipUnless(os.environ.get('RFS_TEST_SWAP')=='1','disposable Linux kernel fixture')

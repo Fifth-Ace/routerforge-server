@@ -525,7 +525,10 @@ class Networks(unittest.TestCase):
                 folder=base/'opt/demo';folder.mkdir(parents=True)
                 (folder/'current').symlink_to('app')
             (root/'opt/demo/app').write_text('ok')
-            with patch.object(b,'deploy_rsync',lambda a,z,c:shutil.copytree(a,z,symlinks=True,dirs_exist_ok=True)),patch.object(b,'deploy_sqlite',return_value=0):
+            def copy_fixture(source,dest,call,excludes=()):
+                self.assertFalse(excludes)
+                shutil.copytree(source,dest,symlinks=True,dirs_exist_ok=True)
+            with patch.object(b,'deploy_rsync',copy_fixture),patch.object(b,'deploy_sqlite',return_value=0):
                 item=dict(name='/opt/demo',policy='missing-only')
                 b.env_merge_restore(root,item,target,{})
                 self.assertEqual(os.readlink(folder/'current'),'app')
