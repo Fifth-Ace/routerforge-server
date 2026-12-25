@@ -80,7 +80,8 @@ result=$(bash -c '
   rfs_update_status_text
   printf "\nSTATE=%s\n" "$RFS_UPDATE_STATE"
 ' _ "$D/manager-lib-p7.sh" "$D/version-state")
-grep -q 'Установлена: 1.1.0 (aaaaaaaaaaaa)' <<< "$result"
+installed_version=$(sed -n 's/^VERSION=//p' manager.sh)
+grep -Fq "Установлена: $installed_version (aaaaaaaaaaaa)" <<< "$result"
 grep -q 'Доступна: 0.1.1-dev (bbbbbbbbbbbb)' <<< "$result"
 grep -q 'STATE=available' <<< "$result"
 result=$(bash -c '
