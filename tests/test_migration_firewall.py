@@ -876,9 +876,16 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
             args=dict(id=ident,op='retry',mode='token',user='root',source='fixture',host=self.host,
                       transport=ssh,run=folder.name,port=grant['port'],defer=True)
             publish=m.clone_publish
+            probe_sqlite=m.open_sqlite
+            def sqlite_at_source_root(remote):
+                # The test sender exports a directory as /. Report the same
+                # source-relative paths that rsync placed in the staging tree.
+                return ['/'+Path(path).relative_to(source).as_posix() for path in probe_sqlite(remote)
+                        if Path(path).is_relative_to(source)]
             with contextlib.ExitStack() as stack:
                 for key,value in dict(ROOT=self.root,UNIT_DIR=job/'units',clone_publish=lambda *args:publish(*args,target)).items():
                     stack.enter_context(patch.object(m,key,value))
+                stack.enter_context(patch.object(m,'open_sqlite',sqlite_at_source_root))
                 for key in ('sync','portable_apps','prepare_apt','prepare_tools','host_advisories','import_logical'):
                     stack.enter_context(patch.object(m,key,side_effect=AssertionError(key)))
                 stack.enter_context(patch.object(backup,'runs',return_value=[]))
@@ -896,7 +903,9 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
                 self.assertTrue(any(history in line for line in status['log']))
                 self.assertEqual(view['sqlite'],1)
                 self.assertEqual(view['sqliteWarningCount'],1)
+                self.assertEqual(m.api_read(job/'sqlite-check.json')['activeErrors'],[])
                 saved=m.api_read(self.root/'current.json')
+                self.assertIn('/'+live,saved['activeSQLite'])
                 saved.update(cloneBlocked=True)
                 backup.atomic_json(self.root/'current.json',saved)
                 with patch.object(m,'platform_pair',return_value={}),patch.object(m,'clone_platform',return_value=True):

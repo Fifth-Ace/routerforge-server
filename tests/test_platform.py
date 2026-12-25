@@ -1,6 +1,7 @@
 """Application-level release matrix, not a systemd or kernel acceptance test."""
 import os
 from pathlib import Path
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -142,6 +143,8 @@ def exercise_saved_prepare(root,release,source_apt):
     def command(*args):
         if args[0]=='ssh':
             if 'dpkg-query' in args[-1]:return source_apt()
+            words=shlex.split(args[-1])
+            if words[:4]==['python3','-I','-S','-c']:return actual(*words)
             return 'src'
         if args[0]=='systemctl':return 'inactive'
         if args[0]=='cat' and args[1]=='/etc/machine-id':return 'dst'
