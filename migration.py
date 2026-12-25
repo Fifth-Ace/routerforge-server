@@ -1889,67 +1889,51 @@ def resources(stage,paths):
 
 
 def open_sqlite(remote):
-    # Collect evidence before stopping writers. No database contents cross SSH.
-    return json.loads(remote('python3','-I','-S','-c',r"""
-import glob,json,os
-paths=set()
-for fd in glob.iglob('/proc/[0-9]*/fd/*'):
-    try:p=os.readlink(fd)
-    except OSError:continue
-    for suffix in ('-wal','-shm','-journal'):
-        if p.endswith(suffix):p=p[:-len(suffix)]
-    if p.startswith('/') and p.lower().endswith(('.db','.sqlite','.sqlite3')):paths.add(p)
-print(json.dumps(sorted(paths)))
-"""))
+    import backup
+    return backup.sqlite_open_paths(remote)
 
 
-def sqlite_snapshot_check(path,job):
-    import sqlite3,tempfile,shutil
-    # SQLite can create SHM or recover a journal even during a read check.
-    # Run recovery against a private copy and never reuse a stale SHM index.
-    with tempfile.TemporaryDirectory(dir=job) as tmp:
-        sidecars=[Path(str(path)+suffix) for suffix in ('-wal','-journal')]
-        if any(exists(p) for p in sidecars):
-            for item in [path,*sidecars]:
-                if not exists(item):continue
-                if item.is_symlink() or not item.is_file():return 'invalid sidecar'
-                shutil.copyfile(item,Path(tmp)/item.name)
-            uri=(Path(tmp)/path.name).as_uri()+'?mode=rw'
-        else:
-            uri=path.as_uri()+'?mode=ro&immutable=1'
-        try:
-            db=sqlite3.connect(uri,uri=True)
-            try:
-                db.execute('PRAGMA trusted_schema=OFF')
-                if db.execute('PRAGMA quick_check(1)').fetchone()!=('ok',):return 'quick_check'
-                db.execute('SELECT count(*) FROM sqlite_schema').fetchone()
-            finally:db.close()
-        except sqlite3.DatabaseError as exc:
-            code=getattr(exc,'sqlite_errorcode',0)&255
-            if code in (sqlite3.SQLITE_IOERR,sqlite3.SQLITE_FULL,sqlite3.SQLITE_CANTOPEN):raise
-            return getattr(exc,'sqlite_errorname','SQLite error')
-
-
-def clone_sqlite(job,active):
+def clone_sqlite(job,active,paths=('/',)):
     import backup
     stage=job/'stage'
     warnings=[]
     failed=[]
     verified=0
-    active=set(active)
-    for base,dirs,files in os.walk(stage):
-        directory=Path(base)
-        for name in files:
-            path=directory/name
-            if path.suffix.lower() not in ('.sqlite','.db','.sqlite3') or path.is_symlink() or not path.is_file():continue
-            with path.open('rb') as stream:
-                if stream.read(16)!=b'SQLite format 3\0':continue
-            problem=sqlite_snapshot_check(path,job)
-            if problem:
-                rel='/'+str(path.relative_to(stage))
-                warning=rel+' / '+problem
-                (failed if rel in active else warnings).append(warning)
-            else:verified+=1
+    roots={PurePosixPath(name) for name in paths}
+    roots={path for path in roots if roots.isdisjoint(path.parents)}
+    excluded={PurePosixPath(name) for name in (*CLONE_HOST,*(api_read(job/'clone-excludes.json') or ()))
+              if name.startswith('/')}
+    def included(path):
+        logical=PurePosixPath(path)
+        lineage=(logical,*logical.parents)
+        return not roots.isdisjoint(lineage) and excluded.isdisjoint(lineage)
+    def scan_error(exc):
+        raise exc
+    pending={name for name in active if included(name)}
+    for root in sorted(roots):
+        folder=stage.joinpath(*root.parts[1:])
+        if folder.resolve()!=folder or not folder.exists():continue
+        tree=os.walk(folder,onerror=scan_error) if folder.is_dir() else [(folder.parent,[],[folder.name])]
+        for base,dirs,files in tree:
+            directory=Path(base)
+            dirs[:]=[d for d in dirs if included('/'+(directory/d).relative_to(stage).as_posix())]
+            for name in files:
+                path=directory/name
+                if path.suffix.lower() not in backup.SQLITE_SUFFIXES:continue
+                rel='/'+path.relative_to(stage).as_posix()
+                if path.is_symlink() or not path.is_file() or not included(rel):continue
+                was_active=rel in pending
+                pending.discard(rel)
+                with path.open('rb') as stream:
+                    header_ok=stream.read(len(backup.SQLITE_HEADER))==backup.SQLITE_HEADER
+                if not header_ok:
+                    if was_active:failed.append(rel+' / invalid SQLite header')
+                    continue
+                problem=backup.sqlite_snapshot_check(path,job)
+                if problem:
+                    (failed if was_active else warnings).append(rel+' / '+problem)
+                else:verified+=1
+    failed.extend(name+' / missing staged database' for name in sorted(pending))
     backup.atomic_json(job/'sqlite-check.json',dict(verified=verified,warnings=warnings,activeErrors=failed))
     view_update(job,sqlite=verified,sqliteWarnings=warnings[:100],sqliteWarningCount=len(warnings))
     return ['SQLite / '+item for item in failed]
@@ -1992,30 +1976,6 @@ def publish_retry(job,s):
         if len(fields)==2 and fields[-1] in API_PHASES and fields[-1] not in ('retry','recovering'):
             if not phases or phases[-1]!=fields[-1]:phases.append(fields[-1])
     return phases[-3:]==['final','resume-source','publish']
-
-
-def verify_sqlite(stage,paths):
-    import sqlite3
-    verified=0
-    for name in paths:
-        if name.startswith(('/var/lib/docker','/var/lib/containerd')):
-            continue
-        base = stage/name[1:]
-        if base.is_symlink() or not base.exists():
-            continue
-        for path in base.rglob('*') if base.is_dir() else [base]:
-            if path.suffix.lower() not in ('.sqlite','.db','.sqlite3') or path.is_symlink() or not path.is_file():
-                continue
-            with path.open('rb') as stream:
-                if stream.read(16)!=b'SQLite format 3\0':
-                    continue
-            db = sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)
-            try:
-                require(db.execute('PRAGMA quick_check(1)').fetchone()==('ok',),'SQLite integrity: '+str(path))
-            finally:
-                db.close()
-            verified+=1
-    return verified
 
 
 def resume_timer(ident,enable):
@@ -2093,16 +2053,11 @@ def stop_destination(s,src):
 
 
 def unit_status(cmd,unit):
-    props = cmd('systemctl','show','-p',
-                'ActiveState,ConditionResult,Type,Result,ExecMainStatus,ExecMainStartTimestampMonotonic,NRestarts',
-                unit)
-    data = dict(line.split('=',1) for line in props.splitlines() if '=' in line)
+    import backup
+    props = cmd('systemctl','show','-p',backup.SYSTEMD_START_PROPERTIES+',NRestarts',unit)
+    data = backup.systemd_properties(props)
     require(data.get('ConditionResult')!='no',unit+' skipped by systemd condition')
-    if data.get('ActiveState')!='active':
-        require(data.get('ActiveState')=='inactive' and unit.endswith('.service') and
-                data.get('Type')=='oneshot' and data.get('Result')=='success' and
-                data.get('ExecMainStatus')=='0' and int(data.get('ExecMainStartTimestampMonotonic','0'))>0,
-                unit+' '+data.get('ActiveState','unavailable'))
+    require(backup.systemd_unit_ready(unit,data),unit+' '+data.get('ActiveState','unavailable'))
     return data.get('NRestarts','0')
 
 
@@ -2987,12 +2942,11 @@ def startup_groups(units):
 
 
 def successful_oneshot(cmd,unit):
+    import backup
     if not unit.endswith('.service'):
         return False
     data = cmd('systemctl','show','-p','Type,ConditionResult,Result,ExecMainStatus,ExecMainStartTimestampMonotonic',unit)
-    values = dict(line.split('=',1) for line in data.splitlines() if '=' in line)
-    return (values.get('ConditionResult')!='no' and values.get('Type')=='oneshot' and values.get('Result')=='success' and
-            values.get('ExecMainStatus')=='0' and int(values.get('ExecMainStartTimestampMonotonic','0'))>0)
+    return backup.systemd_oneshot_completed(backup.systemd_properties(data))
 
 
 def control(cmd,units,stop,ident):
@@ -3299,21 +3253,39 @@ def clone_platform(pair):
 
 
 def clone_exclusions(remote):
+    import backup
     # Inspect the actual mount tree on each pass. Do not use -x: /home,
     # /srv and application volumes can be separate persistent filesystems.
     temporary={'proc','sysfs','devpts','devtmpfs','tmpfs','ramfs','cgroup','cgroup2','securityfs',
                'debugfs','tracefs','pstore','mqueue','bpf','configfs','hugetlbfs','fusectl','autofs',
                'binfmt_misc','efivarfs','nsfs','rpc_pipefs'}
     excluded=set(CLONE_RUNTIME+CLONE_CONTROL)
+    excluded.update(backup.swap_files(remote('cat','/proc/swaps'),remote('cat','/etc/fstab')))
+    excluded.update(clone_target_swap(Path('/'))[0])
     for line in remote('cat','/proc/self/mountinfo').splitlines():
         left,right=line.split(' - ',1)
-        path=re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),left.split()[4])
+        path=backup.linux_path(left.split()[4])
         kind=right.split()[0]
         if path=='/':continue
         if kind in temporary or (kind=='overlay' and path.endswith('/merged')) or (
                 kind=='squashfs' and path.startswith('/snap/')):
             excluded.add(path)
     return sorted(excluded)
+
+
+def clone_target_swap(target):
+    import backup
+    swaps=backup.read_swap_file(Path('/proc/swaps')) if target==Path('/') else ''
+    return backup.swap_files(swaps,backup.read_swap_file(target/'etc/fstab')),backup.active_swap(swaps)
+
+
+def clone_preserved(job,target):
+    return set(api_read(job/'clone-excludes.json')) | clone_target_swap(target)[0]
+
+
+def verify_clone_swap(target,before):
+    after=clone_target_swap(target)[1]
+    require(all(after.get(path)==kind for path,kind in before.items()),'Destination swap is no longer active')
 
 
 def clone_filters(excluded):
@@ -3350,7 +3322,8 @@ def begin_clone(job,state,src,dst,remote,phase):
 
 
 def clone_rsync(excluded):
-    return ['rsync','-aHAXS','--numeric-ids','--partial','--checksum','--delete-delay',
+    from backup import RECOVERY_RSYNC
+    return [*RECOVERY_RSYNC,'--partial','--checksum','--delete-delay',
             '--info=progress2',*clone_filters(excluded)]
 
 
@@ -3474,9 +3447,9 @@ def rows_tab(text):
 def clone_plan(stage,target,job,changed=None):
     # Build a NUL-delimited plan before touching the destination. Do not copy
     # a directory recursively from this plan: every child must pass separately.
-    protect=CLONE_RUNTIME+CLONE_HOST+CLONE_CONTROL+('/etc/ufw','/usr/lib/modules',
+    protect=set(CLONE_RUNTIME+CLONE_HOST+CLONE_CONTROL+('/etc/ufw','/usr/lib/modules',
         '/var/lib/dpkg','/etc/default/nginx','/etc/passwd','/etc/shadow','/etc/group','/etc/gshadow',
-        '/etc/passwd-','/etc/shadow-','/etc/group-','/etc/gshadow-')
+        '/etc/passwd-','/etc/shadow-','/etc/group-','/etc/gshadow-')) | clone_preserved(job,target)
     protected_packages=set(api_read(job/'clone-keep.json'))
     plan=job/('clone-plan' if changed is None else 'activation-plan')
     parents={parent for rel in changed for parent in rel.parents} if changed is not None else set()
@@ -3508,6 +3481,7 @@ def clone_plan(stage,target,job,changed=None):
 
 def clone_apply(stage,target,job):
     import fcntl,contextlib
+    swaps=clone_target_swap(target)[1]
     db=target/'var/lib/dpkg'
     with contextlib.ExitStack() as stack:
         for name in ('lock-frontend','lock'):
@@ -3516,11 +3490,13 @@ def clone_apply(stage,target,job):
         require((db/'status').read_bytes()==(job/'status.before').read_bytes() and
                 not any((db/'updates').glob('[0-9]*')),'Destination packages changed')
         install_clone(stage,target,job,db)
+        verify_clone_swap(target,swaps)
 
 
 def copy_clone_changes(stage,target,job,rollback,changed=None):
+    from backup import RECOVERY_RSYNC
     plan=clone_plan(stage,target,job,changed)
-    call('rsync','-aHAXS','--numeric-ids',*clone_owner_args(job),'--checksum','--no-recursive','--dirs',
+    call(*RECOVERY_RSYNC,*clone_owner_args(job),'--checksum','--no-recursive','--dirs',
          '--no-implied-dirs','--from0','--files-from='+str(plan),'--delay-updates',
          '--backup','--backup-dir='+str(rollback),str(stage)+'/',str(target)+'/')
     clone_acls(stage,target,plan,job)
@@ -3832,6 +3808,7 @@ def activation_changes(job):
 
 def refresh_activation(job,s,src,dst,target=Path('/')):
     stage=job/'stage'
+    swaps=clone_target_swap(target)[1]
     expected=api_read(job/'clone-versions.json')
     policy=api_read(job/'clone-packages.json')
     retained=set(policy['retained'])
@@ -3846,8 +3823,10 @@ def refresh_activation(job,s,src,dst,target=Path('/')):
     # Only retire previously published working files removed at the source.
     # Never recursively delete a directory or a destination-only file.
     published=set((job/'clone-plan').read_bytes().split(b'\0'))
+    preserve=clone_preserved(job,target)
     for rel in changed:
         if exists(stage/rel) or os.fsencode(rel) not in published:continue
+        if any('/'+path.as_posix() in preserve for path in (rel,*rel.parents)):continue
         dest=target/rel
         if not (dest.is_file() or dest.is_symlink()):continue
         require(dest.parent.resolve()==dest.parent,'Unsafe target parent: '+str(rel))
@@ -3856,6 +3835,7 @@ def refresh_activation(job,s,src,dst,target=Path('/')):
         import shutil
         shutil.move(str(dest),str(saved))
     copy_clone_changes(stage,target,job,rollback,changed)
+    verify_clone_swap(target,swaps)
     (job/'activation-rsync.log').unlink()
     call('systemctl','daemon-reload')
     call('sshd','-t')
@@ -5082,10 +5062,13 @@ def main(lang,automatic=None,choice=None,api=None):
         if s['phase']=='deferred' and api and api['op']=='resume':
             require(clone_platform(platform_pair(remote,call)),'Full clone requires identical Ubuntu releases')
             s['defer']=True
-            if s.get('fullRoot') and s.get('published'):
+            sqlite_errors=api_read(job/'sqlite-check.json').get('activeErrors')
+            if s.get('fullRoot') and s.get('published') and not sqlite_errors:
                 require(s.get('source_live') and not s.get('fenced'),'Source recovery required')
                 phase('publish')
-            else:begin_clone(job,s,src,dst,remote,phase)
+            else:
+                if sqlite_errors:require(s.get('source_live') and not s.get('fenced'),'Source recovery required')
+                begin_clone(job,s,src,dst,remote,phase)
         full=s.get('fullRoot',False)
         if full:
             src.pop('portable',None)
@@ -5303,7 +5286,7 @@ def main(lang,automatic=None,choice=None,api=None):
             require(set(active)<=set(units),'Source service started during preparation, retry')
             units=s['units']=active
             sql_units=[u for u in units if SQL_UNIT.fullmatch(u)] if src.get('logical') else []
-            if full:s['activeSQLite']=open_sqlite(remote)
+            s['activeSQLite']=open_sqlite(remote)
             s['affected']=[]
             resume_timer(s['id'],True)
             if full and (s.get('activationRetry') or not s.get('defer',True) or api and api['op']=='activate'):
@@ -5356,8 +5339,11 @@ def main(lang,automatic=None,choice=None,api=None):
                     s['publishPending']=not s.get('releasing')
                     backup.atomic_json(state,s)
                 else:
-                    sqlite_count=verify_sqlite(stage,s['paths'])
-                    if api:view_update(job,sqlite=sqlite_count)
+                    if 'activeSQLite' not in s:
+                        s['activeSQLite']=open_sqlite(remote)
+                        backup.atomic_json(state,s)
+                    problems=clone_sqlite(job,s['activeSQLite'],s['paths'])
+                    if problems:raise ValueError(problems[0])
                 if not publish_workloads(s,src,dst,enabled,job,phase,api):return
             if s['phase']=='start':
                 if sql_units:

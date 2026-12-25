@@ -287,7 +287,7 @@ class DirectRFF(unittest.TestCase):
         plan={'sources':['/'],'excludes':[str(p) for p in Path('/').iterdir()]}
         b.direct_pack(plan,work,out,'fast',None);self.assertEqual(b.rff_verify(io.BytesIO(out.getvalue()),io.BytesIO(),work,None)['snapshot'],meta)
 
-    def recovery_fixture(self, key=None, unsafe=None):
+    def recovery_fixture(self, key=None, unsafe=None, configure=None):
         stage=self.root/'recovery-fixture';stage.mkdir();payload=stage/'payload'
         capture=payload/'var/lib/routerforge-server/backup-engine-capture'/('a'*32)
         capture.mkdir(parents=True)
@@ -302,6 +302,7 @@ class DirectRFF(unittest.TestCase):
         (stage/b.MARKER).write_text(json.dumps(meta))
         (capture/'manifest.json').write_text(json.dumps({'scope':{'mode':'full','sources':['/']},'databases':[]}))
         (capture/'system-inventory.json').write_text(json.dumps({'host':'fixture-source','os_release':'ID=ubuntu\nVERSION_ID="24.04"\n'}))
+        if configure is not None:configure(payload,capture)
         tarpath=self.root/'fixture.tar'
         subprocess.run(['tar','--format=pax','--numeric-owner','--acls','--xattrs','--sparse','-C',str(stage),'-cf',str(tarpath),b.MARKER,'payload'],check=True)
         if unsafe:
@@ -387,6 +388,52 @@ class DirectRFF(unittest.TestCase):
         self.assertFalse(plan['format']['encrypted']);self.assertFalse(plan['live_apply'])
         self.assertTrue((Path(plan['stage'])/'etc/app.conf').is_file())
         self.assertFalse(plan['os_compatible'])  # Legacy fixture has no architecture evidence.
+
+    def test_rff_and_live_restore_the_same_application_files(self):
+        import migration as m
+        job=self.root/'live';stage=job/'stage';stage.mkdir(parents=True)
+        relative='srv/sample'
+        damaged=b.SQLITE_HEADER+b'x'*256
+
+        def configure(payload,capture):
+            app=payload/relative;app.mkdir(parents=True)
+            config=app/'config';config.write_text('fixture configuration');config.chmod(0o640)
+            (app/'config.link').symlink_to('config')
+            os.link(config,app/'config.hard')
+            os.setxattr(config,'user.rf-fixture',b'config')
+            (app/'old.db').write_bytes(damaged)
+            live=app/'events.db3'
+            with contextlib.closing(sqlite3.connect(live)) as conn:
+                conn.execute('PRAGMA journal_mode=WAL')
+                conn.execute('CREATE TABLE events (id INTEGER)')
+                conn.execute('INSERT INTO events VALUES (391)');conn.commit()
+                live.chmod(0o640)
+                b.sqlite_copy(str(live),capture/'sqlite-000.db')
+                m.call(*m.clone_rsync([]),str(payload)+'/',str(stage)+'/')
+            meta=live.stat();live.unlink()
+            manifest=capture/'manifest.json';doc=json.loads(manifest.read_text())
+            doc['databases']=[dict(type='sqlite',file='sqlite-000.db',automatic=True,
+                                   source='/'+relative+'/events.db3',uid=meta.st_uid,gid=meta.st_gid,mode=0o640)]
+            manifest.write_text(json.dumps(doc))
+
+        ident,_=self.recovery_fixture(configure=configure)
+        plan=b.recovery_prepare(self.e,ident,self.storage,None,True)
+        archived=self.root/'archived-app';archived.mkdir()
+        b.deploy_rsync(Path(plan['stage'])/relative,archived)
+        self.assertEqual(m.clone_sqlite(job,['/'+relative+'/events.db3']),[])
+        self.assertIn('old.db',m.api_read(job/'sqlite-check.json')['warnings'][0])
+        target=self.root/'live-target';target.mkdir()
+        m.copy_clone_changes(stage,target,job,job/'rollback')
+        for app in (archived,target/relative):
+            self.assertEqual((app/'old.db').read_bytes(),damaged)
+            self.assertEqual((app/'config').read_text(),'fixture configuration')
+            self.assertTrue((app/'config').samefile(app/'config.hard'))
+            self.assertEqual(os.readlink(app/'config.link'),'config')
+            self.assertEqual(os.getxattr(app/'config','user.rf-fixture'),b'config')
+            meta=(app/'events.db3').stat()
+            self.assertEqual((meta.st_uid,meta.st_gid,meta.st_mode&0o777),(os.getuid(),os.getgid(),0o640))
+            with contextlib.closing(sqlite3.connect(app/'events.db3')) as conn:
+                self.assertEqual(conn.execute('SELECT id FROM events').fetchall(),[(391,)])
 
     def test_recovery_remote_read_only(self):
         import shlex

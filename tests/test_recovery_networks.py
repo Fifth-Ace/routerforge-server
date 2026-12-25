@@ -910,6 +910,9 @@ class Networks(unittest.TestCase):
             manifest=dict(databases=[]);plan=dict(excludes=[])
             with patch.object(b,'sqlite_candidates',return_value=['/missing-test.db']),patch.object(b,'local_sql',return_value=[]):
                 b.auto_databases(dict(sqlite=[],mysql=[],postgresql=[]),plan,Path(tmp),manifest)
+                with patch.object(b,'sqlite_open_paths',return_value=['/missing-test.db']):
+                    with self.assertRaisesRegex(b.Failure,'SQLITE_ACTIVE_CAPTURE_FAILED'):
+                        b.auto_databases(dict(sqlite=[],mysql=[],postgresql=[]),plan,Path(tmp),manifest)
             self.assertFalse(plan['excludes']);self.assertTrue(manifest['capture_warnings'])
 
     def test_files_and_timer(self):

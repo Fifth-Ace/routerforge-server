@@ -802,7 +802,7 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
         broken=bytearray((source/live).read_bytes())
         broken[100]=0xff
         write(source,history,'').write_bytes(broken)
-        with self.assertRaises((ValueError,sqlite3.DatabaseError)):m.verify_sqlite(source,['/'+history])
+        self.assertIsNotNone(backup.sqlite_snapshot_check(source/history))
         self.assertEqual(db.execute('pragma journal_mode=wal').fetchone()[0],'wal')
         db.execute('insert into events values (391)')
         db.commit()

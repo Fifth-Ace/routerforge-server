@@ -867,16 +867,61 @@ class Planner(unittest.TestCase):
             self.assertEqual(fatal.call_count,1)
 
     def test_sqlite_integrity(self):
-        import sqlite3
+        import backup, contextlib, sqlite3
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            db = sqlite3.connect(root/'app.db')
-            db.execute('create table t(v)')
-            db.close()
-            m.verify_sqlite(root,['/app.db'])
-            (root/'app.db').write_bytes(b'SQLite format 3\0'+b'x'*256)
-            with self.assertRaises(sqlite3.DatabaseError):
-                m.verify_sqlite(root,['/app.db'])
+            job = Path(d).resolve()
+            root = job/'stage'/'app'
+            root.mkdir(parents=True)
+            path = root/'live.db3'
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute('pragma journal_mode=wal')
+                db.execute('create table t(v)')
+                db.execute('insert into t values(19)')
+                db.commit()
+                (root/'old.db').write_bytes(backup.SQLITE_HEADER+b'x'*256)
+                sidecar = root/'live.db3-wal'
+                before = sidecar.read_bytes()
+                active = ['/app/live.db3', '/out-of-scope/other.db']
+                self.assertEqual(m.clone_sqlite(job,active,['/app']),[])
+                report = m.api_read(job/'sqlite-check.json')
+                self.assertEqual(report['verified'],1)
+                self.assertEqual(len(report['warnings']),1)
+                self.assertEqual(sidecar.read_bytes(),before)
+            path.write_bytes(b'bad header')
+            self.assertRegex(m.clone_sqlite(job,active,['/app'])[0],'/app/live.db3 / invalid SQLite header')
+            path.unlink()
+            self.assertRegex(m.clone_sqlite(job,active,['/app'])[0],'/app/live.db3 / missing staged database')
+
+    def test_swap_paths_stay_owned_by_destination(self):
+        import backup
+        swaps = 'Filename Type Size Used Priority\n/active\\040swap file 1024 0 -2\n/dev/vdb partition 1024 0 -3\n'
+        fstab = '/opt/disabled\\040swap none swap defaults 0 0\nUUID=123 none swap defaults 0 0\n'
+        self.assertEqual(backup.swap_files(swaps,fstab),
+                         {'/active swap','/opt/disabled swap','/swapfile','/swap.img'})
+        with tempfile.TemporaryDirectory() as d:
+            job = Path(d).resolve()
+            stage = job/'stage'
+            stage.mkdir()
+            target = job/'target'
+            (target/'etc').mkdir(parents=True)
+            (target/'etc/fstab').write_text(fstab)
+            snapshot = {('/proc/swaps',):swaps,('/etc/fstab',):'',
+                        ('/proc/self/mountinfo',):'1 0 8:1 / / rw - ext4 /dev/vda rw\n'}
+            exclusions = m.clone_exclusions(lambda command, *args: snapshot[args])
+            backup.atomic_json(job/'clone-excludes.json',exclusions)
+            (stage/'opt').mkdir()
+            for name in ('swapfile','active swap','opt/disabled swap','opt/application'):
+                (stage/name).write_bytes(b'legacy staged bytes')
+            plan = m.clone_plan(stage,target,job).read_bytes().split(b'\0')
+            self.assertIn(b'opt/application',plan)
+            for name in (b'swapfile',b'active swap',b'opt/disabled swap'):
+                self.assertNotIn(name,plan)
+        before = backup.active_swap(swaps)
+        with patch.object(m,'clone_target_swap',return_value=(set(),before)):
+            m.verify_clone_swap(Path('/'),before)
+        with patch.object(m,'clone_target_swap',return_value=(set(),{})):
+            with self.assertRaisesRegex(ValueError,'Destination swap is no longer active'):
+                m.verify_clone_swap(Path('/'),before)
 
     def test_failback_independent_starts_conditions_and_api(self):
         events=[]
@@ -972,7 +1017,7 @@ class Planner(unittest.TestCase):
         self.exercise_cutover(True,prepared=True)
 
     def exercise_cutover(self,pause,prepared=False):
-        import contextlib
+        import backup, contextlib
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
             root = Path(work)
@@ -984,9 +1029,9 @@ class Planner(unittest.TestCase):
                     return root
                 p.mkdir(exist_ok=True)
                 return p
-            fake = SimpleNamespace(Engine=lambda:None,runs=lambda e:[],private_dir=private,
-                                   atomic_json=atomic,utc=lambda:'test')
-            stack.enter_context(patch.dict(sys.modules,backup=fake,software_inventory=SimpleNamespace()))
+            stack.enter_context(patch.multiple(backup,Engine=lambda:None,runs=lambda e:[],
+                                                private_dir=private,atomic_json=atomic,utc=lambda:'test'))
+            stack.enter_context(patch.dict(sys.modules,software_inventory=SimpleNamespace()))
             stack.enter_context(patch.object(m,'migration_lock',lambda r:contextlib.nullcontext()))
             job = root/('a'*32)
             job.mkdir()
@@ -1003,6 +1048,8 @@ class Planner(unittest.TestCase):
             active = {'src':True,'dst':False}
             def cmd(*args):
                 if args[0]=='ssh':
+                    if args[-1].startswith('python3 -I -S -c'):
+                        return '[]'
                     if args[-1].startswith('systemctl list-units'):
                         return '\n'.join(u+' loaded active running' for u in ('demo.service','demo.timer','cron.service'))
                     if args[-1].startswith('find '):

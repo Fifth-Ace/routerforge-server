@@ -32,7 +32,7 @@ class Environment(unittest.TestCase):
         self.status(self.target,[('nginx','optional','1.30')]);self.inv['commands']={'manual_packages':{'ok':True,'output':'jq\nnginx\nlinux-image-generic\nopenssh-server\nbash\n'}};self.write_inventory()
         rows=[x for x in self.plan()['items'] if x['kind']=='package'];self.assertEqual([(x['name'],x['source_version']) for x in rows],[('jq','1.7')]);self.assertEqual(rows[0]['state'],'ready')
     def test_apt_refuses_existing_package_upgrade_or_removal(self):
-        for preview in ('Inst libc6 [2.39] (2.40 Ubuntu)', 'Remv existing [1]', 'Inst openssh-server (1 Ubuntu)'):
+        for preview in ('Inst libc6 [2.39] (2.40 Ubuntu)', 'Remv existing [1]', 'Purg existing [1]', 'Inst openssh-server (1 Ubuntu)'):
             calls=[]
             def call(a,**kw):calls.append(a);return preview if '-s' in a else None
             with self.assertRaisesRegex(b.Failure,'DEPLOY_APT_WOULD_'):b.env_apt_apply(['jq'],call)
@@ -41,7 +41,7 @@ class Environment(unittest.TestCase):
         calls=[]
         def call(a,**kw):
             calls.append(a)
-            if '-s' in a:return 'Inst jq (1.7 Ubuntu)\nConf jq (1.7 Ubuntu)\n'
+            if '-s' in a:return 'Inst jq (1.7 Ubuntu)\nInst libudev1:amd64 (255 Ubuntu)\nConf jq (1.7 Ubuntu)\n'
             if a[0]=='dpkg-query':return 'install ok installed'
         b.env_apt_apply(['jq'],call)
         install=next(a for a in calls if '-y' in a);self.assertIn('--no-remove',install);self.assertIn('--no-upgrade',install);self.assertIn('jq',install)
@@ -63,13 +63,14 @@ class Environment(unittest.TestCase):
         item={'kind':'unit','name':'fixture.service','executable':'/srv/app/file','enabled':True};calls=[]
         def call(a,**kw):
             calls.append(a)
-            if 'show' in a:return 'not-found\n'
-            if 'is-active' in a:return 'failed\n'
+            if '--property=LoadState' in a:return 'not-found\n'
+            if 'show' in a:return 'ActiveState=failed\n'
         with self.assertRaisesRegex(b.Failure,'DEPLOY_UNIT_NOT_ACTIVE'):b.env_restore_unit(self.root,item,self.target,call)
         self.assertFalse((self.target/'etc/systemd/system/fixture.service').exists());self.assertTrue(any('stop' in a for a in calls));self.assertTrue(exe.exists())
         def good(a,**kw):
-            if 'show' in a:return 'not-found\n'
-            if 'is-active' in a:return 'active\n'
+            if '--property=LoadState' in a:return 'not-found\n'
+            if 'show' in a:
+                return 'ActiveState=inactive\nType=oneshot\nConditionResult=yes\nResult=success\nExecMainStatus=0\nExecMainStartTimestampMonotonic=120\n'
         self.assertTrue(b.env_restore_unit(self.root,item,self.target,good)['active']);self.assertEqual((self.target/'etc/systemd/system/fixture.service').read_bytes(),src.read_bytes())
     def test_db_existing_not_overwritten(self):
         (self.manifest.parent/'postgresql-000.dump').write_bytes(b'dump');self.manifest.write_text(json.dumps({'databases':[{'type':'postgresql','database':'app','file':'postgresql-000.dump'}]}));_,_,inv=b.deploy_stage(self.e,self.stage)

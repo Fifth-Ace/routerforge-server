@@ -10,6 +10,42 @@ New actions:
 
 Storage operations, job execution, snapshot checking and restoration use existing engine validation and locks. Isolated restoration does not overwrite the running system. A system backup remains a file-level copy, not a bootable or atomic disk image. Recovery of a fresh VPS is a separate milestone. This update changes runtime code; use the standard controlled bootstrap update on a DEV VPS. Stable and existing live services are not changed by publishing DEV.
 
+## Shared recovery checks / Общие проверки восстановления
+
+Backup Center validates SQLite snapshots with the same integrity check as Live
+Migrator. A full backup snapshots open SQLite databases through SQLite's backup
+API. Live Migrator checks the cold rsync copy and replays WAL or rollback journals
+in private scratch space for validation. A missing or damaged database seen open
+before cutover blocks application activation. Damaged inactive copies are retained
+and reported as warnings. Resuming a deferred full migration after an active
+database error refreshes the existing staging tree from the source.
+
+Swap is target-owned. Backup Center excludes conventional, configured and active
+swap files. Full Live Migrator skips source swap files and preserves the target's
+swap files, partitions and `fstab`. It checks that target swap active before
+publication is still active afterwards. Configure swap on the target according to
+its storage and memory requirements. The RFF V2 archive format is unchanged.
+Recovery accepts an inactive systemd oneshot after systemd records a successful
+execution. APT recovery accepts additional runtime libraries selected by the
+resolver and retains its guards for existing packages and system services.
+
+Backup Center и Live Migrator используют общую проверку целостности SQLite.
+Полная копия снимает открытые базы через SQLite Backup API. Migrator проверяет
+холодную копию rsync и воспроизводит WAL или rollback-журнал только во временной
+закрытой папке. Отсутствие или повреждение базы, открытой перед переключением,
+блокирует запуск. Неактивные повреждённые копии сохраняются с предупреждением.
+Продолжение отложенной полной миграции после ошибки активной базы обновляет
+существующую копию с источника.
+
+Swap принадлежит назначению. Backup Center исключает стандартные, настроенные
+и активные swap-файлы. Полная миграция пропускает swap источника, сохраняет
+swap-файлы, разделы и `fstab` назначения и проверяет, что ранее активный swap
+остался активным. Размер и размещение swap определяет конфигурация назначения.
+Формат архивов RFF V2 сохранён.
+Успешно выполнившаяся задача systemd `oneshot` может числиться неактивной.
+APT разрешает установку дополнительных библиотек, выбранных решателем, и
+сохраняет ограничения на изменение установленных пакетов и системных служб.
+
 
 ## Portable Server RFF V2 / Переносимый серверный архив
 

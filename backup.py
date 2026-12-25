@@ -9,7 +9,7 @@ import fcntl
 import getpass
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -26,7 +26,11 @@ import signal
 ROOT = Path('/var/lib/routerforge-server/backup-engine')
 ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\Z')
 SNAPSHOT = re.compile(r'[0-9a-f]{64}\Z')
-EXCLUDED = ('/dev', '/proc', '/sys', '/run', '/tmp', '/var/tmp', '/mnt', '/media', '/lost+found', '/swapfile', '/swap.img')
+SWAP_FILES = ('/swapfile', '/swap.img')
+EXCLUDED = ('/dev', '/proc', '/sys', '/run', '/tmp', '/var/tmp', '/mnt', '/media', '/lost+found') + SWAP_FILES
+RECOVERY_RSYNC = ('rsync', '-aHAXS', '--numeric-ids')
+SQLITE_SUFFIXES = ('.db', '.sqlite', '.sqlite3', '.db3')
+SQLITE_HEADER = b'SQLite format 3\0'
 
 class Failure(Exception):
     pass
@@ -40,6 +44,36 @@ def need(ok, message):
 
 def within(path, root):
     return path == root or root in path.parents
+
+def linux_path(value):
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), value)
+
+
+def active_swap(swaps):
+    entries = {}
+    for line in swaps.splitlines():
+        fields = line.rsplit(None, 4)
+        if len(fields) >= 5 and fields[-4] in ('file', 'partition'):
+            entries[linux_path(fields[0])] = fields[-4]
+    return entries
+
+
+def swap_files(swaps, fstab):
+    files = set(SWAP_FILES)
+    files.update(path for path, kind in active_swap(swaps).items() if kind == 'file')
+    for line in fstab.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[2] == 'swap' and fields[0].startswith('/'):
+            files.add(linux_path(fields[0]))
+    return {path for path in files if path != '/' and path.startswith('/') and
+            str(PurePosixPath(path)) == path and '..' not in PurePosixPath(path).parts}
+
+
+def read_swap_file(path):
+    try:
+        return path.read_text(errors='surrogateescape')
+    except FileNotFoundError:
+        return ''
 
 def absolute(value):
     need(isinstance(value, str) and value.startswith('/') and not any(c in value for c in '\n\r\x00*?[]\\'), 'INVALID_PATH')
@@ -201,6 +235,8 @@ class Engine:
 
     def plan(self, mode, paths):
         excludes = [Path(p) for p in EXCLUDED] + [self.root, self.capture]
+        excludes.extend(Path(p) for p in swap_files(read_swap_file(Path('/proc/swaps')),
+                                                   read_swap_file(Path('/etc/fstab'))))
         for profile in self.list_profiles():
             if profile.get('backend','local')=='local':
                 repo=absolute(profile['repository']); excludes.append(repo)
@@ -401,6 +437,65 @@ def task_save(e, raw):
     return result
 
 
+def sqlite_open_paths(remote=None):
+    # Capture evidence before quiescing applications. Only paths cross SSH.
+    script = r"""
+import glob,json,os,stat,sys
+paths=set()
+seen=set()
+suffixes=tuple(sys.argv[1:])
+for fd in glob.iglob('/proc/[0-9]*/fd/*'):
+    try:p=os.readlink(fd)
+    except OSError:continue
+    for suffix in ('-wal','-shm','-journal'):
+        if p.endswith(suffix):p=p[:-len(suffix)]
+    if p in seen or not p.startswith('/') or not p.lower().endswith(suffixes):continue
+    seen.add(p)
+    try:
+        with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as db:
+            if stat.S_ISREG(os.fstat(db.fileno()).st_mode) and db.read(16)==b'SQLite format 3\0':paths.add(p)
+    except OSError:continue
+print(json.dumps(sorted(paths)))
+"""
+    args = ('-I', '-S', '-c', script, *SQLITE_SUFFIXES)
+    result = remote('python3', *args) if remote else subprocess.check_output(
+        (sys.executable, *args), text=True, timeout=60)
+    return json.loads(result)
+
+
+def sqlite_check(conn):
+    conn.execute('PRAGMA trusted_schema=OFF')
+    if conn.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
+        return 'quick_check'
+    conn.execute('SELECT count(*) FROM sqlite_schema').fetchone()
+    return None
+
+
+def sqlite_snapshot_check(path, work=None):
+    """Check a staged DB, recovering any sidecars only in private storage."""
+    sidecars = [Path(str(path) + suffix) for suffix in ('-wal', '-journal')]
+    try:
+        with contextlib.ExitStack() as stack:
+            if work is not None and any(os.path.lexists(p) for p in sidecars):
+                scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=work)))
+                for item in (path, *sidecars):
+                    if not os.path.lexists(item):
+                        continue
+                    if item.is_symlink() or not item.is_file():
+                        return 'invalid sidecar'
+                    shutil.copyfile(item, scratch / item.name)
+                uri = (scratch / path.name).as_uri() + '?mode=rw'
+            else:
+                uri = path.as_uri() + '?mode=ro&immutable=1'
+            conn = stack.enter_context(contextlib.closing(sqlite3.connect(uri, uri=True)))
+            return sqlite_check(conn)
+    except sqlite3.DatabaseError as exc:
+        code = getattr(exc, 'sqlite_errorcode', 0) & 255
+        if code in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN):
+            raise
+        return getattr(exc, 'sqlite_errorname', 'SQLite error')
+
+
 def sqlite_copy(source, target):
     need(absolute(source).is_file(), 'SQLITE_SOURCE_NOT_FILE')
     deadline = time.monotonic() + 1800
@@ -409,7 +504,7 @@ def sqlite_copy(source, target):
     with contextlib.closing(sqlite3.connect(Path(source).as_uri() + '?mode=ro', uri=True, timeout=5)) as src:
         with contextlib.closing(sqlite3.connect(target)) as dst:
             src.backup(dst, pages=256, progress=progress, sleep=0.1)
-            need(dst.execute('PRAGMA quick_check').fetchall() == [('ok',)], 'SQLITE_INTEGRITY_FAILED')
+            need(sqlite_check(dst) is None, 'SQLITE_INTEGRITY_FAILED')
 
 
 def dump_database(kind, name, target):
@@ -429,6 +524,28 @@ def dump_database(kind, name, target):
 
 
 FAILED_SERVICES=['systemctl','list-units','--state=failed','--type=service','--plain','--no-legend','--no-pager','--full']
+SYSTEMD_START_PROPERTIES='ActiveState,ConditionResult,Type,Result,ExecMainStatus,ExecMainStartTimestampMonotonic'
+
+
+def systemd_properties(output):
+    return dict(line.split('=',1) for line in output.splitlines() if '=' in line)
+
+
+def systemd_oneshot_completed(data):
+    started=data.get('ExecMainStartTimestampMonotonic','').lstrip('0')
+    return (data.get('ConditionResult')!='no' and data.get('Type')=='oneshot' and
+            data.get('Result')=='success' and data.get('ExecMainStatus')=='0' and started.isascii() and started.isdecimal())
+
+
+def systemd_unit_ready(name,data):
+    state=data.get('ActiveState')
+    return data.get('ConditionResult')!='no' and (state=='active' or
+            state=='inactive' and name.endswith('.service') and systemd_oneshot_completed(data))
+
+
+def verify_started_unit(name,call):
+    output=call(['systemctl','show','-p',SYSTEMD_START_PROPERTIES,name],capture=True,timeout=20)
+    need(systemd_unit_ready(name,systemd_properties(output)),'DEPLOY_UNIT_NOT_ACTIVE')
 
 
 def service_failures(output):
@@ -651,13 +768,12 @@ def full_server_plan(e, mountinfo=None):
     excludes.extend(storage_mounts)
     plan['excludes']=sorted({str(x) for x in excludes})
     mountinfo=Path('/proc/self/mountinfo').read_text(encoding='utf-8') if mountinfo is None else mountinfo
-    def unescape(v):return re.sub(r'\\([0-7]{3})',lambda m:chr(int(m.group(1),8)),v)
     rows=[]
     for line in mountinfo.splitlines():
         left,sep,right=line.partition(' - ')
         l=left.split();r=right.split()
         if sep and len(l)>=6 and len(r)>=3:
-            rows.append((Path(unescape(l[4])),l[2],unescape(l[3]),r[0],unescape(r[1])))
+            rows.append((Path(linux_path(l[4])),l[2],linux_path(l[3]),r[0],linux_path(r[1])))
     # The root must be present in mountinfo; do not silently make a partial plan.
     need(any(row[0]==Path('/') for row in rows),'FULL_SERVER_ROOT_MOUNT_MISSING')
     selected=[]; skipped=[]; seen={(dev,fsroot) for target,dev,fsroot,fstype,source in rows if target==Path('/')}
@@ -696,14 +812,14 @@ def sqlite_candidates(plan,notes):
         for parent,dirs,files in os.walk(base,onerror=problem):
             dirs[:]=[d for d in dirs if os.path.join(parent,d) not in excludes and os.path.join(parent,d) not in blocked and os.path.join(parent,d) not in ('/var/lib/containerd','/var/lib/docker/overlay2','/var/lib/docker/buildkit','/var/lib/docker/image')]
             for leaf in files:
-                if not leaf.lower().endswith(('.db','.sqlite','.sqlite3','.db3')):continue
+                if not leaf.lower().endswith(SQLITE_SUFFIXES):continue
                 path=os.path.join(parent,leaf)
                 if path in excludes or path in boundaries:continue
                 try:
                     st=os.lstat(path)
                     if not stat.S_ISREG(st.st_mode) or st.st_size<100:continue
                     with open(path,'rb') as src:
-                        if src.read(16)!=b'SQLite format 3\0':continue
+                        if src.read(len(SQLITE_HEADER))!=SQLITE_HEADER:continue
                     absolute(path)
                     if st.st_nlink!=1:notes.add('SQLite: linked database retained as files');continue
                     yield path
@@ -733,12 +849,16 @@ def local_sql(kind,notes):
 
 def auto_databases(t,plan,stage,manifest):
     notes=set()
+    active=set(sqlite_open_paths())
     for kind in ('sqlite','postgresql','mysql'):
         candidates=sqlite_candidates(plan,notes) if kind=='sqlite' else local_sql(kind,notes)
         i=len(t[kind])
         for source in candidates:
             if source in t[kind]:continue
-            if i>=1024:notes.add(kind+': capture limit reached');break
+            if i>=1024:
+                need(kind!='sqlite' or source not in active,'SQLITE_ACTIVE_CAPTURE_LIMIT / '+source)
+                notes.add(kind+': capture limit reached')
+                continue
             name='%s-%03d.%s'%(kind,i,{'sqlite':'db','postgresql':'dump','mysql':'sql'}[kind]);i+=1
             dst=stage/name
             entry=dict(type=kind,file=name,automatic=True)
@@ -756,6 +876,8 @@ def auto_databases(t,plan,stage,manifest):
             except Cancelled:raise
             except (Failure,OSError,sqlite3.Error,subprocess.SubprocessError):
                 dst.unlink(missing_ok=True)
+                if kind=='sqlite' and source in active:
+                    raise Failure('SQLITE_ACTIVE_CAPTURE_FAILED / '+source) from None
                 notes.add(kind+': automatic dump failed')
                 print('WARNING: AUTO DATABASE FAILED /',kind,source,flush=True)
     manifest['capture_warnings']=sorted(notes)
@@ -774,8 +896,7 @@ def materialize_sqlite(root,manifest_path):
         dst=deploy_inside(root,db['source'])
         need(src.is_file() and dst.parent.is_dir() and not deploy_exists(dst),'DEPLOY_SQLITE_TARGET_INVALID')
         for k in ('uid','gid'):need(type(db[k]) is int and 0<=db[k]<4294967295,'DEPLOY_SQLITE_OWNER_INVALID')
-        with contextlib.closing(sqlite3.connect(src.as_uri()+'?mode=ro&immutable=1',uri=True)) as conn:
-            need(conn.execute('PRAGMA quick_check').fetchall()==[('ok',)],'DEPLOY_SQLITE_INTEGRITY_FAILED')
+        need(sqlite_snapshot_check(src) is None,'DEPLOY_SQLITE_INTEGRITY_FAILED')
         with src.open('rb') as reader,dst.open('xb') as writer:shutil.copyfileobj(reader,writer,1024*1024)
         os.chown(dst,db['uid'],db['gid']);dst.chmod(db['mode']&0o777)
 
@@ -3361,7 +3482,7 @@ def deploy_rsync(source,dest,call=deploy_command,home=False):
     # directory. Fail explicitly instead of dropping them silently.
     special=call(['find',str(source),'-xdev','(', '-type','b','-o','-type','c',')','-print','-quit'],capture=True,timeout=180)
     need(not special.strip(),'DEPLOY_DEVICE_NODE_REQUIRES_OFFLINE_RECOVERY')
-    args=['rsync','-aHAXS','--numeric-ids','--one-file-system','--info=progress2','--outbuf=L','--no-inc-recursive','--no-devices']
+    args=[*RECOVERY_RSYNC,'--one-file-system','--info=progress2','--outbuf=L','--no-inc-recursive','--no-devices']
     if home:args.extend(['--exclude=/.ssh/','--exclude=/.ssh','--exclude=/.gnupg/'])
     call([*args,'--',str(source)+'/',str(dest)+'/'],timeout=7200)
 
@@ -3389,8 +3510,7 @@ def deploy_sqlite(root,inventory,prefix,dest):
         need(src.is_file() and dst.parent.is_dir() and not deploy_exists(dst),'DEPLOY_SQLITE_TARGET_INVALID')
         # Captured SQLite files replace the deliberately excluded live DB;
         # original file ownership is unavailable, so use the restored parent.
-        with contextlib.closing(sqlite3.connect(src.as_uri()+'?mode=ro&immutable=1',uri=True)) as conn:
-            need(conn.execute('PRAGMA quick_check').fetchall()==[('ok',)],'DEPLOY_SQLITE_INTEGRITY_FAILED')
+        need(sqlite_snapshot_check(src) is None,'DEPLOY_SQLITE_INTEGRITY_FAILED')
         with src.open('rb') as reader,dst.open('xb') as writer:shutil.copyfileobj(reader,writer,1024*1024)
         st=dst.parent.stat();os.chown(dst,st.st_uid,st.st_gid);dst.chmod(0o600);count+=1
     return count
@@ -3963,7 +4083,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                     need(env_config_same(deploy_inside(root,path),deploy_inside(target,path)),'DEPLOY_UNIT_DEFINITION_CHANGED')
                     call(['systemctl','daemon-reload'],timeout=30)
                     call(['systemctl','start',item['name']],timeout=120)
-                    need(call(['systemctl','is-active',item['name']],capture=True,timeout=20).strip()=='active','DEPLOY_UNIT_NOT_ACTIVE')
+                    verify_started_unit(item['name'],call)
                     call(['systemctl','enable',item['name']],timeout=60)
                     row.update(active=True,enabled=True)
                 elif kind=='user-services':
@@ -4322,6 +4442,7 @@ def env_custom_units(root,target,inventory,items,completed):
 APT_RECOVERY_FLAGS=['apt-get','--no-remove','--no-upgrade','--no-install-recommends','-o','DPkg::Lock::Timeout=60','-o','Dpkg::Options::=--force-confold']
 APT_OPTIONAL_TOOLS={'mtr','iftop','iotop-c','iptraf-ng','ncdu','speedtest-cli','whois'}
 APT_PYTHON_DEPS={'python3-setuptools','python3-pkg-resources'}
+APT_ADDITIVE_LIBRARIES=re.compile(r'^(?:libapt-pkg[0-9][a-z0-9.+-]*|libc6-(?:i386|x32)|libsystemd0|libudev1)$')
 
 
 def apt_preview(names,call,required=()):
@@ -4329,10 +4450,17 @@ def apt_preview(names,call,required=()):
     preview=call([*common,'-s','install',*names],capture=True,timeout=180)
     # Allow only the paired packaging dependencies selected by the resolver.
     for line in preview.splitlines():
-        if re.match(r'^Inst \S+ \[',line) and line.split()[1].split(':')[0] in APT_PYTHON_DEPS:continue
-        if line.startswith('Remv ') or re.match(r'^Inst \S+ \[',line):raise Failure('DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+line[:240])
-        match=re.match(r'^Inst (\S+)',line)
-        if match and protected_package(match[1]) and match[1] not in required:raise Failure('DEPLOY_APT_WOULD_INSTALL_SYSTEM_PACKAGE / '+match[1])
+        if line.startswith(('Remv ','Purg ')):
+            raise Failure('DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+line[:240])
+        match=re.match(r'^Inst (\S+) (.*)',line)
+        if not match:continue
+        name,change=match.groups()
+        binary=name.partition(':')[0]
+        if change.startswith('['):
+            if binary not in APT_PYTHON_DEPS:
+                raise Failure('DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+line[:240])
+        elif protected_package(name) and name not in required and not APT_ADDITIVE_LIBRARIES.fullmatch(binary):
+            raise Failure('DEPLOY_APT_WOULD_INSTALL_SYSTEM_PACKAGE / '+name)
 
 
 def apt_filter_tools(rows,notes,call):
@@ -4452,7 +4580,7 @@ def env_restore_unit(root,item,target,call=deploy_command):
         call(['systemctl','daemon-reload'],timeout=30)
         if item['enabled']:
             call(['systemctl','start',name],timeout=120)
-            need(call(['systemctl','is-active',name],capture=True,timeout=20).strip()=='active','DEPLOY_UNIT_NOT_ACTIVE')
+            verify_started_unit(name,call)
             call(['systemctl','enable',name],timeout=60)
     except Exception:
         # Only the new unit is removed; keep application files and the backup.
