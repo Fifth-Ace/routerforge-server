@@ -82,8 +82,14 @@ jobs:
           sudo python3 -B tests/test_managed_proxy.py -v
           sudo python3 -B tests/test_public_proxy.py -v
           sudo python3 -B tests/test_software_inventory.py -v
+  release-install:
+    if: contains(github.event.head_commit.message, '[rfs-release]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Release clean install and Stable upgrade
-        if: contains(github.event.head_commit.message, '[rfs-release]')
         run: bash tests/test_release_install.sh
   migration-install:
     if: github.ref == 'refs/heads/dev'
