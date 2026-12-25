@@ -46,6 +46,20 @@ swap-файлы, разделы и `fstab` назначения и провер�
 APT разрешает установку дополнительных библиотек, выбранных решателем, и
 сохраняет ограничения на изменение установленных пакетов и системных служб.
 
+Applying a prepared RFF and changing the same destination through Live Migrator
+are mutually exclusive. A queued operation retains that exclusivity through the
+worker handoff. Applying an RFF reports busy while an unfinished migration
+still has source workloads fenced. After an interrupted worker, prepare a fresh
+plan from the same stage. Persisted successful items are reused. Started services,
+containers and enabled timers still require their recorded health checks.
+
+Применение подготовленного RFF и изменение той же цели через Live Migrator
+взаимоисключающие операции. Блокировка учитывает задание в очереди до запуска
+worker. Применение RFF возвращает статус занятости, пока незавершённая миграция
+держит службы источника остановленными. После прерывания worker обновите план для того же staging.
+Сохранённые успешные шаги переиспользуются. Для запущенных служб и контейнеров,
+а также включённых таймеров учитывается подтверждённая проверка состояния.
+
 
 ## Portable Server RFF V2 / Переносимый серверный архив
 

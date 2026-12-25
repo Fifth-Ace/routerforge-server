@@ -6,13 +6,17 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import uuid
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import backup as b
+import migration as m
 
 
 class Deployment(unittest.TestCase):
@@ -126,6 +130,77 @@ class Deployment(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()),patch.object(b,'deploy_dependencies',return_value=None):b.deploy_execute(self.e,data,self.target,call)
         row=b.run_get(self.e,ident);self.assertEqual(row['deployment']['selected_items_verified'],1);self.assertFalse(row['deployment']['whole_system'])
         self.assertEqual((self.target/'srv/app/file').read_text(),'restored\n')
+
+    def test_target_gate_spans_queue_and_worker(self):
+        self.addCleanup(os.umask,os.umask(0o077))
+        lock_root=b.private_dir(self.e.root.parent/'migration')
+        p=self.plan();item=self.item('data','/srv/app')
+        request=dict(action='recovery-deploy-start',stage=self.stage,digest=p['digest'],items=[item['id']])
+        with patch.object(m,'ROOT',lock_root),patch.object(m,'API_RUN',lock_root/'run'),patch.object(b,'deploy_plan') as plan:
+            with m.recovery_target_lock(lock_root):
+                self.assertFalse(m.api_status()['active'])
+                with self.assertRaisesRegex(b.Failure,'BACKUP_ENGINE_BUSY'):
+                    b.rpc(self.e,request)
+                with self.assertRaisesRegex(b.Failure,'MIGRATION_BUSY'):
+                    b.rpc(self.e,{'action':'migration-prepare','host':'source.example'})
+            b.atomic_json(lock_root/'current.json',dict(phase='recovering',fenced=True))
+            with self.assertRaisesRegex(b.Failure,'BACKUP_ENGINE_BUSY'):
+                b.rpc(self.e,request)
+            (lock_root/'current.json').unlink()
+            b.atomic_json(lock_root/'api.json',dict(op='prepare',running=True,started=time.time(),run='a'*32))
+            with self.assertRaisesRegex(b.Failure,'BACKUP_ENGINE_BUSY'):
+                b.rpc(self.e,request)
+            (lock_root/'api.json').unlink()
+            plan.assert_not_called()
+        with patch.object(b,'deploy_plan',return_value=p),patch.object(b.subprocess,'run'):
+            job=b.rpc(self.e,request)
+        with patch.object(m,'ROOT',lock_root),patch.object(m,'API_RUN',lock_root/'run'),patch.object(b,'Engine',return_value=self.e):
+            with self.assertRaisesRegex(b.Failure,'MIGRATION_BUSY'):
+                b.rpc(self.e,{'action':'migration-prepare','host':'source.example'})
+            self.assertFalse((lock_root/'api.json').exists())
+            with self.assertRaisesRegex(ValueError,'MIGRATION_BUSY'):
+                m.main('en',choice='1')
+
+        def verify_worker_lock(engine, data):
+            with self.assertRaises(BlockingIOError):
+                with m.recovery_target_lock(lock_root):pass
+            self.assertEqual(data['id'],job['id'])
+
+        with patch.object(b,'deploy_execute',side_effect=verify_worker_lock):
+            b.execute(self.e,job['id'])
+        self.assertEqual(b.run_get(self.e,job['id'])['state'],'success')
+
+    @unittest.skipUnless(os.geteuid()==0 and Path('/run/systemd/system').is_dir() and shutil.which('rsync'),
+                         'root systemd and rsync fixture required')
+    def test_interrupted_worker_reuses_committed_file_copy(self):
+        item=self.item('data','/srv/app')
+        b.deploy_copy_item(self.root,item,self.target)
+        ident=uuid.uuid4().hex;unit=b.unit_name(ident)
+        data=dict(id=ident,operation='recovery-deploy',snapshot=self.stage,state='running',
+                  created_epoch=time.time()-60,deployment={'items':[
+                      dict(id=item['id'],kind='data',state='success'),
+                      dict(id='pending-health',kind='unit-activate',state='success',active=True),
+                      dict(id='verified-health',kind='unit-activate',state='success',active=True,health_verified=True),
+                  ]})
+        b.atomic_json(b.run_path(self.e,ident),data)
+        subprocess.run(['systemd-run','--quiet','--unit='+unit,'--property=Type=exec','/usr/bin/sleep','120'],check=True)
+        self.addCleanup(subprocess.run,['systemctl','stop',unit],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        self.assertEqual(b.deploy_completed(self.e,self.stage),set())
+        self.assertEqual(self.item('merge','/srv/app')['state'],'ready')
+        subprocess.run(['systemctl','stop',unit],check=True)
+        published=self.target/'srv/app/file'
+        inode=published.stat().st_ino
+        self.assertEqual(b.run_status(self.e,ident)['state'],'interrupted')
+        self.assertEqual(b.deploy_completed(self.e,self.stage),{item['id'],'verified-health'})
+        self.assertEqual(self.item('data','/srv/app')['state'],'restored')
+        self.assertEqual(published.stat().st_ino,inode)
+        with self.e.lock():b.lifecycle_idle(self.e)
+        record=b.run_get(self.e,ident)
+        self.assertEqual(record['state'],'interrupted')
+        self.assertIn('interrupted_at',record)
+        self.assertNotIn('finished',record)
+        with patch.object(b,'unit_active',side_effect=AssertionError('interruption already recorded')):
+            self.assertEqual(self.item('data','/srv/app')['state'],'restored')
 
     @unittest.skipUnless(hasattr(b,'rpc'),'full engine integration runs in Linux CI')
     def test_worker_rpc_existing_stage_and_no_cancel(self):

@@ -994,6 +994,34 @@ def unit_active(ident):
     return r.stdout.strip() in ('activating','active','reloading','deactivating')
 
 
+def observed_run_state(run):
+    state=run['state']
+    if state not in TERMINAL and time.time()-run['created_epoch']>30 and not unit_active(run['id']):
+        return 'interrupted'
+    return state
+
+
+@contextlib.contextmanager
+def target_deploy_lock(e,operation):
+    if operation!='recovery-deploy':
+        yield
+        return
+    # Live Migrator may dispatch this engine while holding the target
+    # lock. Acquire the shared target lock before the engine lock.
+    import migration
+    root=private_dir(e.root.parent/'migration')
+    try:
+        lock=migration.recovery_target_lock(root)
+    except BlockingIOError:
+        raise Failure('BACKUP_ENGINE_BUSY') from None
+    with lock:
+        state=migration.api_read(root/'current.json')
+        need(not state.get('fenced') or state.get('phase') in ('done','cancelled','returned'),'BACKUP_ENGINE_BUSY')
+        task=migration.api_read(root/'api.json')
+        need(task.get('op')=='check' or not migration.api_task_active(task),'BACKUP_ENGINE_BUSY')
+        yield
+
+
 def recovery_space(folder,required):
     available=shutil.disk_usage(folder).free
     require(available>required,f'RECOVERY_INSUFFICIENT_SPACE / {required} / {available}')
@@ -1033,8 +1061,10 @@ def run_status(e, ident, log=False):
     if r.get('operation')=='recovery-stage' and (r.get('recovery') or {}).get('stage'):
         stage=Path(r['recovery']['stage'])
         if stage.parent.parent!=e.restores or not stage.is_dir():r['recovery']['stage']=None
-    if r['state'] not in TERMINAL and time.time()-r['created_epoch'] > 30 and not unit_active(ident):
-        r['state']='interrupted'
+    state=observed_run_state(r)
+    if state=='interrupted' and r['state']!=state:
+        r['state']=state
+        r['interrupted_at']=utc()
         (e.runs/(ident+'.rff-key')).unlink(missing_ok=True)
     if log:
         path=e.runs/(ident+'.log')
@@ -1051,8 +1081,9 @@ def run_status(e, ident, log=False):
                 fields=('message_type','phase','phases','phase_started','entries','copy_files','archive_bytes','bytes_done','total_bytes','rate_bytes','archive_size','rotation_warnings','integrity_warnings','step','durations','files_done','total_files','items_total','item','detail_steps')
                 progress={k:event[k] for k in fields if k in event}
                 end=time.time()
-                if r['state'] in TERMINAL and r.get('finished'):
-                    try: end=dt.datetime.fromisoformat(r['finished'].replace('Z','+00:00')).timestamp()
+                terminal_time=r.get('finished') or r.get('interrupted_at')
+                if r['state'] in TERMINAL and terminal_time:
+                    try: end=dt.datetime.fromisoformat(terminal_time.replace('Z','+00:00')).timestamp()
                     except (ValueError,TypeError): pass
                 if r.get('phase_times'):progress['durations']=r['phase_times']
                 progress['phase_seconds']=max(0,int(end-progress['phase_started']))
@@ -1070,10 +1101,8 @@ def runs(e):
 
 def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
     need(operation in ('backup','check','restore','portable-export','recovery-stage','dependency-install','recovery-deploy','recovery-cleanup','migration'), 'INVALID_OPERATION')
-    with e.lock():
-        for r in runs(e):
-            if r['state'] not in TERMINAL:
-                need(run_status(e,r['id'])['state'] in TERMINAL, 'BACKUP_ENGINE_BUSY')
+    with target_deploy_lock(e,operation),e.lock():
+        lifecycle_idle(e)
         t = task_get(e,name) if operation=='backup' else None
         profile = t['profile'] if t else name
         spec = e.profile(profile) if operation not in ('recovery-stage','dependency-install','recovery-deploy','recovery-cleanup','migration') else None
@@ -1135,10 +1164,11 @@ def start(e, operation, name, snapshot=None, scheduled=False, portable=None):
 
 def execute(e, ident):
     # systemd-run returns after exec, then the launching process releases the engine lock.
+    operation=run_get(e,ident)['operation']
     deadline=time.monotonic()+30
     while True:
         try:
-            with e.lock():
+            with target_deploy_lock(e,operation),e.lock():
                 data=run_get(e,ident); need(data['state']=='queued','RUN_NOT_QUEUED')
                 RFFProgress.reset_worker()
                 data['state']='running'; data['started']=utc(); atomic_json(run_path(e,ident),data)
@@ -1578,9 +1608,14 @@ def bind_old_rotation(e, name):
 
 
 def lifecycle_idle(e):
+    # Callers hold the engine lock. Recovery deployment cannot be cancelled
+    # separately, so its stopped worker has no concurrent terminal-state writer.
     for r in runs(e):
         if r['state'] not in TERMINAL:
-            need(run_status(e,r['id'])['state'] in TERMINAL,'BACKUP_ENGINE_BUSY')
+            state=run_status(e,r['id'])
+            need(state['state'] in TERMINAL,'BACKUP_ENGINE_BUSY')
+            if state['state']=='interrupted' and state['operation']=='recovery-deploy':
+                atomic_json(run_path(e,r['id']),state)
 
 
 def lifecycle_label(value):
@@ -1734,7 +1769,7 @@ def rpc(e, req):
     action=req['action']
     if action.startswith('migration-'):
         import migration
-        try:return migration.api_rpc(req)
+        try:return migration.api_rpc(req,e)
         except BlockingIOError:raise Failure('MIGRATION_BUSY') from None
         except ValueError as exc:
             raise Failure(str(exc) if re.fullmatch('MIGRATION_[A-Z_]+',str(exc)) else 'MIGRATION_INVALID') from None
@@ -2929,12 +2964,21 @@ def deploy_item_id(kind,name):return hashlib.sha256((kind+'\0'+name).encode()).h
 def deploy_completed(e,stage):
     result=set();seen=set()
     for row in runs(e):
-        if row.get('operation')=='recovery-deploy' and row.get('snapshot')==stage and row.get('state') in TERMINAL:
-            for item in row.get('deployment',{}).get('items',[]):
-                # Runs are newest first. A failed retry supersedes older successes.
-                if item.get('id') in seen:continue
-                seen.add(item.get('id'))
-                if item.get('state')=='success':result.add(item.get('id'))
+        if row.get('operation')!='recovery-deploy' or row.get('snapshot')!=stage:continue
+        items=row.get('deployment',{}).get('items',[])
+        if not items:continue
+        state=observed_run_state(row)
+        if state not in TERMINAL:continue
+        for item in items:
+            # Runs are newest first. A failed retry supersedes older successes.
+            ident=item.get('id')
+            if ident in seen:continue
+            seen.add(ident)
+            if item.get('state')!='success':continue
+            health_pending=not item.get('health_verified') and (
+                item.get('active') or item.get('timer') and item.get('enabled') or
+                item.get('kind')=='container' and item.get('running'))
+            if state!='interrupted' or not health_pending:result.add(ident)
     return result
 
 

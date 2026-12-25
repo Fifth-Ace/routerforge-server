@@ -2921,14 +2921,23 @@ def follow(e,run):
 
 
 
-def migration_lock(root):
+def operation_file_lock(path):
     import fcntl
-    lock = (root/'migration.lock').open('a')
+    lock = path.open('a')
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except OSError:
         lock.close()
         raise
     return lock
+
+
+def migration_lock(root):
+    return operation_file_lock(root/'migration.lock')
+
+
+def recovery_target_lock(root):
+    # Recovery deployment uses this lock without reporting a migration as active.
+    return operation_file_lock(root/'recovery-target.lock')
 
 
 def startup_groups(units):
@@ -4522,7 +4531,7 @@ def clear_initial(job):
         if folder.exists():shutil.rmtree(folder)
 
 
-def api_rpc(req):
+def api_rpc(req,engine=None):
     import backup
     os.umask(0o077)
     backup.private_dir(ROOT)
@@ -4561,15 +4570,28 @@ def api_rpc(req):
         else:(job/'cancel-request').touch(mode=0o600)
         return {'requested':True}
     require(op in API_ACTIONS or op=='check','MIGRATION_ACTION')
-    with migration_lock(ROOT):
+    from contextlib import nullcontext
+    with migration_lock(ROOT),(nullcontext() if op=='check' else recovery_target_lock(ROOT)):
         require(not api_status_unlocked(),'MIGRATION_BUSY')
+        if op!='check':
+            require_recovery_idle(backup.runs(engine if engine is not None else backup.Engine()))
         return api_queue(req,op)
 
 
-def api_status_unlocked():
-    task=api_read(ROOT/'api.json')
+def api_task_active(task):
     return task.get('running') and (time.time()-task['started']<5 or
         subprocess.run(['systemctl','is-active','--quiet','rfs-mig-'+task['run']+'.service']).returncode==0)
+
+
+def api_status_unlocked():
+    return api_task_active(api_read(ROOT/'api.json'))
+
+
+def require_recovery_idle(rows):
+    import backup
+    for row in rows:
+        if row['operation']=='recovery-deploy':
+            require(backup.observed_run_state(row) in backup.TERMINAL,'MIGRATION_BUSY')
 
 
 def api_transport(spec):
@@ -4700,7 +4722,9 @@ def api_run(run):
             job=ROOT/current['id']
             if job.is_dir() and not getattr(exc,'recorded',False):
                 remember_failure(job,dict(current,action=op,apiRun=run),exc,op=='cancel' or current.get('phase') in ('recovering','restart-source'))
-        if isinstance(exc,subprocess.CalledProcessError):
+        if isinstance(exc,BlockingIOError):
+            task['error']='MIGRATION_BUSY'
+        elif isinstance(exc,subprocess.CalledProcessError):
             task['error']='MIGRATION_SSH_FAILED' if exc.returncode==255 else 'MIGRATION_COMMAND_RC_'+str(exc.returncode)
         else:
             task['error']=str(exc)[:240] if isinstance(exc,(ValueError,RuntimeError,backup.Failure)) else type(exc).__name__
@@ -4881,7 +4905,12 @@ def main(lang,automatic=None,choice=None,api=None):
         choice = input(menu_prompt(lang))
     if choice not in ('1','2','3','4','5'):
         return
-    with migration_lock(root):
+    with migration_lock(root),recovery_target_lock(root):
+        # A queued recovery worker may still be waiting for this lock
+        # during the systemd handoff.
+        engine = backup.Engine()
+        history = backup.runs(engine)
+        require_recovery_idle(history)
         s = json.loads(state.read_text()) if state.exists() else {}
         if api:
             require(s.get('id')==api['id'] and api['op'] in api_actions(s) and API_ACTIONS[api['op']]==choice,'MIGRATION_STALE')
@@ -4898,8 +4927,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 return
             s['resume_count']=s.get('resume_count',0)+1
             backup.atomic_json(state,s)
-        engine = backup.Engine()
-        for prior in backup.runs(engine):
+        for prior in history:
             if prior['operation']=='migration' and prior['state'] not in backup.TERMINAL:
                 try:
                     follow(engine,prior)
