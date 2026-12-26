@@ -326,9 +326,10 @@ class Manifest(unittest.TestCase):
 
     def refresh(self):
         from types import SimpleNamespace
+        from backup import APT_TOOL_REPLACEMENTS
         def save(p,data):
             p.write_text(json.dumps(data))
-        with patch.dict(sys.modules,backup=SimpleNamespace(protected_package=lambda _:False)):
+        with patch.dict(sys.modules,backup=SimpleNamespace(protected_package=lambda _:False,APT_TOOL_REPLACEMENTS=APT_TOOL_REPLACEMENTS)):
             return m.refresh_manifest(self.src,dict(packages=''),self.remote,self.job,self.repair,save)
 
     def test_retired_mount_and_partial_stage(self):
@@ -385,8 +386,9 @@ class Manifest(unittest.TestCase):
             p.write_text(json.dumps(data))
         def private(path):
             return root if path.name=='migration' else path
+        from backup import APT_TOOL_REPLACEMENTS
         fake = SimpleNamespace(Engine=lambda:None,runs=lambda e:[],utc=lambda:'test',
-            private_dir=private,atomic_json=save,protected_package=lambda _:False)
+            private_dir=private,atomic_json=save,protected_package=lambda _:False,APT_TOOL_REPLACEMENTS=APT_TOOL_REPLACEMENTS)
         state = root/'current.json'
         save(state,dict(phase='retry',id=ident,host='source',key='',port=11122,
                         machine='src',units=['mtproxyl.service'],paths=[self.old],source_recovered=True))

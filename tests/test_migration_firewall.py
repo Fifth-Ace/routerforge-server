@@ -54,7 +54,7 @@ class RestrictedTransport(unittest.TestCase):
 
     def test_managed_ports_use_ufw_without_touching_existing_rules(self):
         helper=Path(__file__).resolve().parents[1]/'firewall_ports.py'
-        self.inside('unshare','--mount','--propagation','private','bash','-ec',r"""
+        subprocess.run(['ip','netns','exec',self.ns,'unshare','--mount','--propagation','private','bash','-exc',r"""
             mount --bind "$1/ufw" /etc/ufw
             export LC_ALL=C
             ufw --force allow 2233/tcp comment 'user rule'
@@ -71,7 +71,7 @@ class RestrictedTransport(unittest.TestCase):
             ip6tables -S ufw6-user-input | grep -q '40443'
             python3 -B "$2" close 40443 --proto tcp --from 2001:db8::/64
             [[ $(ufw show added) == "$before" ]]
-        """,'ufw-ports-test',str(self.root),str(helper))
+        """,'ufw-ports-test',str(self.root),str(helper)],check=True)
         self.assertEqual(self.original,self.inside('nft','list','table','inet','fixture'))
 
     def grant(self,ttl=120):

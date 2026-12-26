@@ -45,6 +45,22 @@ class Environment(unittest.TestCase):
             if a[0]=='dpkg-query':return 'install ok installed'
         b.env_apt_apply(['jq'],call)
         install=next(a for a in calls if '-y' in a);self.assertIn('--no-remove',install);self.assertIn('--no-upgrade',install);self.assertIn('jq',install)
+    def test_apt_replaces_only_the_confirmed_tool(self):
+        for extra in ('','Remv openssh-server [1]\n'):
+            calls=[]
+            def call(argv,**kwargs):
+                calls.append(argv)
+                if '-s' in argv:return 'Remv mtr-tiny [1]\nInst mtr (2 Ubuntu)\n'+extra
+                if argv[0]=='dpkg-query':
+                    return 'ii \tmtr-tiny\t optional\n' if 'db:Status-Abbrev' in argv[2] else 'install ok installed'
+            if extra:
+                with self.assertRaisesRegex(b.Failure,'openssh-server'):b.env_apt_apply(['mtr'],call)
+                self.assertFalse(any('-y' in argv for argv in calls))
+            else:
+                b.env_apt_apply(['mtr'],call)
+                install=next(argv for argv in calls if '-y' in argv)
+                self.assertEqual(install[-2:],['mtr','mtr-tiny-'])
+                self.assertNotIn('--no-remove',install)
     def test_sql_items_only_logical_dumps(self):
         self.manifest.write_text(json.dumps({'databases':[{'type':'postgresql','database':'appdb','file':'postgresql-000.dump'},{'type':'mysql','database':'app_sql','file':'mysql-001.sql'},{'type':'mysql','database':'mysql','file':'mysql-002.sql'},{'type':'postgresql','database':'missing','file':'postgresql-003.dump'}]}))
         for name in ('postgresql-000.dump','mysql-001.sql','mysql-002.sql'):(self.manifest.parent/name).write_bytes(b'dump')

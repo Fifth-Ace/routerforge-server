@@ -254,8 +254,7 @@ def exercise_apt(root,original,release):
 
 
 def exercise_mtr(root,release):
-    # The Docker image omits the Ubuntu server's systemd and D-Bus base.
-    b.deploy_command(['apt-get','-y','--no-install-recommends','install','systemd','dbus','mtr-tiny'],timeout=300)
+    b.deploy_command(['apt-get','-y','--no-install-recommends','install','mtr-tiny'],timeout=300)
     job=root/'mtr-migration'
     stage=job/'stage'
     stage.mkdir(parents=True)
@@ -266,10 +265,13 @@ def exercise_mtr(root,release):
         b.deploy_command([*b.APT_RECOVERY_FLAGS,'-s','install','mtr','mtr-tiny-'],capture=True,timeout=60)
     src=dict(portable=True,logical=[],manual=['mtr'],packages='mtr\t1\n',dkms='')
     m.prepare_apt(job,src,dict(release=release),lambda *args:'{"files":{},"transitional":{}}')
-    assert 'Remv mtr-tiny ' in (job/'apt-preview').read_text()
+    preview=(job/'apt-preview').read_text()
+    assert 'Remv mtr-tiny ' in preview
     assert 'mtr-tiny → mtr' in m.api_read(job/'presentation.json')['apt']['replacements']
     assert b.env_status(Path('/'))['mtr-tiny']['Status']=='install ok installed'
-    b.env_apt_apply(['mtr'])
+    # Apply the exact migration transaction in this disposable target. The
+    # production worker additionally uses a mount namespace to inhibit services.
+    b.deploy_command([*m.replacement_flags(preview,set()),'-y','install','mtr','mtr-tiny-'],timeout=300)
     m.prepare_apt(job,src,dict(release=release),lambda *args:'{"files":{},"transitional":{}}')
     installed=b.env_status(Path('/'))
     assert installed['mtr']['Status']=='install ok installed' and 'mtr-tiny' not in installed
