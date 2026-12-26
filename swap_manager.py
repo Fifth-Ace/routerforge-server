@@ -190,7 +190,7 @@ class SwapManager:
         self.command('/usr/sbin/swapoff', str(self.path))
         need(str(self.path) not in self.active(), 'SWAP_STILL_ACTIVE')
 
-    def provision(self, size, existing, original):
+    def provision(self, size, existing, original, activate=False):
         amount = size_gib(size)*GIB
         active = str(self.path) in self.active()
         if existing and existing.st_size == amount:
@@ -218,9 +218,9 @@ class SwapManager:
                     os.link(self.path, previous)
                 os.replace(new, self.path)
                 changed = True
-                if active or not existing:
+                if active or not existing or activate:
                     self.enable()
-                if not existing:
+                if not existing or activate:
                     self.set_boot(original, True)
             except (OSError, Failure):
                 try:
@@ -262,6 +262,11 @@ class SwapManager:
                 return self.status()
             existing = self.existing()
             original = self.configuration(existing)
+            if action=='enable' and (value is not None or not existing):
+                size = self.recommended() if value in (None,'auto') else size_gib(value)
+                if not existing or existing.st_size!=size*GIB:
+                    self.provision(size, existing, original, activate=True)
+                    return self.status()
             if action=='size':
                 self.provision(self.recommended() if value=='auto' else value, existing, original)
             else:
@@ -304,7 +309,7 @@ def rpc(request):
     manager = SwapManager()
     action = request['action'].removeprefix('swap-')
     fields = {'size': 'gib', 'swappiness': 'value', 'policy': 'policy'}
-    field = fields.get(action)
+    field = 'gib' if action=='enable' and 'gib' in request else fields.get(action)
     need(set(request)==({'action', field} if field else {'action'}), 'SWAP_INVALID_REQUEST')
     if action=='status':
         return manager.status()
@@ -324,7 +329,9 @@ def main():
     parser.add_argument('value', nargs='?')
     parser.add_argument('gib', nargs='?', type=int)
     parser.add_argument('--human', choices=('ru','en'))
+    parser.add_argument('--size', metavar='GIB')
     args = parser.parse_args()
+    if args.size is not None and args.action!='enable':parser.error('--size requires enable')
     try:
         request = {'action': 'swap-'+args.action}
         if args.action=='size':
@@ -335,6 +342,8 @@ def main():
             request['policy'] = dict(mode=args.value, **({'gib': args.gib} if args.gib is not None else {}))
         elif args.value is not None:
             parser.error('unexpected argument')
+        elif args.size is not None:
+            request['gib']='auto' if args.size=='auto' else int(args.size.upper().removesuffix('G'))
         value=rpc(request)
         if args.human:
             tr=lambda ru,en:en if args.human=='en' else ru

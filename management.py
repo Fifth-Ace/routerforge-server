@@ -82,6 +82,8 @@ def backup_rpc(request, app=APP):
     raw = encoded(request)
     if len(raw) > REQUEST_MAX:
         return error('RPC_REQUEST_SIZE')
+    if request=={'action':'management-status'}:
+        return {'ok':True,'result':{'fullAccess':full_access_active()}}
     env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LC_ALL': 'C.UTF-8'}
     args=[sys.executable, '-B', str(app/'backup.py'), 'rpc']
     if str(request.get('action','')).startswith(('migration-', 'swap-')) and not native_full_enabled():
@@ -308,6 +310,12 @@ def native_full_enabled():
     except OSError:return False
 
 
+def full_access_active():
+    return native_full_enabled() and all(
+        systemctl('is-active','--quiet',unit,check=False).returncode==0
+        for unit in (MONITOR_UNIT,SOCKET_UNIT,NATIVE_UNIT))
+
+
 def native_authorized(token,mode):
     try:return bool(TOKEN.fullmatch(token)) and hmac.compare_digest(digest_token(token),load_digest(CONF/'token.sha256')) and (mode=='proxy' or native_full_enabled())
     except (OSError,ValueError,TypeError):return False
@@ -528,7 +536,7 @@ def control(action):
         systemctl('is-active', SOCKET_UNIT, check=False)
         systemctl('is-active', STREAM_UNIT, check=False)
         systemctl('is-active', NATIVE_UNIT, check=False)
-        print('FULL ACCESS: '+('enabled' if native_full_enabled() else 'disabled'))
+        print('FULL ACCESS: '+('enabled' if full_access_active() else 'disabled'))
         print('MANAGEMENT TOKEN: '+('configured' if HASH.is_file() else 'not configured'))
         return
     safe_dir(CONF, 0o700)

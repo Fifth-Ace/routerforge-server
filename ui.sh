@@ -64,7 +64,9 @@ rfs_geometry(){
 # Action IDs are internal only; selecting a number resolves against this catalog.
 rfs_menu_entries(){
  case "$1" in
- '') printf '%s\n' '1|Система и диагностика|VPS, Ubuntu, APT, мониторинг' '2|Управление сервером|бэкапы, Reverse Proxy' '3|SSH и защита|SSH, UFW, ICMP' '4|Установка сервисов|приложения и панели' '5|Сканирование и отчёты|TLS, GeoIP, отчёты' '7|Настройки|язык, проверка версии' 'update|Обновить RFS|установка новой сборки' '22|Миграция сервера|SSH + rsync';;
+ '') printf '%s\n' '1|Система и диагностика|VPS, Ubuntu, APT, мониторинг' '2|Управление сервером|бэкапы, Reverse Proxy' '3|SSH и защита|SSH, UFW, ICMP' '4|Установка сервисов|приложения и панели' '5|Сканирование и отчёты|TLS, GeoIP, отчёты' '7|Настройки|язык, проверка версии' 'update|Обновить RFS|установка новой сборки' '22|Миграция сервера|SSH + rsync' '24|Управление портами' '23|Управление SWAP'
+     if [[ ${RFS_MENU_FULL_STATE:-off} == on ]]; then printf '%s\n' '25|Отключить полный доступ'
+     else printf '%s\n' '25|Включить полный доступ'; fi;;
  1) printf '%s\n' '1|Состояние VPS|ресурсы и сеть' '2|Обновить Ubuntu|системные пакеты' '21|Обновить кэш APT|списки пакетов' '18|API RouterForge|мониторинг и управление' '23|Управление SWAP';;
  2) printf '%s\n' '20|Резервное копирование|RFF, NAS, снимки' '19|Reverse Proxy Manager|конфигурация Nginx';;
  3) printf '%s\n' '3|Подготовить SSH: указать порт вручную (без рестарта)|настройка порта' '4|Статус UFW|правила файрвола' '5|Разрешить действующие SSH-порты|правила UFW' '6|ICMP DROP (опасно — отдельно подтверждается)|фильтрация ICMP';;
@@ -300,7 +302,8 @@ rfs_swap_menu(){
    1) rfs_submenu_action swap status --human "$RFS_LANG";;
    2) read -r -p "$(rfs_t 'Размер в ГиБ [auto / 1 / 2 / 4 / 8 / 16]: ')" value || return 0
       rfs_submenu_action swap size "${value:-auto}";;
-   3) rfs_submenu_action swap enable;;
+   3) read -r -p "$(rfs_t 'Размер в ГиБ [auto / 1 / 2 / 4 / 8 / 16]: ')" value || return 0
+      rfs_submenu_action swap enable --size "${value:-auto}";;
    4) rfs_submenu_action swap disable;;
    5) confirm "$(rfs_t 'Удалить управляемый SWAP?')" && rfs_submenu_action swap remove;;
    6) read -r -p 'swappiness [0–200]: ' value || return 0
@@ -312,6 +315,33 @@ rfs_swap_menu(){
       else
        rfs_submenu_action swap policy "${value:-preserve}"
       fi;;
+   0|'') return 0;;
+   *) rfs_submenu_action info 'Неизвестный пункт';;
+  esac
+ done
+}
+rfs_ports_menu(){
+ local port proto source action
+ while :; do
+  rfs_submenu_start 'Управление портами'
+  rfs_submenu_option '1|Прослушиваемые порты и процессы'
+  rfs_submenu_option '2|Состояние и правила UFW'
+  rfs_submenu_option '3|Открыть TCP/2233 для RouterForge'
+  rfs_submenu_option '4|Закрыть правило RFS для TCP/2233'
+  rfs_submenu_option '5|Открыть порт или диапазон'
+  rfs_submenu_option '6|Закрыть правило RFS для порта или диапазона'
+  rfs_submenu_option '0|Назад'
+  rfs_submenu_read || return 0
+  case "$RFS_SUBMENU_CHOICE" in
+   1) rfs_submenu_action ports listen;;
+   2) rfs_submenu_action ports status;;
+   3) confirm 'Открыть TCP/2233 для всех адресов?' && rfs_submenu_action ports open 2233;;
+   4) rfs_submenu_action ports close 2233;;
+   5|6) action=open; [[ "$RFS_SUBMENU_CHOICE" == 5 ]] || action=close
+        read -r -p "$(rfs_t 'Порт или диапазон: ')" port || return 0
+        read -r -p "$(rfs_t 'Протокол [tcp / udp / both]: ')" proto || return 0
+        read -r -p "$(rfs_t 'Источник [any / IP / подсеть]: ')" source || return 0
+        rfs_submenu_action ports "$action" "$port" --proto "${proto:-tcp}" --from "${source:-any}";;
    0|'') return 0;;
    *) rfs_submenu_action info 'Неизвестный пункт';;
   esac
@@ -350,10 +380,14 @@ rfs_menu(){
   trap 'exit 130' INT
   trap 'exit 143' TERM
   rfs_terminal_on
-  local choice rc before_revision after_revision request_reexec=0 RFS_MENU_PAGE=''
+  local choice rc before_revision after_revision request_reexec=0 RFS_MENU_PAGE='' RFS_MENU_FULL_STATE=''
   rfs_update_refresh 1 || true
   while :; do
    rfs_update_refresh || true
+   if [[ -z "$RFS_MENU_PAGE" ]]; then
+     if management status 2>/dev/null | grep -Fxq 'FULL ACCESS: enabled'; then RFS_MENU_FULL_STATE=on
+     else RFS_MENU_FULL_STATE=off; fi
+   fi
    if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then
      if rfs_read_menu; then choice=$RFS_MENU_CHOICE; rc=0; else rc=$?; fi
    else
@@ -375,7 +409,7 @@ rfs_menu(){
    choice=${choices[choice-1]%%|*}
    if [[ -z "$RFS_MENU_PAGE" ]]; then
      if [[ "$choice" == update ]]; then choice=10
-     elif [[ "$choice" == 22 ]]; then :
+     elif [[ "$choice" == 22 || "$choice" == 23 || "$choice" == 24 || "$choice" == 25 ]]; then :
      else RFS_MENU_PAGE=$choice; continue; fi
    fi
    if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then rfs_geometry; fi
@@ -406,6 +440,8 @@ rfs_menu(){
     20) backup_menu || info "STATE: FAIL / RC=$?";;
     22) rfs_migration_menu || info "STATE: FAIL / RC=$?";;
     23) rfs_swap_menu || info "STATE: FAIL / RC=$?";;
+    24) rfs_ports_menu || info "STATE: FAIL / RC=$?";;
+    25) rfs_action rfs_full_access;;
     21) rfs_action apt_refresh;;
     11) rfs_action rfs_install_third_party 3x-ui;;
     12) rfs_action rfs_install_third_party lucx-ui;;
@@ -413,7 +449,7 @@ rfs_menu(){
     14) rfs_action rfs_install_third_party mtproxyl;;
     *) info 'Неизвестный пункт';;
    esac
-   case "$choice" in 9|17|18|19|20|22|23) ;; *) rfs_pause;; esac
+   case "$choice" in 9|17|18|19|20|22|23|24) ;; *) rfs_pause;; esac
   done
   # Return a distinct status after alternate-screen EXIT cleanup.
   # Parent shell execs fresh code instead of reusing previously sourced functions.

@@ -106,7 +106,7 @@ class RealSwap(unittest.TestCase):
             before={p:r['type'] for p,r in manager.active().items()}
             path=str(manager.path)
             try:
-                manager.change('size',1)
+                manager.change('enable',1)
                 self.assertIn(path,manager.active())
                 self.assertIn(swap.ENTRY,fstab.read_text())
                 manager.change('size',2)
@@ -116,8 +116,10 @@ class RealSwap(unittest.TestCase):
                 manager.change('disable')
                 self.assertNotIn(path,manager.active())
                 self.assertEqual(fstab.read_text(),'# fixture only\n')
-                manager.change('enable')
+                manager.change('enable',1)
+                self.assertEqual(manager.path.stat().st_size,swap.GIB)
                 self.assertIn(path,manager.active())
+                self.assertIn(swap.ENTRY,fstab.read_text())
                 manager.change('remove')
                 self.assertFalse(manager.path.exists())
                 self.assertEqual({p:r['type'] for p,r in manager.active().items()},before)

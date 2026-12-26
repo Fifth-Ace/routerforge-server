@@ -161,7 +161,11 @@ class MigrationAPI(unittest.TestCase):
             stack.enter_context(patch.object(m,'ROOT',root))
             stack.enter_context(patch.object(m,'API_RUN',root/'run'))
             invoke=stack.enter_context(patch.object(m,'call',return_value=''))
-            result=backup.rpc(None,dict(action='migration-check',host='example.test',password='private-password'))
+            request=dict(action='migration-check',host='example.test',password='private-password',requestId='b'*32)
+            result=backup.rpc(None,request)
+            self.assertEqual(m.api_rpc({'action':'migration-status'})['task']['requestId'],request['requestId'])
+            self.assertEqual(backup.rpc(None,request)['run'],result['run'])
+            invoke.assert_called_once()
             self.assertNotIn('private-password',str(invoke.call_args_list))
             folder=root/'run'/result['run']
             self.assertEqual((folder/'password').stat().st_mode&0o077,0)
@@ -750,7 +754,7 @@ class Planner(unittest.TestCase):
         import backup
         self.assertEqual(m.native_package('libavdevice62:amd64'),'libavdevice62')
         self.assertEqual(m.native_package('libavdevice62:i386'),'libavdevice62:i386')
-        with patch.object(m,'call',return_value='optional'):
+        with patch.object(m,'call',return_value='ii optional'):
             plan='Remv dnsutils [1]\nInst bind9-dnsutils (2 Ubuntu)\n'
             self.assertNotIn('--no-remove',m.replacement_flags(plan,set()))
             self.assertIn('--no-remove',backup.APT_RECOVERY_FLAGS)
@@ -777,7 +781,32 @@ class Planner(unittest.TestCase):
     def test_conflict(self):
         src = {'packages':'mtr\t1\nlinux-image-test\t2\npostgresql\t16\n'}
         dst = {'packages':'mtr-tiny\t1\n'}
-        self.assertEqual(m.package_plan(src,dst,lambda n:n.startswith('linux-')),['postgresql'])
+        self.assertEqual(m.package_plan(src,dst,lambda n:n.startswith('linux-')),['mtr','postgresql'])
+        self.assertEqual(m.package_plan(dst,src,lambda n:False),[])
+
+    def test_shell_assets_survive_migration_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            source=root/'staged'
+            target=root/'target'
+            home=source/'home/demo'
+            home.mkdir(parents=True)
+            for path in (source/'usr/local/bin',source/'usr/local/sbin',home/'.local/bin'):
+                path.mkdir(parents=True)
+            command=home/'.local/bin/worktool'
+            command.write_text('#!/bin/sh\necho retained\n')
+            command.chmod(0o755)
+            (home/'.profile').write_text('export PATH="$HOME/.local/bin:$PATH"\n')
+            (home/'.bashrc').write_text("alias workalias='worktool'\n")
+            for name in ('bin','sbin'):
+                (source/'usr/local'/name/'worklink').symlink_to('../../../home/demo/.local/bin/worktool')
+                m.copy_tree(source/'usr/local'/name,target/'usr/local'/name)
+            m.copy_tree(home,target/'home/demo')
+            result=subprocess.check_output(['bash','-ec',
+                '. "$HOME/.profile"; . "$HOME/.bashrc"; alias workalias; worktool; "$1"; "$2"',
+                'shell-recovery',target/'usr/local/bin/worklink',target/'usr/local/sbin/worklink'],
+                env={**os.environ,'HOME':str(target/'home/demo')},text=True)
+            self.assertEqual(result.splitlines(),["alias workalias='worktool'",'retained','retained','retained'])
 
     def test_identity_collision(self):
         def run(*args):

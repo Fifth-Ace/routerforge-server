@@ -93,13 +93,26 @@ jobs:
         run: bash tests/test_release_install.sh
   migration-install:
     if: github.ref == 'refs/heads/dev'
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['24.04', '26.04']
+    runs-on: ubuntu-${{ matrix.ubuntu }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Verify installed migration files on clean install and upgrade
         run: bash tests/test_release_install.sh
+        env:
+          RFS_TEST_STABLE: '1.2.0'
+          RFS_TEST_CHANNEL: dev
+      - name: Verify managed ports and persistent SWAP in isolated fixtures
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends ufw nftables iproute2 iptables
+          sudo python3 -B tests/test_migration_firewall.py RestrictedTransport.test_managed_ports_use_ufw_without_touching_existing_rules -v
+          sudo python3 -B tests/test_swap_manager.py RealSwap -v
   sql-recovery:
     runs-on: ubuntu-24.04
     steps:

@@ -253,6 +253,29 @@ def exercise_apt(root,original,release):
     print('APT PREPARE PASS',original['VERSION_ID'],release['VERSION_ID'],m.api_read(job/'presentation.json')['apt'],flush=True)
 
 
+def exercise_mtr(root,release):
+    b.deploy_command(['apt-get','-y','--no-install-recommends','install','mtr-tiny'],timeout=300)
+    job=root/'mtr-migration'
+    stage=job/'stage'
+    stage.mkdir(parents=True)
+    payload=stage/'payload'
+    payload.write_bytes(b'already transferred')
+    inode=payload.stat().st_ino
+    with unittest.TestCase().assertRaises(b.Failure):
+        b.deploy_command([*b.APT_RECOVERY_FLAGS,'-s','install','mtr','mtr-tiny-'],capture=True,timeout=60)
+    src=dict(portable=True,logical=[],manual=['mtr'],packages='mtr\t1\n',dkms='')
+    m.prepare_apt(job,src,dict(release=release),lambda *args:'{"files":{},"transitional":{}}')
+    assert 'Remv mtr-tiny ' in (job/'apt-preview').read_text()
+    assert 'mtr-tiny → mtr' in m.api_read(job/'presentation.json')['apt']['replacements']
+    assert b.env_status(Path('/'))['mtr-tiny']['Status']=='install ok installed'
+    b.env_apt_apply(['mtr'])
+    m.prepare_apt(job,src,dict(release=release),lambda *args:'{"files":{},"transitional":{}}')
+    installed=b.env_status(Path('/'))
+    assert installed['mtr']['Status']=='install ok installed' and 'mtr-tiny' not in installed
+    assert payload.stat().st_ino==inode and payload.read_bytes()==b'already transferred'
+    print('MTR CONFLICT AND RETAINED MIGRATION STAGE: PASS',release['VERSION_ID'],flush=True)
+
+
 def exercise():
     release=b.recovery_os(Path('/etc/os-release').read_text())
     assert release['VERSION_ID']==os.environ['RELEASE'] and m.platform_info(m.call)['compatible']
@@ -273,6 +296,7 @@ def exercise():
     original=b.recovery_os((root/'release').read_text())
     assert b.ubuntu_pair(original,release,os.uname().machine)
     exercise_apt(root,original,release)
+    exercise_mtr(root,release)
     cache=root/'cache'
     try:b.portable_tree(app/'binary',Path('/app/binary'),cache)
     except b.Failure as error:

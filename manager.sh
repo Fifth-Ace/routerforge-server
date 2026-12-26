@@ -49,6 +49,23 @@ management(){
  [[ ! -r "$APP_DIR/management.py" ]] || script="$APP_DIR/management.py"
  python3 -B "$script" "$@"
 }
+management_full_enable(){
+ root || return 1
+ local RFS_MONITOR_STATE RFS_MANAGEMENT_STATE RFS_FULL_STATE
+ rfs_api_states
+ if [[ "$RFS_MONITOR_STATE" != on ]]; then monitor enable || return 1; fi
+ if [[ "$RFS_MANAGEMENT_STATE" != on ]]; then management enable || return 1; fi
+ management full-enable
+}
+rfs_full_access(){
+ local RFS_MONITOR_STATE RFS_MANAGEMENT_STATE RFS_FULL_STATE
+ rfs_api_states
+ if [[ "$RFS_FULL_STATE" == on ]]; then
+  management full-disable
+ elif confirm 'Разрешить текущему токену управления полный root-доступ?'; then
+  management_full_enable
+ fi
+}
 https_api(){
  local script="$APP_DIR/https_api.py"
  [[ -r "$script" ]] || script="$RFS_SELF_DIR/https_api.py"
@@ -243,8 +260,7 @@ monitor_menu(){
       else rfs_submenu_action management enable; fi;;
    4) rfs_submenu_action management rotate;;
    5) if [[ "$RFS_FULL_STATE" == on ]]; then rfs_submenu_action management full-disable
-      elif [[ "$RFS_MANAGEMENT_STATE" != on || "$RFS_MONITOR_STATE" != on ]]; then rfs_submenu_action info 'Сначала включите мониторинг и управление.'
-      elif confirm 'Разрешить текущему токену управления полный root-доступ?'; then rfs_submenu_action management full-enable; fi;;
+      elif confirm 'Разрешить текущему токену управления полный root-доступ?'; then rfs_submenu_action management_full_enable; fi;;
    6) if [[ "$https_state" == on ]]; then rfs_submenu_action https_api disable; else rfs_submenu_action https_api enable; fi;;
    7) rfs_submenu_action https_api settings;;
    8) rfs_submenu_action https_api status;;
@@ -799,14 +815,16 @@ help_text(){
 RouterForge Server
 Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
-SWAP: rfs swap status | size auto|GIB | enable | disable | remove | swappiness VALUE | policy preserve|auto|manual GIB
+SWAP: rfs swap status | size auto|GIB | enable [--size 4G] | disable | remove | swappiness VALUE | policy preserve|auto|manual GIB
+Ports: rfs ports listen | status | open|close PORT [--proto tcp|udp|both] [--from any|IP|CIDR]
 TXT
  else
   cat <<'TXT'
 RouterForge Server
 Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
-SWAP: rfs swap status | size auto|ГИБ | enable | disable | remove | swappiness ЗНАЧЕНИЕ | policy preserve|auto|manual ГИБ
+SWAP: rfs swap status | size auto|ГИБ | enable [--size 4G] | disable | remove | swappiness ЗНАЧЕНИЕ | policy preserve|auto|manual ГИБ
+Порты: rfs ports listen | status | open|close ПОРТ [--proto tcp|udp|both] [--from any|IP|ПОДСЕТЬ]
 TXT
  fi
 }
@@ -816,10 +834,15 @@ swap(){
  [[ "${1:-status}" == status ]] || root || return 1
  python3 -B "$script" "${@:-status}"
 }
+ports(){
+ local script="$APP_DIR/firewall_ports.py"
+ [[ -r "$script" ]] || script="$RFS_SELF_DIR/firewall_ports.py"
+ python3 -B "$script" "${@:-status}"
+}
 main(){
  case "${1:-menu}" in
- menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; management) shift; management "$@";; https) shift; https_api "$@";; proxy) shift; proxy "$@";; backup) shift; backup "$@";; backup-install) backup_install;; apt-refresh) apt_refresh;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
- swap) shift; swap "$@";; scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
+ menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; management) shift; if [[ "$*" == full-enable ]]; then management_full_enable; else management "$@"; fi;; https) shift; https_api "$@";; proxy) shift; proxy "$@";; backup) shift; backup "$@";; backup-install) backup_install;; apt-refresh) apt_refresh;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
+ swap) shift; swap "$@";; ports) shift; ports "$@";; scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
  check-update) rfs_check_update;; language) rfs_language_menu;; lang) [[ "${2:-}" == ru || "${2:-}" == en ]] || return 2; [[ "$EUID" == 0 ]] || return 1; local tmp; tmp=$(mktemp "$APP_DIR/.language.XXXXXX"); printf "%s\n" "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$APP_DIR/language";; version|--version) echo "$VERSION";; help|--help|-h) help_text;; *) help_text; return 2;;
  esac
 }

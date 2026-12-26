@@ -30,6 +30,7 @@ export TERM=xterm RFS_LANG=ru LC_ALL=C.UTF-8
 unset NO_COLOR
 source "$2/manager.sh"
 RFS_MON=off; RFS_MAN=off; RFS_FULL=off; RFS_HTTPS=off
+root(){ :; }
 systemctl(){
  local state
  if [[ "$2" == routerforge-monitor.service ]]; then state=$RFS_MON; else state=$RFS_MAN; fi
@@ -226,6 +227,18 @@ apt-get(){ :; }; updates
         self.assertIn(b'\x1b[1;96m',frame)
         self.send('0\n');frame=self.frame(ROOT_PROMPT)
         self.assertIn(b'\x1b[1;96m',frame)
+        self.send('0\n');self.wait_for('CLEAN_EXIT')
+
+    def test_operational_one_confirmation_full_access(self):
+        self.assertIn('Включить полный доступ'.encode(),self.initial)
+        self.send('11\n');self.wait_for('[Y/n]: ');self.send('y\n')
+        data=self.wait_for('MOCK_FULL_ENABLE')
+        self.assertIn(b'MOCK_MONITOR enable',data)
+        self.assertIn(b'MOCK_MANAGEMENT_ENABLE',data)
+        self.assertNotIn(b'[Y/n]',data)
+        self.send('\n');self.frame(ROOT_PROMPT)
+        self.send('11\n');self.wait_for('MOCK_FULL_DISABLE')
+        self.send('\n');self.frame(ROOT_PROMPT)
         self.send('0\n');self.wait_for('CLEAN_EXIT')
     def test_resize_preserves_choice_and_exit(self):
         self.send('7');time.sleep(.12);self.resize(18,60)

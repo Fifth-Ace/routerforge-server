@@ -1091,8 +1091,8 @@ class Networks(unittest.TestCase):
         status=[{'mtr':{'Version':'1'},'docker.io':{'Version':'1'}},{'mtr-tiny':{}}]
         with patch.object(b,'env_status',side_effect=status):
             rows,notes=b.env_packages(Path('/src'),Path('/dst'),{'commands':{'manual_packages':{'ok':True,'output':'mtr\ndocker.io'}}},set())
-        self.assertEqual([x['name'] for x in rows],['docker.io'])
-        self.assertIn('mtr-tiny',notes[0])
+        self.assertEqual([x['name'] for x in rows],['docker.io','mtr'])
+        self.assertEqual(notes,[])
         def call(argv,**kw):
             self.assertIn('--no-remove',argv)
             if 'ncdu' in argv:raise b.Failure('DEPLOY_APT_PREVIEW / rc=100 / conflict')

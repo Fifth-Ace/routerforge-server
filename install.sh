@@ -8,7 +8,7 @@ for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor-control.sh
   [[ -f "$source_dir/$name" && ! -L "$source_dir/$name" ]] || { echo "FAIL: missing $name" >&2; exit 1; }
   bash -n "$source_dir/$name"
 done
-for name in https_api.py monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py swap_manager.py routerforge-monitor.service management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service routerforge-management-native.socket routerforge-management-native@.service; do
+for name in https_api.py monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py swap_manager.py firewall_ports.py routerforge-monitor.service management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service routerforge-management-native.socket routerforge-management-native@.service; do
   [[ -f "$source_dir/$name" && ! -L "$source_dir/$name" ]] || { echo "FAIL: missing $name" >&2; exit 1; }
 done
 [[ -f "$source_dir/backup.py" && ! -L "$source_dir/backup.py" ]] || { echo "FAIL: missing backup.py" >&2; exit 1; }
@@ -33,6 +33,7 @@ install -m 0644 "$source_dir/software_inventory.py" "$stage/software_inventory.p
 install -m 0644 "$source_dir/migration.py" "$stage/migration.py"
 install -m 0644 "$source_dir/backup.py" "$stage/backup.py"
 install -m 0644 "$source_dir/swap_manager.py" "$stage/swap_manager.py"
+install -m 0644 "$source_dir/firewall_ports.py" "$stage/firewall_ports.py"
 install -m 0644 "$source_dir/routerforge-monitor.service" "$stage/routerforge-monitor.service"
 install -m 0644 "$source_dir/monitor-control.sh" "$stage/monitor-control.sh"
 for name in management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service routerforge-management-native.socket routerforge-management-native@.service; do
@@ -48,7 +49,7 @@ case "$channel" in dev|main|local) ;; *) echo 'FAIL: invalid channel' >&2; exit 
 printf '%s\n' "$revision" > "$stage/revision"
 printf '%s\n' "$channel" > "$stage/channel"
 # Existing scanner binaries, reports and user configuration remain unchanged.
-for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py https_api.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py swap_manager.py routerforge-monitor.service monitor-control.sh backup.py management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service routerforge-management-native.socket routerforge-management-native@.service revision channel; do
+for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py https_api.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py swap_manager.py firewall_ports.py routerforge-monitor.service monitor-control.sh backup.py management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service routerforge-management-native.socket routerforge-management-native@.service revision channel; do
   mv -f -- "$stage/$name" "$app/$name"
 done
 # Language selection on first install only; read from controlling TTY even with curl | bash.

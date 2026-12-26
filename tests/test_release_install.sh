@@ -10,8 +10,14 @@ for p in "$app" "$state" /usr/local/bin/rfs /usr/local/bin/vps-manager /etc/syst
 done
 D=$(mktemp -d "${RUNNER_TEMP:?}/rfs-release.XXXXXXXX")
 trap 'rm -rf -- "$D"' EXIT
-old=$(git rev-parse 'v1.1.0^{commit}')
-[[ "$old" == cb258d39c17dafa7ba608a8eded5cfcf6ba5ad1d ]]
+baseline=${RFS_TEST_STABLE:-1.1.0}
+channel=${RFS_TEST_CHANNEL:-main}
+old=$(git rev-parse "v$baseline^{commit}")
+case "$baseline" in
+  1.1.0) [[ "$old" == cb258d39c17dafa7ba608a8eded5cfcf6ba5ad1d ]];;
+  1.2.0) [[ "$old" == c0c81209698c9aa9fe73f6d9951127264c753277 ]];;
+  *) exit 1;;
+esac
 new=$(git rev-parse HEAD)
 mkdir "$D/old" "$D/mockbin"
 git archive "$old" | tar -xf - -C "$D/old"
@@ -31,7 +37,7 @@ while (($#)); do
 done
 [[ -n "$out" ]]
 case "$url" in
-  https://api.github.com/repos/Fifth-Ace/routerforge-server/commits/main)
+  "https://api.github.com/repos/Fifth-Ace/routerforge-server/commits/$RFS_FIXTURE_CHANNEL")
     printf '{"sha":"%s"}\n' "$RFS_FIXTURE_SHA" > "$out";;
   "https://codeload.github.com/Fifth-Ace/routerforge-server/tar.gz/$RFS_FIXTURE_SHA")
     cp "$RFS_FIXTURE_ARCHIVE" "$out";;
@@ -40,19 +46,21 @@ esac
 MOCK
 chmod 0755 "$D/mockbin/curl"
 fixture_bootstrap(){
-  sudo env PATH="$D/mockbin:/usr/sbin:/usr/bin:/sbin:/bin" RFS_FIXTURE_SHA="$new" RFS_FIXTURE_ARCHIVE="$D/new.tar.gz" bash "$@"
+  sudo env PATH="$D/mockbin:/usr/sbin:/usr/bin:/sbin:/bin" RFS_FIXTURE_SHA="$new" RFS_FIXTURE_CHANNEL="$channel" RFS_FIXTURE_ARCHIVE="$D/new.tar.gz" bash "$@"
 }
 verify_new(){
   [[ $(sudo /usr/local/bin/rfs --version) == 1.2.0 ]]
-  [[ $(sudo cat "$app/channel") == main && $(sudo cat "$app/revision") == "$new" ]]
-  for f in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py routerforge-monitor.service monitor-control.sh; do
+  [[ $(sudo cat "$app/channel") == "$channel" && $(sudo cat "$app/revision") == "$new" ]]
+  for f in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py swap_manager.py firewall_ports.py routerforge-monitor.service monitor-control.sh; do
     sudo cmp -s "$f" "$app/$f"
   done
   sudo /usr/local/bin/rfs status --json > "$D/status.json"
   python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["schemaVersion"]==1 and "metrics.system" in d["capabilities"]' "$D/status.json"
+  sudo /usr/local/bin/rfs swap status --human en | grep -q 'Recommended size'
+  sudo /usr/local/bin/rfs swap status --human ru | grep -q 'Рекомендуемый размер'
   [[ ! -e /etc/systemd/system/routerforge-monitor.service ]]
 }
-fixture_bootstrap bootstrap.sh --channel=main --lang=en --install
+fixture_bootstrap bootstrap.sh --channel="$channel" --lang=en --install
 verify_new
 [[ $(sudo cat "$app/language") == en ]]
 echo 'RFS_CLEAN_INSTALL: PASS'
@@ -60,11 +68,23 @@ echo 'RFS_CLEAN_INSTALL: PASS'
 sudo rm -f /usr/local/bin/rfs /usr/local/bin/vps-manager
 sudo rm -rf -- "$app"
 sudo env RFS_SOURCE_SHA="$old" RFS_SOURCE_CHANNEL=main RFS_LANG=ru bash "$D/old/install.sh"
-[[ $(sudo /usr/local/bin/rfs --version) == 1.1.0 ]]
+[[ $(sudo /usr/local/bin/rfs --version) == "$baseline" ]]
 sudo install -d -m 0750 "$state/reports"
 printf 'release-upgrade-fixture\n' | sudo tee "$state/reports/fixture.txt" >/dev/null
-fixture_bootstrap "$D/old/bootstrap.sh" --channel=main --lang=en --update
+fixture_bootstrap "$D/old/bootstrap.sh" --channel="$channel" --lang=en --update
 verify_new
 [[ $(sudo cat "$app/language") == ru ]]
 [[ $(sudo cat "$state/reports/fixture.txt") == release-upgrade-fixture ]]
-echo 'RFS_STABLE_UPGRADE_1.1.0_TO_1.2.0: PASS'
+echo "RFS_STABLE_UPGRADE_${baseline}_TO_${channel}: PASS"
+if [[ "$channel" == dev ]]; then
+  # Capture the one-time token locally. CI only reports whether the state was verified.
+  sudo /usr/local/bin/rfs management full-enable >"$D/access.log" 2>&1 || {
+    grep -v -i 'token' "$D/access.log" >&2
+    exit 1
+  }
+  sudo /usr/local/bin/rfs management status | grep -Fx 'FULL ACCESS: enabled'
+  sudo /usr/local/bin/rfs management full-disable
+  sudo /usr/local/bin/rfs management status | grep -Fx 'FULL ACCESS: disabled'
+  systemctl is-active --quiet routerforge-monitor.service routerforge-management.socket
+  echo 'RFS_FULL_ACCESS_FROM_CLEAN_CONFIGURATION: PASS'
+fi

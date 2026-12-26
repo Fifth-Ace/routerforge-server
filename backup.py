@@ -4313,9 +4313,7 @@ def env_packages(root,target,inventory,completed):
             name=target_package(name)
             if any(item['name']==name for item in selected):continue
         if name in current:continue
-        if name=='mtr' and 'mtr-tiny' in current:
-            omitted.append('APT: mtr — сохранён установленный mtr-tiny (CLI)')
-            continue
+        if name=='mtr-tiny' and 'mtr' in current:continue
         ident=deploy_item_id('package',name)
         selected.append({'id':ident,'kind':'package','name':name,'state':'ready','source_version':row.get('Version','')[:128]})
     if target==Path('/') and selected:
@@ -4537,14 +4535,36 @@ APT_OPTIONAL_TOOLS={'mtr','iftop','iotop-c','iptraf-ng','ncdu','speedtest-cli','
 APT_PYTHON_DEPS={'python3-setuptools','python3-pkg-resources'}
 APT_ADDITIVE_LIBRARIES=re.compile(r'^(?:libapt-pkg[0-9][a-z0-9.+-]*|libc6-(?:i386|x32)|libsystemd0|libudev1)$')
 
+# Directional, verified alternatives. The full tool also satisfies a request for mtr-tiny.
+APT_TOOL_REPLACEMENTS={'mtr-tiny':'mtr'}
+
+
+def apt_tool_removals(names,installed):
+    return {old for old,new in APT_TOOL_REPLACEMENTS.items() if new in names and old in installed}
+
 
 def apt_preview(names,call,required=()):
-    common=APT_RECOVERY_FLAGS
-    preview=call([*common,'-s','install',*names],capture=True,timeout=180)
+    removed=set()
+    if set(names)&set(APT_TOOL_REPLACEMENTS.values()):
+        status=call(['dpkg-query','-W',r'-f=${db:Status-Abbrev}\t${binary:Package}\t${Essential} ${Protected} ${Priority}\n'],
+                    capture=True,timeout=20)
+        installed={row[1].removesuffix(':amd64'):row for line in status.splitlines()
+                   if len(row:=line.split('\t'))==3 and row[0][:2] in ('ii','hi')}
+        removed=apt_tool_removals(names,installed)
+        for old in removed:
+            row=installed[old]
+            need(row[0].startswith('ii ') and not set(row[2].split())&{'yes','required','important'} and not protected_package(old),
+                 'DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+old)
+    common=[flag for flag in APT_RECOVERY_FLAGS if not removed or flag!='--no-remove']
+    args=[*names,*(old+'-' for old in sorted(removed))]
+    preview=call([*common,'-s','install',*args],capture=True,timeout=180)
+    installing={line.split()[1].removesuffix(':amd64') for line in preview.splitlines() if line.startswith('Inst ')}
     # Allow only the paired packaging dependencies selected by the resolver.
     for line in preview.splitlines():
         if line.startswith(('Remv ','Purg ')):
-            raise Failure('DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+line[:240])
+            old=line.split()[1].removesuffix(':amd64')
+            if line.startswith('Purg ') or old not in removed or APT_TOOL_REPLACEMENTS[old] not in installing:
+                raise Failure('DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+line[:240])
         match=re.match(r'^Inst (\S+) (.*)',line)
         if not match:continue
         name,change=match.groups()
@@ -4554,6 +4574,7 @@ def apt_preview(names,call,required=()):
                 raise Failure('DEPLOY_APT_WOULD_CHANGE_INSTALLED_PACKAGE / '+line[:240])
         elif protected_package(name) and name not in required and not APT_ADDITIVE_LIBRARIES.fullmatch(binary):
             raise Failure('DEPLOY_APT_WOULD_INSTALL_SYSTEM_PACKAGE / '+name)
+    return common,args
 
 
 def apt_filter_tools(rows,notes,call):
@@ -4581,10 +4602,11 @@ def apt_filter_tools(rows,notes,call):
 def env_apt_apply(names,call=deploy_command):
     if not names:return
     need(all(ENV_PACKAGE.fullmatch(x) and not protected_package(x) for x in names),'DEPLOY_PACKAGE_PROTECTED')
-    names=sorted(set(names));common=APT_RECOVERY_FLAGS
+    names=sorted(set(names))
+    names=[name for name in names if APT_TOOL_REPLACEMENTS.get(name) not in names]
     call(['apt-get','update'],timeout=600)
-    apt_preview(names,call)
-    call([*common,'-y','install',*names],timeout=3600)
+    common,args=apt_preview(names,call)
+    call([*common,'-y','install',*args],timeout=3600)
     for name in names:
         state=call(['dpkg-query','-W','-f=${Status}',name],capture=True,timeout=20).strip()
         need(state=='install ok installed','DEPLOY_PACKAGE_NOT_INSTALLED / '+name)

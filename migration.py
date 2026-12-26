@@ -373,14 +373,19 @@ def portable_apps(job,paths,apply=False):
 def package_plan(src,dst,protected):
     installed = packages(dst['packages'])
     names = []
-    alternatives = ({'mtr','mtr-tiny'},{'inetutils-ping','iputils-ping'},{'inetutils-traceroute','traceroute'})
-    for name in packages(src['packages']):
+    alternatives = ({'inetutils-ping','iputils-ping'},{'inetutils-traceroute','traceroute'})
+    from backup import APT_TOOL_REPLACEMENTS
+    source=packages(src['packages'])
+    for name in source:
         if src.get('portable'):
             import backup
             if name not in src['manual'] and not name.endswith('-dkms') and not name.startswith(('containerd.io','docker-','amneziawg','dnsutils')):continue
             if re.match(r'^(?:lib(?!reoffice)|gcc-\d|postgresql-\d|postgresql-client-\d|mysql-server-\d)',name):continue
             name=backup.target_package(name)
         if name in installed or protected(name):
+            continue
+        replacement=APT_TOOL_REPLACEMENTS.get(name)
+        if replacement in installed or replacement in source:
             continue
         if any(name in pair and installed.keys() & pair for pair in alternatives):
             continue
@@ -1662,7 +1667,7 @@ def discover(src,dst,remote,protected=None):
     files = remote('sh','-c',r"""
 find /opt /srv /usr/local /var/www /home /etc/apt/keyrings /etc/apt/sources.list.d /etc/apt/trusted.gpg.d /etc/cron.d /var/spool/cron/crontabs -mindepth 1 -maxdepth 1 -print 2>/dev/null
 find /etc/systemd/system -maxdepth 1 \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.d' \) -print
-for x in /etc/ipset.conf /root/cert /root/.acme.sh /etc/letsencrypt /etc/ssl/private /etc/docker /etc/containerd /var/lib/docker /var/lib/containerd /etc/amnezia /etc/wireguard /etc/fail2ban /etc/nginx /etc/mysql /etc/postgresql /var/lib/mysql /var/lib/postgresql /var/lib/redis /var/lib/mongodb /var/lib/letsencrypt /etc/iproute2/rt_tables.d; do
+for x in /etc/ipset.conf /root/cert /root/.acme.sh /root/.profile /root/.bash_profile /root/.bash_login /root/.bashrc /root/.bash_aliases /root/.zprofile /root/.zshrc /root/bin /root/.local/bin /etc/letsencrypt /etc/ssl/private /etc/docker /etc/containerd /var/lib/docker /var/lib/containerd /etc/amnezia /etc/wireguard /etc/fail2ban /etc/nginx /etc/mysql /etc/postgresql /var/lib/mysql /var/lib/postgresql /var/lib/redis /var/lib/mongodb /var/lib/letsencrypt /etc/iproute2/rt_tables.d; do
   if test -e "$x"; then echo "$x"; fi
 done
 true""").splitlines()
@@ -2503,24 +2508,31 @@ def native_package(name):
 def replacement_flags(preview,owned):
     import backup
     flags=backup.APT_RECOVERY_FLAGS
-    removed={native_package(row.split()[1]) for row in preview.splitlines() if row.startswith(('Remv ','Purg '))}
+    require(not any(row.startswith('Purg ') for row in preview.splitlines()),'Unexpected package purge')
+    removed={native_package(row.split()[1]) for row in preview.splitlines() if row.startswith('Remv ')}
     if not removed:return flags
     installing={native_package(row.split()[1]) for row in preview.splitlines() if row.startswith('Inst ')}
     for old in removed:
-        replacement={'dnsutils':'bind9-dnsutils','libgl1-mesa-glx':'libgl1'}.get(old)
+        replacement=backup.APT_TOOL_REPLACEMENTS.get(old) or {'dnsutils':'bind9-dnsutils','libgl1-mesa-glx':'libgl1'}.get(old)
         if old.startswith('lib') and old+'t64' in installing:replacement=old+'t64'
         require(replacement in installing and old not in owned and not backup.protected_package(old),
                 'Unexpected package removal: '+old)
-        priority=call('dpkg-query','-W',r'-f=${Essential} ${Protected} ${Priority}',old)
-        require(not set(priority.split()) & {'yes','required','important'},'Protected package: '+old)
+        priority=call('dpkg-query','-W',r'-f=${db:Status-Abbrev}${Essential} ${Protected} ${Priority}',old)
+        require(priority.startswith('ii ') and not set(priority.split()) & {'yes','required','important'},'Protected package: '+old)
     return [arg for arg in flags if arg!='--no-remove']
 
 
-def simulate_packages(run,names,critical,owned=()):
+def simulate_packages(run,names,critical,owned=(),installed=()):
     import backup
     def preview(batch):
         if not batch:return ''
         flags=backup.APT_RECOVERY_FLAGS
+        removed=backup.apt_tool_removals(batch,installed)
+        if removed:
+            plan=run([*[x for x in flags if x!='--no-remove'],'-s','install',*batch,
+                      *(old+'-' for old in sorted(removed))],timeout=240)
+            replacement_flags(plan,owned)
+            return plan
         try:return run([*flags,'-s','install',*batch],timeout=240)
         except backup.Failure as error:
             if not re.search('without removing|removal is disabled|Packages need to be removed',str(error),re.I):raise
@@ -2530,7 +2542,7 @@ def simulate_packages(run,names,critical,owned=()):
     def attempt(batch):
         try:return preview(batch)
         except backup.Failure as error:
-            if not re.search(r'Depends:|Conflicts:|held broken packages|unmet dependencies|not installable',str(error),re.I):raise
+            if not re.search(r'Depends:|Conflicts:|Breaks:|held broken packages|unmet dependencies|not installable',str(error),re.I):raise
             return None
     full=attempt(names)
     if full is not None:return names,[],full
@@ -2602,8 +2614,13 @@ def install_packages(job,src,dst,report=None,activate=None):
     flags=backup.APT_RECOVERY_FLAGS
     try:
         owned={native_package(n) for n in api_read(job/'apt-added.json')}
-        pinned,conflicts,preview=simulate_packages(run,pinned,critical if src.get('portable') else set(pinned),owned)
+        installed_native={native_package(n) for n in installed}
+        proposed=backup.apt_tool_removals(pinned,installed_native)
+        critical.update(backup.APT_TOOL_REPLACEMENTS[old] for old in proposed)
+        pinned,conflicts,preview=simulate_packages(run,pinned,critical if src.get('portable') else set(pinned),owned,installed_native)
         flags=replacement_flags(preview,owned)
+        removed=backup.apt_tool_removals(pinned,installed_native)
+        report['replacements'].extend(old+' → '+backup.APT_TOOL_REPLACEMENTS[old] for old in sorted(removed))
         names=[n for n in names if n not in conflicts]
         report['available']-=len(conflicts)
         for line in preview.splitlines():
@@ -2648,7 +2665,7 @@ def install_packages(job,src,dst,report=None,activate=None):
     try:
         if pinned:run(['unshare','--mount','--propagation','private','sh','-ec',
              'mount --bind "$1" /usr/sbin/policy-rc.d; shift; exec "$@"','rfs',str(policy),
-             *flags,'-y','install',*pinned],timeout=5400)
+             *flags,'-y','install',*pinned,*(old+'-' for old in sorted(removed))],timeout=5400)
     finally:
         if created and marker.stat().st_size==0:
             marker.unlink()
@@ -2682,6 +2699,9 @@ def undo_packages(job,dst):
     installed = set(call('dpkg-query','-W',r'-f=${db:Status-Abbrev}${binary:Package}\n').splitlines())
     present={native_package(row[3:]) for row in installed if row.startswith('ii ')}
     remove=sorted({native_package(n) for n in json.loads(added.read_text())} & present - original)
+    retained={new for old,new in backup.APT_TOOL_REPLACEMENTS.items() if old in original-present and new in remove}
+    for name in sorted(retained):print('APT / replacement retained:',name,flush=True)
+    remove=[n for n in remove if n not in retained]
     remove=[n for n in remove if not backup.protected_package(n)]
     if management_https():
         remove=[n for n in remove if not n.startswith(('nginx','libnginx-'))]
@@ -4515,6 +4535,7 @@ def api_queue(req,op):
                 raise
         backup.atomic_json(folder/'request.json',spec)
         task=dict(run=run,op=op,speed=speed,defer=defer,started=started,streaming=True,running=True,host=host,mode=spec['mode'],source=source,port=port,user=user)
+        if req.get('requestId'):task['requestId']=req['requestId']
         backup.atomic_json(ROOT/'api.json',task)
         backup.atomic_json(ROOT/'progress.json',{})
         call('systemd-run','--collect','--quiet','--unit=rfs-mig-'+run,'--property=Type=exec',
@@ -4574,8 +4595,15 @@ def api_rpc(req,engine=None):
         else:(job/'cancel-request').touch(mode=0o600)
         return {'requested':True}
     require(op in API_ACTIONS or op=='check','MIGRATION_ACTION')
+    ident=req.get('requestId','')
+    require(isinstance(ident,str) and (not ident or API_ID.fullmatch(ident)),'MIGRATION_INVALID')
     from contextlib import nullcontext
     with migration_lock(ROOT),(nullcontext() if op=='check' else recovery_target_lock(ROOT)):
+        if ident:
+            previous=api_read(ROOT/'api.json')
+            if previous.get('requestId')==ident:
+                require(previous['op']==op,'MIGRATION_INVALID')
+                return previous
         require(not api_status_unlocked(),'MIGRATION_BUSY')
         if op!='check':
             require_recovery_idle(backup.runs(engine if engine is not None else backup.Engine()))

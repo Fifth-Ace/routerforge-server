@@ -65,7 +65,10 @@ worker. Применение RFF возвращает статус занято�
 
 ### Destination SWAP policy
 
-Use **System and diagnostics → SWAP Manager** or `rfs swap status`.
+Use **SWAP Manager** from the main menu or `rfs swap status`.
+`rfs swap enable --size 4G` creates or resizes the managed swapfile, activates
+it and persists it in fstab. Use `rfs swap disable` to deactivate the managed
+file and remove its boot entry. User swap devices are kept.
 `rfs swap size auto` chooses a recommended size from RAM. An integer sets the
 size in GiB. `enable`, `disable`, and `remove` apply to the dedicated managed
 file. The status includes foreign devices and persistent entries. `rfs swap
@@ -83,7 +86,10 @@ The existing full-access backup RPC supports `swap-status`, `swap-size`,
 
 ### SWAP назначения
 
-Пункт «Управление SWAP» доступен в разделе «Система и диагностика».
+Пункт «Управление SWAP» доступен в главном меню.
+`rfs swap enable --size 4G` создаёт или меняет размер управляемого swapfile,
+активирует его и сохраняет запись в fstab. `rfs swap disable` отключает
+файл и убирает его запись из автозагрузки. Пользовательский SWAP сохраняется.
 Размер можно выбрать автоматически или задать в ГиБ. Включение, отключение
 и удаление действуют на файл RouterForge. Состояние показывает и сторонние
 разделы. По умолчанию восстановление сохраняет SWAP назначения. Политики

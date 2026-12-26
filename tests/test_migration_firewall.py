@@ -52,6 +52,28 @@ class RestrictedTransport(unittest.TestCase):
     def inside(self,*args):
         return m.call('ip','netns','exec',self.ns,*args)
 
+    def test_managed_ports_use_ufw_without_touching_existing_rules(self):
+        helper=Path(__file__).resolve().parents[1]/'firewall_ports.py'
+        self.inside('unshare','--mount','--propagation','private','bash','-ec',r"""
+            mount --bind "$1/ufw" /etc/ufw
+            export LC_ALL=C
+            ufw --force allow 2233/tcp comment 'user rule'
+            ufw --force allow 22/tcp comment 'SSH'
+            before=$(ufw show added)
+            if python3 -B "$2" open 2233; then exit 1; fi
+            if python3 -B "$2" close 2233; then exit 1; fi
+            if python3 -B "$2" close 22; then exit 1; fi
+            [[ $(ufw show added) == "$before" ]]
+            python3 -B "$2" open 40000-40002 --proto both --from 192.0.2.0/29
+            iptables -S ufw-user-input | grep -q '40000:40002'
+            python3 -B "$2" close 40000-40002 --proto both --from 192.0.2.0/29
+            python3 -B "$2" open 40443 --proto tcp --from 2001:db8::/64
+            ip6tables -S ufw6-user-input | grep -q '40443'
+            python3 -B "$2" close 40443 --proto tcp --from 2001:db8::/64
+            [[ $(ufw show added) == "$before" ]]
+        """,'ufw-ports-test',str(self.root),str(helper))
+        self.assertEqual(self.original,self.inside('nft','list','table','inet','fixture'))
+
     def grant(self,ttl=120):
         issue=m.api_issue()
         folder=m.API_RUN/issue['ticket']
