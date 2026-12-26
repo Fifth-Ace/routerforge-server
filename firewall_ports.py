@@ -107,7 +107,7 @@ def change(action, port, proto, source, call=command):
         commands.append(['allow','from',source,'to','any','port',port,'proto',scheme,'comment',TAG])
     applied=[]
     def apply(verb, spec):
-        call('ufw','--force',*(['delete'] if verb=='close' else []),*spec)
+        call('ufw',*(['delete'] if verb=='close' else []),*spec)
     try:
         for spec in commands:
             apply(action,spec)

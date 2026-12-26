@@ -57,8 +57,8 @@ class RestrictedTransport(unittest.TestCase):
         subprocess.run(['ip','netns','exec',self.ns,'unshare','--mount','--propagation','private','bash','-exc',r"""
             mount --bind "$1/ufw" /etc/ufw
             export LC_ALL=C
-            ufw --force allow 2233/tcp comment 'user rule'
-            ufw --force allow 22/tcp comment 'SSH'
+            ufw allow 2233/tcp comment 'user rule'
+            ufw allow 22/tcp comment 'SSH'
             before=$(ufw show added)
             if python3 -B "$2" open 2233; then exit 1; fi
             if python3 -B "$2" close 2233; then exit 1; fi
