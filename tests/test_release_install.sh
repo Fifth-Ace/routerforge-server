@@ -77,6 +77,14 @@ verify_new
 [[ $(sudo cat "$state/reports/fixture.txt") == release-upgrade-fixture ]]
 echo "RFS_STABLE_UPGRADE_${baseline}_TO_${channel}: PASS"
 if [[ "$channel" == dev ]]; then
+  # GitHub's image can make /opt writable for tooling. Model a normal server
+  # before exercising the real management controller's ancestry checks.
+  [[ -d /opt && ! -L /opt ]]
+  opt_owner=$(stat -c '%u:%g' /opt)
+  opt_mode=$(stat -c '%a' /opt)
+  trap 'sudo chown "$opt_owner" /opt; sudo chmod "$opt_mode" /opt; rm -rf -- "$D"' EXIT
+  sudo chown root:root /opt
+  sudo chmod go-w /opt
   # Capture the one-time token locally. CI only reports whether the state was verified.
   sudo /usr/local/bin/rfs management full-enable >"$D/access.log" 2>&1 || {
     grep -v -i 'token' "$D/access.log" >&2

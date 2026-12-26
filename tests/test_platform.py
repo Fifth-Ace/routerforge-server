@@ -254,7 +254,8 @@ def exercise_apt(root,original,release):
 
 
 def exercise_mtr(root,release):
-    b.deploy_command(['apt-get','-y','--no-install-recommends','install','mtr-tiny'],timeout=300)
+    # The Docker image omits the Ubuntu server's systemd and D-Bus base.
+    b.deploy_command(['apt-get','-y','--no-install-recommends','install','systemd','dbus','mtr-tiny'],timeout=300)
     job=root/'mtr-migration'
     stage=job/'stage'
     stage.mkdir(parents=True)
