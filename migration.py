@@ -4433,7 +4433,7 @@ def menu_prompt(lang):
 API_RUN=Path('/run/routerforge-migration')
 API_ID=re.compile('[a-f0-9]{32}')
 API_KEY=re.compile(r'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}')
-API_ACTIONS={'verify':'6','activate':'2','prepare':'1','start':'2','resume':'2','retry':'2','cancel':'3','return':'4','source':'5'}
+API_ACTIONS={'restart':'7','verify':'6','activate':'2','prepare':'1','start':'2','resume':'2','retry':'2','cancel':'3','return':'4','source':'5'}
 API_PHASES=('deferred','inventory','initial','prepare','ready','final','resume-source','publish','start','done',
             'recovering','retry','undo','restart-source','returning','returned','cancelled','legacy-source')
 
@@ -4449,8 +4449,10 @@ def api_actions(state):
     if phase=='inventory':return ['check','resume','cancel']
     if phase=='deferred':
         return ['resume','cancel'] if state.get('cloneBlocked') else ['resume','activate','cancel']
-    if phase=='done' and state.get('cutover'):return ['return','verify']
-    if phase=='done':return ['return','source','retry','cancel','verify']
+    if phase=='done':
+        actions=['return','verify'] if state.get('cutover') else ['return','source','retry','cancel','verify']
+        if state.get('reviewUnits'):actions.append('restart')
+        return actions
     if phase=='returned':return ['retry','cancel']
     if phase=='ready':return ['start','cancel']
     if phase=='retry':return ['retry','cancel']
@@ -4947,6 +4949,12 @@ def api_transport(spec):
     return ssh,spec['user']+'@'+spec['host']
 
 
+def safe_diagnostic(text):
+    text=re.sub(r'(?is)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|\Z)','[redacted]',text)
+    text=re.sub(r'(?im)^.*(?:password|passwd|authorization|token|secret|bearer|private[_ -]?key|api[_ -]?key|cookie)\s*["\s:=].*$','[redacted]',text)
+    return re.sub(r'\S+://\S+','[repository]',text)
+
+
 def failure_info(error,phase,op,run):
     cause=error.__cause__ if isinstance(error.__cause__,subprocess.CalledProcessError) else error
     command=getattr(cause,'cmd',None)
@@ -4961,9 +4969,9 @@ def failure_info(error,phase,op,run):
             label+=' '+' '.join(str(x) for x in command[1:5] if re.fullmatch(r'[\w.+@:-]+',str(x)))
     detail=getattr(cause,'stderr',None) or (type(error).__name__ if command else str(error))
     if isinstance(detail,bytes):detail=detail.decode(errors='replace')
-    detail=re.sub(r'(?i)\S+://\S+|(?:password|authorization|token|secret|bearer)[\s:=]+\S+','[redacted]',detail)
+    detail=safe_diagnostic(detail)
     return dict(phase=phase,op=op,run=run,command=label.strip(),rc=getattr(cause,'returncode',None),
-                detail=' '.join(detail.split())[-640:])
+                detail=detail.strip()[-16384:])
 
 
 def remember_failure(job,s,error,rollback=False):
@@ -5061,7 +5069,7 @@ def api_run(run):
         elif isinstance(exc,subprocess.CalledProcessError):
             task['error']='MIGRATION_SSH_FAILED' if exc.returncode==255 else 'MIGRATION_COMMAND_RC_'+str(exc.returncode)
         else:
-            task['error']=str(exc)[:240] if isinstance(exc,(ValueError,RuntimeError,backup.Failure)) else type(exc).__name__
+            task['error']=safe_diagnostic(str(exc))[:240] if isinstance(exc,(ValueError,RuntimeError,backup.Failure)) else type(exc).__name__
         raise
     finally:
         if ssh:
@@ -5237,7 +5245,7 @@ def main(lang,automatic=None,choice=None,api=None):
         choice = '2'
     elif choice is None:
         choice = input(menu_prompt(lang))
-    if choice not in ('1','2','3','4','5') and not (api and choice=='6' and api['op']=='verify'):
+    if choice not in ('1','2','3','4','5') and not (api and (choice,api['op']) in (('6','verify'),('7','restart'))):
         return
     with migration_lock(root),recovery_target_lock(root):
         # A queued recovery worker may still be waiting for this lock
@@ -5433,7 +5441,7 @@ def main(lang,automatic=None,choice=None,api=None):
             require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
         src,dst = [json.loads((job/(name+'.json')).read_text()) for name in ('source','target')]
         sanitize_operation(job,s,src,dst)
-        if api and api['op']=='verify':
+        if api and api['op'] in ('verify','restart'):
             require(s['phase']=='done' and src.get('runtime'),'Missing runtime baseline')
             activity(job,'checks')
             view_update(job,accepted=False)
@@ -5443,15 +5451,26 @@ def main(lang,automatic=None,choice=None,api=None):
             ensure_access(remote,dst)
             call('apt-get','-s','check')
             require(not call('dpkg','--audit').strip(),'Incomplete package database')
+            if api['op']=='restart':
+                pending=s.get('reviewUnits',[])
+                require(pending and set(pending)<=set(s['units']),'Invalid review units')
+                for unit in pending:
+                    require(UNIT.fullmatch(unit) and not SYSTEM.match(unit) and not infrastructure(unit),'Invalid service')
+                    if call('systemctl','show','--value','-p','ActiveState',unit).strip() in ('inactive','failed'):
+                        activity(job,'systemd',unit)
+                        call('systemctl','start',unit)
             errors=runtime_errors(src,dst)
             if 'docker_store' in src:reconcile_docker(call,src,job,False)
             if management_https():
                 import https_api
                 https_api.local_health(management_https())
             view=api_read(job/'presentation.json')
-            errors.extend(classify_applications(view.get('reviewUnits',[])))
+            remaining=classify_applications(view.get('reviewUnits',[]))
+            errors.extend(remaining)
+            s['reviewUnits']=remaining
+            backup.atomic_json(state,s)
             accepted=not errors and not src.get('logical') and not view.get('repairRequired')
-            view_update(job,accepted=accepted,verification=backup.recovery_result(accepted,bool(view.get('sqliteWarnings'))),
+            view_update(job,accepted=accepted,reviewUnits=remaining,verification=backup.recovery_result(accepted,bool(view.get('sqliteWarnings'))),
                         verificationIssues=errors[:60],sshChecked=bool(dst.get('verified_ssh')))
             return
         if s['phase']=='deferred' and api and api['op']=='resume':
@@ -5795,6 +5814,7 @@ def main(lang,automatic=None,choice=None,api=None):
                     s.pop('cache_before_start',None)
                 if api:activity(job,'systemd',str(len(units)))
                 review=reviewed_start(job,src,[u for u in units if u not in schedules])
+                s['reviewUnits']=review
                 view_update(job,reviewUnits=review,verificationIssues=review)
                 if full:clone_user_services(job,True)
                 if 'runtime' in src:

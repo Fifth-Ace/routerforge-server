@@ -115,6 +115,21 @@ class MigrationPresentation(unittest.TestCase):
                 self.assertEqual(line,path.read_text())
                 probe.assert_called_once()
 
+    def test_redact_technical_output(self):
+        message='Authorization: Bearer abc123\nhttps://user:pass@example.org/\n-----BEGIN PRIVATE KEY-----\nsecretdata\n-----END PRIVATE KEY-----\nfailed unit'
+        result=m.failure_info(subprocess.CalledProcessError(2,['systemctl','start','demo.service'],stderr=message),'start','activate','job')
+        self.assertEqual(result['rc'],2)
+        self.assertIn('failed unit',result['detail'])
+        for value in ('abc123','secretdata','user:pass'):self.assertNotIn(value,result['detail'])
+
+    def test_repeat_checks_only_after_deployment(self):
+        for phase in ('initial','prepare','publish','deferred','retry'):
+            self.assertFalse({'restart','verify'} & set(m.api_actions(dict(phase=phase))))
+        state=dict(phase='done',cutover=True,sourceStopped=True)
+        self.assertIn('verify',m.api_actions(state))
+        self.assertNotIn('restart',m.api_actions(state))
+        self.assertIn('restart',m.api_actions(dict(state,reviewUnits=['demo.service'])))
+
     def test_activity_window(self):
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)

@@ -65,7 +65,7 @@ rfs_geometry(){
 rfs_menu_entries(){
  case "$1" in
  '') printf '%s\n' '1|Система и диагностика|VPS, Ubuntu, APT, SWAP' '2|Сеть и Firewall' '3|Доступ и безопасность' '4|Приложения и службы' '22|Миграция сервера' '20|Резервное копирование' '7|RouterForge Server';;
- 1) printf '%s\n' '1|Состояние VPS|ресурсы и сеть' '2|Обновить Ubuntu|системные пакеты' '21|Обновить кэш APT|списки пакетов' '23|Управление SWAP';;
+ 1) printf '%s\n' '1|Состояние VPS|ресурсы и сеть' '2|Обновить Ubuntu|системные пакеты' '21|Обновить кэш APT|списки пакетов' '23|Управление SWAP' '29|Перезагрузка сервера';;
  2) printf '%s\n' '28|Интерфейсы и маршруты' '24|Управление портами' '4|Статус UFW|правила файрвола' '5|Разрешить действующие SSH-порты|правила UFW' '6|ICMP DROP (опасно — отдельно подтверждается)|фильтрация ICMP' '7|Установить RealiTLScanner|TLS-сканер' '8|Сканировать соседнюю сеть /24 (IP + время)|проверка TLS' '9|Посмотреть отчёты|результаты сканирования' '16|Установить / обновить базу GeoIP Country.mmdb|база стран';;
  3) printf '%s\n' '18|API RouterForge|мониторинг и управление' '3|Подготовить SSH: указать порт вручную (без рестарта)|настройка порта'
      if [[ ${RFS_MENU_FULL_STATE:-off} == on ]]; then printf '%s\n' '25|Отключить полный доступ'
@@ -371,6 +371,12 @@ rfs_migration_dialog(){
   python3 -B "$APP_DIR/migration.py" "$RFS_LANG" --action "$1"
 }
 
+rfs_reboot_dialog(){
+ local answer
+ root || return 1
+ read -r -p "$(rfs_t 'Для перезагрузки этого сервера введи REBOOT: ')" answer || return 0
+ if [[ "$answer" == REBOOT ]]; then systemctl reboot; fi
+}
 rfs_network_overview(){
  ip -br address
  ip route show table all
@@ -448,6 +454,7 @@ rfs_menu(){
     26) rfs_action systemctl list-units --type=service --all --no-pager;;
     27) rfs_action docker ps -a;;
     28) rfs_action rfs_network_overview;;
+    29) rfs_action rfs_reboot_dialog;;
     21) rfs_action apt_refresh;;
     11) rfs_action rfs_install_third_party 3x-ui;;
     12) rfs_action rfs_install_third_party lucx-ui;;

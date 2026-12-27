@@ -261,6 +261,8 @@ RFS_EN['Включить управление резервными копиям�
 RFS_EN['Reverse Proxy Manager']='Reverse Proxy Manager'
 RFS_EN['1 — включить / 2 — выключить / 3 — сменить токен / 0 — назад']='1 — enable / 2 — disable / 3 — rotate token / 0 — back'
 
+RFS_EN['Перезагрузка сервера']='Reboot server'
+RFS_EN['Для перезагрузки этого сервера введи REBOOT: ']='Type REBOOT to restart this server: '
 RFS_EN['Сеть и Firewall']='Network and firewall'
 RFS_EN['Доступ и безопасность']='Access and security'
 RFS_EN['Приложения и службы']='Applications and services'

@@ -417,9 +417,9 @@ def migrate_acme_webroot(s):
     print('ACME WEBROOT MIGRATION: PASS',flush=True)
 
 
-def check_listeners(settings,obtain):
+def check_listeners(settings):
     ports={settings['port']}
-    if settings['automatic'] and obtain:ports.add(80)
+    if settings['automatic']:ports.add(80)
     for port in sorted(ports):
         listeners=run('ss','-Hlnpt','sport = :'+str(port),capture=True).stdout
         for line in listeners.splitlines():
@@ -430,7 +430,7 @@ def check_listeners(settings,obtain):
 
 
 def configure(s, obtain=False):
-    if s['enabled']:check_listeners(s,obtain)
+    if s['enabled']:check_listeners(s)
     if obtain and s['automatic'] and not managed_acme(s):
         s=certificate_settings(s['host'],s['port'],True)
     old=config_snapshot()
@@ -489,6 +489,13 @@ def prompt():
         return value or default
     host=host_value(ask('Домен или публичный IPv4','Domain or public IPv4',old['host'] if old else default_ipv4()))
     port=int(ask('Порт HTTPS','HTTPS port',str(old['port'] if old else 2233)))
+    if host and port:
+        try:check_listeners(dict(port=port,automatic=True))
+        except ValueError as exc:
+            if not str(exc).startswith('TCP 80 '):raise
+            print(str(exc))
+            print('Используй сертификат с внешним продлением и свободный порт HTTPS.' if ru else
+                  'Use an externally renewed certificate on an available HTTPS port.')
     mode=ask('Сертификат: 1 — автоматически, 2 — существующий','Certificate: 1 automatic, 2 existing','1' if not old or old['automatic'] else '2')
     require(mode in ('1','2'),'INVALID_CERTIFICATE_MODE')
     cert=key=''

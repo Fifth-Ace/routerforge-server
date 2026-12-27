@@ -271,7 +271,7 @@ apt-get(){ :; }; updates
         self.send('0\n');self.wait_for('CLEAN_EXIT')
     def test_all_sections_restart_at_one_and_share_header(self):
         import re
-        expected=[4,9,3,7,3]
+        expected=[5,9,3,7,3]
         names=['Система и диагностика','Сеть и Firewall','Доступ и безопасность','Приложения и службы','RouterForge Server']
         self.assertIn(CLEAR,self.initial)
         initial=self.initial.rsplit(CLEAR,1)[-1]
