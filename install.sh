@@ -57,6 +57,7 @@ printf '%s\n' "$channel" > "$stage/channel"
 # Existing scanner binaries and language selection are user state, not release files.
 if [[ -d "$app/bin" && ! -L "$app/bin" ]]; then cp -a -- "$app/bin" "$stage/bin"; fi
 if [[ -f "$app/language" && ! -L "$app/language" ]]; then cp -p -- "$app/language" "$stage/language"; fi
+chmod 0755 "$stage"
 rm -rf -- "$previous"
 mv -- "$app" "$previous"
 if ! mv -- "$stage" "$app"; then

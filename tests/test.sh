@@ -135,6 +135,7 @@ printf 'P7_DEFAULT_EXIT: PASS\n'
 grep -q 'channel) shift' manager.sh
 grep -q 'mv -- "$app" "$previous"' install.sh
 grep -q 'previous release restored' install.sh
+grep -q 'chmod 0755 "$stage"' install.sh
 grep -q 'uninstall)' manager.sh
 printf 'MP11_CHANNEL_ATOMIC_UNINSTALL_STATIC: PASS\n'
 
