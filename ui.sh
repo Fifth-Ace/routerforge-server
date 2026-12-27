@@ -71,7 +71,7 @@ rfs_menu_entries(){
      if [[ ${RFS_MENU_FULL_STATE:-off} == on ]]; then printf '%s\n' '25|Отключить полный доступ'
      else printf '%s\n' '25|Включить полный доступ'; fi;;
  4) printf '%s\n' '26|Службы systemd' '27|Контейнеры Docker' '19|Reverse Proxy Manager|конфигурация Nginx' '11|Классический 3x-ui (MHSanaei)|установка панели' '12|LucX-UI (AlexeyLCP)|установка панели' '13|RKN Guard (Flecksis)|установка сервиса' '14|MTProxyL (Liafanx)|установка сервиса';;
- 7) printf '%s\n' '17|Язык / Language|русский или английский' '15|Проверить обновления RFS|запрос версии из GitHub' '10|Обновить RFS';;
+ 7) printf '%s\n' '17|Язык / Language|русский или английский' '15|Проверить обновления RFS|запрос версии из GitHub' '18|Канал обновлений|MAIN или DEV' '10|Обновить RFS';;
  esac
 }
 rfs_page_title(){
@@ -444,6 +444,7 @@ rfs_menu(){
       ;;
     15) rfs_update_refresh 1; rfs_update_display;;
     17) rfs_language_menu || info "STATE: FAIL / RC=$?";;
+    18) rfs_channel_menu || info "STATE: FAIL / RC=$?";;
     18) monitor_menu || info "STATE: FAIL / RC=$?";;
     19) proxy_menu || info "STATE: FAIL / RC=$?";;
     20) backup_menu || info "STATE: FAIL / RC=$?";;

@@ -15,8 +15,14 @@ done
 python3 -B -c 'import ast,sys; [ast.parse(open(p,encoding="utf-8").read()) for p in sys.argv[1:]]' "$source_dir/monitor.py" "$source_dir/proxy.py" "$source_dir/managed_proxy.py" "$source_dir/public_proxy.py" "$source_dir/proxy_rpc.py" "$source_dir/software_inventory.py" "$source_dir/backup.py" "$source_dir/migration.py" "$source_dir/swap_manager.py" "$source_dir/management.py" "$source_dir/https_api.py"
 app=/opt/routerforge-server
 install -d -m 0755 "$app" /usr/local/bin
-# Store complete files before touching any live path.
-stage=$(mktemp -d "$app/.stage.XXXXXXXX")
+# Store a complete release beside the active directory. The final rename is
+# atomic on the same filesystem, so a failed update cannot leave mixed files.
+lock_dir=/var/lock/routerforge-server
+install -d -m 0700 "$lock_dir"
+exec 9>"$lock_dir/install.lock"
+flock -n 9 || { echo 'FAIL: another install/update is running' >&2; exit 1; }
+stage=$(mktemp -d "/opt/.routerforge-server.stage.XXXXXXXX")
+previous="/opt/.routerforge-server.previous"
 trap 'rm -rf -- "$stage"' EXIT
 install -m 0755 "$source_dir/manager.sh" "$stage/manager.sh"
 install -m 0755 "$source_dir/bootstrap.sh" "$stage/bootstrap.sh"
@@ -48,10 +54,24 @@ esac
 case "$channel" in dev|main|local) ;; *) echo 'FAIL: invalid channel' >&2; exit 1 ;; esac
 printf '%s\n' "$revision" > "$stage/revision"
 printf '%s\n' "$channel" > "$stage/channel"
-# Existing scanner binaries, reports and user configuration remain unchanged.
-for name in manager.sh bootstrap.sh ui.sh locale.sh status.sh monitor.py https_api.py proxy.py managed_proxy.py public_proxy.py proxy_rpc.py software_inventory.py migration.py swap_manager.py firewall_ports.py routerforge-monitor.service monitor-control.sh backup.py management.py routerforge-management.socket routerforge-management@.service routerforge-management-stream.socket routerforge-management-stream@.service routerforge-management-native.socket routerforge-management-native@.service revision channel; do
-  mv -f -- "$stage/$name" "$app/$name"
-done
+# Existing scanner binaries and language selection are user state, not release files.
+if [[ -d "$app/bin" && ! -L "$app/bin" ]]; then cp -a -- "$app/bin" "$stage/bin"; fi
+if [[ -f "$app/language" && ! -L "$app/language" ]]; then cp -p -- "$app/language" "$stage/language"; fi
+rm -rf -- "$previous"
+mv -- "$app" "$previous"
+if ! mv -- "$stage" "$app"; then
+  mv -- "$previous" "$app"
+  echo 'FAIL: atomic release switch failed; previous release restored' >&2
+  exit 1
+fi
+stage=''
+if ! "$app/manager.sh" --version >/dev/null 2>&1; then
+  failed="/opt/.routerforge-server.failed.$$.${RANDOM}"
+  mv -- "$app" "$failed" || true
+  mv -- "$previous" "$app"
+  echo 'FAIL: new release health check failed; previous release restored' >&2
+  exit 1
+fi
 # Language selection on first install only; read from controlling TTY even with curl | bash.
 # Existing installations retain their selected language, including self-updates.
 if [[ ! -f "$app/language" ]]; then

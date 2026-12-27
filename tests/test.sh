@@ -130,6 +130,14 @@ main_output=$(printf '\n' | NO_COLOR=1 bash manager.sh menu)
 grep -q 'choice=${choice:-0}' ui.sh
 printf 'P7_DEFAULT_EXIT: PASS\n'
 
+# MP11.1/11.2: channel selection is explicit and updates switch a complete
+# release directory, never a sequence of live files.
+grep -q 'channel) shift' manager.sh
+grep -q 'mv -- "$app" "$previous"' install.sh
+grep -q 'previous release restored' install.sh
+grep -q 'uninstall)' manager.sh
+printf 'MP11_CHANNEL_ATOMIC_UNINSTALL_STATIC: PASS\n'
+
 # P8: progress countdown and log tail invariants (read-only mock).
 grep -q 'rfs_scan_render' manager.sh
 grep -q 'Успешных TLS-подключений' manager.sh

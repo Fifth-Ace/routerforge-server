@@ -52,10 +52,20 @@ management(){
 management_full_enable(){
  root || return 1
  local RFS_MONITOR_STATE RFS_MANAGEMENT_STATE RFS_FULL_STATE
+ local monitor_was_off=0
  rfs_api_states
- if [[ "$RFS_MONITOR_STATE" != on ]]; then monitor enable || return 1; fi
- if [[ "$RFS_MANAGEMENT_STATE" != on ]]; then management enable || return 1; fi
- management full-enable
+ if [[ "$RFS_MONITOR_STATE" != on ]]; then monitor enable || return 1; monitor_was_off=1; fi
+ if [[ "$RFS_MANAGEMENT_STATE" != on ]]; then
+  if ! management enable; then
+   (( monitor_was_off )) && monitor disable || true
+   return 1
+  fi
+ fi
+ if ! management full-enable; then
+  management disable || true
+  (( monitor_was_off )) && monitor disable || true
+  return 1
+ fi
 }
 rfs_full_access(){
  local RFS_MONITOR_STATE RFS_MANAGEMENT_STATE RFS_FULL_STATE
@@ -722,6 +732,43 @@ rfs_update_status_text(){
    printf '%s: %s  →  %s: %s  [%s]' "$(rfs_t 'Установлена')" "$installed" "$(rfs_t 'Доступна')" "$available" "$(rfs_t 'ОБНОВЛЕНИЕ')"
  fi
 }
+rfs_channel_status(){
+ local selected=${RFS_UPDATE_CHANNEL:-dev} remote='unknown'
+ [[ -r "$APP_DIR/channel" ]] && read -r selected < "$APP_DIR/channel"
+ rfs_update_probe || true
+ [[ "$RFS_UPDATE_REMOTE_SHA" =~ ^[a-f0-9]{40}$ ]] && remote=${RFS_UPDATE_REMOTE_SHA:0:12}
+ printf 'CHANNEL: %s\nINSTALLED: %s\nAVAILABLE: %s\n' "$selected" "$(rfs_update_version_label "$RFS_UPDATE_LOCAL_VERSION" "$RFS_UPDATE_LOCAL_SHA")" "$(rfs_update_version_label "$RFS_UPDATE_REMOTE_VERSION" "$RFS_UPDATE_REMOTE_SHA")"
+}
+rfs_channel_set(){
+ root || return 1
+ local target=${1:-}
+ [[ "$target" == dev || "$target" == main ]] || { die 'CHANNEL must be main or dev'; return 2; }
+ local tmp
+ tmp=$(mktemp "$APP_DIR/.channel.XXXXXX") || return 1
+ if printf '%s\n' "$target" > "$tmp" && chmod 0644 "$tmp" && mv -f -- "$tmp" "$APP_DIR/channel"; then
+  info "CHANNEL_SELECTED: $target"
+ else rm -f -- "$tmp"; die 'Cannot save update channel'; return 1; fi
+}
+rfs_channel_menu(){
+ local selected target
+ while :; do
+  selected=dev; [[ -r "$APP_DIR/channel" ]] && read -r selected < "$APP_DIR/channel"
+  rfs_submenu_start 'Канал обновлений'
+  rfs_submenu_option "1|Текущий канал: $selected|MAIN или DEV"
+  rfs_submenu_option '2|Выбрать MAIN'
+  rfs_submenu_option '3|Выбрать DEV'
+  rfs_submenu_option '4|Проверить и применить выбранный канал'
+  rfs_submenu_option '0|Назад'
+  rfs_submenu_read || return 0
+  case "${RFS_SUBMENU_CHOICE:-0}" in
+   1) rfs_submenu_action rfs_channel_status;;
+   2) rfs_submenu_action rfs_channel_set main;;
+   3) rfs_submenu_action rfs_channel_set dev;;
+   4) rfs_submenu_action self_update;;
+   0|'') return 0;; *) rfs_submenu_action info 'Неизвестный пункт';;
+  esac
+ done
+}
 rfs_check_update(){
  rfs_update_probe
  printf '%s\n' "$(rfs_update_status_text)"
@@ -741,7 +788,29 @@ self_update(){
  info "CHANNEL: $channel"
  info 'Program files and existing RFS-managed API settings are updated. SSH and UFW are untouched.'
  confirm "Обновить RouterForge Server из $channel?" || { info CANCELLED; return 0; }
- bash "$APP_DIR/bootstrap.sh" --update "--channel=$channel"
+ if ! bash "$APP_DIR/bootstrap.sh" --update "--channel=$channel"; then
+  die 'RFS_UPDATE_FAILED / previous release remains active'; return 1
+ fi
+}
+uninstall_rfs(){
+ root || return 1
+ confirm 'Удалить только RouterForge Server? Конфигурация и данные сохранятся.' || { info CANCELLED; return 0; }
+ local script
+ script=$(mktemp /tmp/rfs-uninstall.XXXXXXXX.sh) || return 1
+ cat > "$script" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+sleep 1
+systemctl disable --now routerforge-management.socket routerforge-management-stream.socket routerforge-management-native.socket routerforge-monitor.service 2>/dev/null || true
+rm -f /etc/systemd/system/routerforge-management.socket /etc/systemd/system/routerforge-management@.service /etc/systemd/system/routerforge-management-stream.socket /etc/systemd/system/routerforge-management-stream@.service /etc/systemd/system/routerforge-management-native.socket /etc/systemd/system/routerforge-management-native@.service /etc/systemd/system/routerforge-monitor.service /usr/local/bin/rfs /usr/local/bin/vps-manager
+systemctl daemon-reload 2>/dev/null || true
+rm -rf /opt/routerforge-server /opt/.routerforge-server.previous
+printf '%s\n' 'RFS_UNINSTALL: PASS / configuration and /var/lib/routerforge-server preserved'
+EOF
+ chmod 0700 "$script"
+ install -d -m 0750 /var/log/routerforge-server
+ nohup "$script" >/var/log/routerforge-server/uninstall.log 2>&1 &
+ info 'Удаление запланировано. Конфигурация и данные сохранены.'
 }
 reports(){
  while :; do
@@ -813,7 +882,7 @@ help_text(){
  if [[ "$RFS_LANG" == en ]]; then
   cat <<'TXT'
 RouterForge Server
-Usage: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Usage: rfs [menu|status [--json]|channel status|main|dev|self-update|uninstall|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|language|lang ru|lang en|filter CSV OUTPUT]
 SSH and firewall are never restarted/activated automatically by setup or update.
 SWAP: rfs swap status | size auto|GIB | enable [--size 4G] | disable | remove | swappiness VALUE | policy preserve|auto|manual GIB
 Ports: rfs ports listen | status | open|close PORT [--proto tcp|udp|both] [--from any|IP|CIDR]
@@ -821,7 +890,7 @@ TXT
  else
   cat <<'TXT'
 RouterForge Server
-Использование: rfs [menu|status [--json]|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|self-update|language|lang ru|lang en|filter CSV OUTPUT]
+Использование: rfs [menu|status [--json]|channel status|main|dev|self-update|uninstall|monitor status/enable/disable/token rotate|management status/enable/disable/rotate/full-enable/full-disable|https status/enable/disable/settings|backup --help|backup-install|apt-refresh|proxy inventory/preview/validate-preview/wizard/managed/rpc|update|check-update|ssh-prepare|ufw-status|ufw-ssh|ufw-icmp|scanner-install|scan|reports|language|lang ru|lang en|filter CSV OUTPUT]
 Подготовка порта не перезапускает SSH. RFS не включает UFW автоматически.
 SWAP: rfs swap status | size auto|ГИБ | enable [--size 4G] | disable | remove | swappiness ЗНАЧЕНИЕ | policy preserve|auto|manual ГИБ
 Порты: rfs ports listen | status | open|close ПОРТ [--proto tcp|udp|both] [--from any|IP|ПОДСЕТЬ]
@@ -841,8 +910,8 @@ ports(){
 }
 main(){
  case "${1:-menu}" in
- menu) menu;; status) shift; status "$@";; monitor) shift; monitor "$@";; management) shift; if [[ "$*" == full-enable ]]; then management_full_enable; else management "$@"; fi;; https) shift; https_api "$@";; proxy) shift; proxy "$@";; backup) shift; backup "$@";; backup-install) backup_install;; apt-refresh) apt_refresh;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
- swap) shift; swap "$@";; ports) shift; ports "$@";; scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
+ menu) menu;; status) shift; status "$@";; channel) shift; [[ "${1:-status}" == status ]] && rfs_channel_status || rfs_channel_set "${1:-}";; monitor) shift; monitor "$@";; management) shift; if [[ "$*" == full-enable ]]; then management_full_enable; else management "$@"; fi;; https) shift; https_api "$@";; proxy) shift; proxy "$@";; backup) shift; backup "$@";; backup-install) backup_install;; apt-refresh) apt_refresh;; update) updates;; ssh-prepare) ssh_prepare;; ufw-status) ufw_status;; ufw-ssh) ufw_ssh;; ufw-icmp) ufw_icmp;;
+ swap) shift; swap "$@";; ports) shift; ports "$@";; scanner-install) scanner_install;; scan) scanner_run;; reports) reports;; self-update) self_update;; uninstall) uninstall_rfs;; filter) [[ $# == 3 ]] || { help_text; return 2; }; scanner_filter "$2" "$3";;
  check-update) rfs_check_update;; language) rfs_language_menu;; lang) [[ "${2:-}" == ru || "${2:-}" == en ]] || return 2; [[ "$EUID" == 0 ]] || return 1; local tmp; tmp=$(mktemp "$APP_DIR/.language.XXXXXX"); printf "%s\n" "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$APP_DIR/language";; version|--version) echo "$VERSION";; help|--help|-h) help_text;; *) help_text; return 2;;
  esac
 }
