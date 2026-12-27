@@ -261,6 +261,12 @@ RFS_EN['Включить управление резервными копиям�
 RFS_EN['Reverse Proxy Manager']='Reverse Proxy Manager'
 RFS_EN['1 — включить / 2 — выключить / 3 — сменить токен / 0 — назад']='1 — enable / 2 — disable / 3 — rotate token / 0 — back'
 
+RFS_EN['Сеть и Firewall']='Network and firewall'
+RFS_EN['Доступ и безопасность']='Access and security'
+RFS_EN['Приложения и службы']='Applications and services'
+RFS_EN['Службы systemd']='Systemd services'
+RFS_EN['Контейнеры Docker']='Docker containers'
+RFS_EN['Интерфейсы и маршруты']='Interfaces and routes'
 RFS_EN['Система и диагностика']='System and diagnostics'
 RFS_EN['Управление сервером']='Server management'
 RFS_EN['SSH и защита']='SSH and security'

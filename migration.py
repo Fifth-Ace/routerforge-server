@@ -4250,7 +4250,8 @@ def api_status():
         view['totalSeconds']=int(max(0,state.get('jobEnded',now)-state['jobStarted']))
         view['downtimeSeconds']=int(state.get('outageSeconds',0)+max(0,now-state.get('outageStart',now)))
     for row,step in zip(rows,view.get('steps',[])):
-        row['previous']=step.get('run')!=task.get('run') and step.get('status') in ('failed','paused')
+        if task.get('run') and step.get('run') and step['run']!=task['run'] and step.get('status') in ('failed','paused'):
+            row['previous']=True
     view.pop('steps',None)
     view.pop('run',None)
     run=task.get('run')

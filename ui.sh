@@ -64,15 +64,14 @@ rfs_geometry(){
 # Action IDs are internal only; selecting a number resolves against this catalog.
 rfs_menu_entries(){
  case "$1" in
- '') printf '%s\n' '1|Система и диагностика|VPS, Ubuntu, APT, мониторинг' '2|Управление сервером|бэкапы, Reverse Proxy' '3|SSH и защита|SSH, UFW, ICMP' '4|Установка сервисов|приложения и панели' '5|Сканирование и отчёты|TLS, GeoIP, отчёты' '7|Настройки|язык, проверка версии' 'update|Обновить RFS|установка новой сборки' '22|Миграция сервера|SSH + rsync' '24|Управление портами' '23|Управление SWAP'
+ '') printf '%s\n' '1|Система и диагностика|VPS, Ubuntu, APT, SWAP' '2|Сеть и Firewall' '3|Доступ и безопасность' '4|Приложения и службы' '22|Миграция сервера' '20|Резервное копирование' '7|RouterForge Server';;
+ 1) printf '%s\n' '1|Состояние VPS|ресурсы и сеть' '2|Обновить Ubuntu|системные пакеты' '21|Обновить кэш APT|списки пакетов' '23|Управление SWAP';;
+ 2) printf '%s\n' '28|Интерфейсы и маршруты' '24|Управление портами' '4|Статус UFW|правила файрвола' '5|Разрешить действующие SSH-порты|правила UFW' '6|ICMP DROP (опасно — отдельно подтверждается)|фильтрация ICMP' '7|Установить RealiTLScanner|TLS-сканер' '8|Сканировать соседнюю сеть /24 (IP + время)|проверка TLS' '9|Посмотреть отчёты|результаты сканирования' '16|Установить / обновить базу GeoIP Country.mmdb|база стран';;
+ 3) printf '%s\n' '18|API RouterForge|мониторинг и управление' '3|Подготовить SSH: указать порт вручную (без рестарта)|настройка порта'
      if [[ ${RFS_MENU_FULL_STATE:-off} == on ]]; then printf '%s\n' '25|Отключить полный доступ'
      else printf '%s\n' '25|Включить полный доступ'; fi;;
- 1) printf '%s\n' '1|Состояние VPS|ресурсы и сеть' '2|Обновить Ubuntu|системные пакеты' '21|Обновить кэш APT|списки пакетов' '18|API RouterForge|мониторинг и управление' '23|Управление SWAP';;
- 2) printf '%s\n' '20|Резервное копирование|RFF, NAS, снимки' '19|Reverse Proxy Manager|конфигурация Nginx';;
- 3) printf '%s\n' '3|Подготовить SSH: указать порт вручную (без рестарта)|настройка порта' '4|Статус UFW|правила файрвола' '5|Разрешить действующие SSH-порты|правила UFW' '6|ICMP DROP (опасно — отдельно подтверждается)|фильтрация ICMP';;
- 4) printf '%s\n' '11|Классический 3x-ui (MHSanaei)|установка панели' '12|LucX-UI (AlexeyLCP)|установка панели' '13|RKN Guard (Flecksis)|установка сервиса' '14|MTProxyL (Liafanx)|установка сервиса';;
- 5) printf '%s\n' '7|Установить RealiTLScanner|TLS-сканер' '8|Сканировать соседнюю сеть /24 (IP + время)|проверка TLS' '9|Посмотреть отчёты|результаты сканирования' '16|Установить / обновить базу GeoIP Country.mmdb|база стран';;
- 7) printf '%s\n' '17|Язык / Language|русский или английский' '15|Проверить обновления RFS|запрос версии из GitHub';;
+ 4) printf '%s\n' '26|Службы systemd' '27|Контейнеры Docker' '19|Reverse Proxy Manager|конфигурация Nginx' '11|Классический 3x-ui (MHSanaei)|установка панели' '12|LucX-UI (AlexeyLCP)|установка панели' '13|RKN Guard (Flecksis)|установка сервиса' '14|MTProxyL (Liafanx)|установка сервиса';;
+ 7) printf '%s\n' '17|Язык / Language|русский или английский' '15|Проверить обновления RFS|запрос версии из GitHub' '10|Обновить RFS';;
  esac
 }
 rfs_page_title(){
@@ -372,6 +371,11 @@ rfs_migration_dialog(){
   python3 -B "$APP_DIR/migration.py" "$RFS_LANG" --action "$1"
 }
 
+rfs_network_overview(){
+ ip -br address
+ ip route show table all
+ ip -6 route show table all
+}
 rfs_menu(){
  # Read-only check on entry and every five minutes while waiting for input.
  # No background worker, no automatic installation or service changes.
@@ -384,7 +388,7 @@ rfs_menu(){
   rfs_update_refresh 1 || true
   while :; do
    rfs_update_refresh || true
-   if [[ -z "$RFS_MENU_PAGE" ]]; then
+   if [[ "$RFS_MENU_PAGE" == 3 ]]; then
      if management status 2>/dev/null | grep -Fxq 'FULL ACCESS: enabled'; then RFS_MENU_FULL_STATE=on
      else RFS_MENU_FULL_STATE=off; fi
    fi
@@ -408,8 +412,7 @@ rfs_menu(){
    fi
    choice=${choices[choice-1]%%|*}
    if [[ -z "$RFS_MENU_PAGE" ]]; then
-     if [[ "$choice" == update ]]; then choice=10
-     elif [[ "$choice" == 22 || "$choice" == 23 || "$choice" == 24 || "$choice" == 25 ]]; then :
+     if [[ "$choice" == 22 || "$choice" == 20 ]]; then :
      else RFS_MENU_PAGE=$choice; continue; fi
    fi
    if [[ "${RFS_TUI_ACTIVE:-0}" == 1 ]]; then rfs_geometry; fi
@@ -442,6 +445,9 @@ rfs_menu(){
     23) rfs_swap_menu || info "STATE: FAIL / RC=$?";;
     24) rfs_ports_menu || info "STATE: FAIL / RC=$?";;
     25) rfs_action rfs_full_access;;
+    26) rfs_action systemctl list-units --type=service --all --no-pager;;
+    27) rfs_action docker ps -a;;
+    28) rfs_action rfs_network_overview;;
     21) rfs_action apt_refresh;;
     11) rfs_action rfs_install_third_party 3x-ui;;
     12) rfs_action rfs_install_third_party lucx-ui;;

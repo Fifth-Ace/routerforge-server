@@ -134,7 +134,7 @@ class TUI(unittest.TestCase):
         self.assertIn(color+f' [{number}] {label} — {state}'.encode()+b'\x1b[0m',data)
     def test_operational_migration_submenu(self):
         import re
-        self.send('8\n')
+        self.send('5\n')
         data=self.submenu()
         self.assertIn(b'\x1b[36m'+'Миграция сервера'.encode()+b'\x1b[0m',data)
         rows=[line for line in data.splitlines() if line.startswith(b'\x1b[32m [')]
@@ -147,7 +147,7 @@ class TUI(unittest.TestCase):
         self.send('\n');self.frame(ROOT_PROMPT)
         self.resize(20,40)
         self.wait_for('RFS> ')
-        self.send('8\n')
+        self.send('5\n')
         data=self.submenu()
         narrow=[line for line in data.splitlines() if line.startswith(b'\x1b[32m [')]
         self.assertEqual(len(narrow),6)
@@ -157,7 +157,7 @@ class TUI(unittest.TestCase):
 
     def test_operational_swap_submenu(self):
         self.send('1\n');self.frame()
-        self.send('5\n');data=self.submenu()
+        self.send('4\n');data=self.submenu()
         self.assertIn('Управление SWAP'.encode(),data)
         self.action(1,'MOCK_SWAP status --human ru')
         self.send('2\n')
@@ -170,7 +170,7 @@ class TUI(unittest.TestCase):
         self.send('0\n');self.wait_for('CLEAN_EXIT')
 
     def test_operational_api_toggles_and_token_pause(self):
-        self.send('1\n');self.frame();self.send('4\n');data=self.submenu()
+        self.send('3\n');self.frame();self.send('1\n');data=self.submenu()
         for number,label in [(1,'Мониторинг'),(3,'Управление через API'),(5,'Полный доступ'),(6,'Внешний HTTPS API')]:self.assert_toggle(data,number,label,False)
         self.assertNotIn(b'\nactive\r\n',data)
         data=self.action(1,'MOCK_MONITOR enable');self.assert_toggle(data,1,'Мониторинг',True)
@@ -185,19 +185,19 @@ class TUI(unittest.TestCase):
         data=self.action(5,'MOCK_FULL_DISABLE');self.assert_toggle(data,5,'Полный доступ',False)
         data=self.action(3,'MOCK_MANAGEMENT_DISABLE');self.assert_toggle(data,3,'Управление через API',False)
         data=self.action(1,'MOCK_MONITOR disable');self.assert_toggle(data,1,'Мониторинг',False)
-        self.send('0\n');data=self.frame();self.assertIn('Система и диагностика'.encode(),data)
+        self.send('0\n');data=self.frame();self.assertIn('Доступ и безопасность'.encode(),data)
         self.send('0\n');self.frame(ROOT_PROMPT);self.send('0\n');self.wait_for('CLEAN_EXIT')
     def test_operational_backup_proxy_reports_and_language(self):
-        self.send('2\n');self.frame();self.send('1\n');self.submenu()
+        self.send('6\n');self.submenu()
         data=self.action(2,'MOCK_BACKUP status');self.assertIn('Резервное копирование'.encode(),data)
         data=self.action(3,'MOCK_BACKUP profiles');self.assertIn('Хранилища'.encode(),data)
-        self.send('0\n');self.frame();self.send('2\n');self.submenu()
+        self.send('0\n');self.frame(ROOT_PROMPT);self.send('4\n');self.frame();self.send('3\n');self.submenu()
         data=self.action(1,'MOCK_PROXY inventory');self.assertIn('Reverse Proxy Manager'.encode(),data)
         self.send('0\n');self.frame();self.send('0\n');self.frame(ROOT_PROMPT)
-        self.send('5\n');self.frame();self.send('3\n');self.submenu()
+        self.send('2\n');self.frame();self.send('8\n');self.submenu()
         data=self.action(1,'MOCK_REPORT_CONTENT');self.assertIn(b'sample',data)
         self.send('0\n');self.frame();self.send('0\n');self.frame(ROOT_PROMPT)
-        self.send('6\n');self.frame();self.send('1\n');self.submenu()
+        self.send('7\n');self.frame();self.send('1\n');self.submenu()
         self.send('1\n');data=self.submenu();self.assertIn(b'\x1b[32m [1] '+ 'Русский'.encode(),data)
         self.send('0\n');self.frame();self.send('0\n');self.frame(ROOT_PROMPT);self.send('0\n');self.wait_for('CLEAN_EXIT')
     def test_apt_failure_never_reports_pass(self):
@@ -230,23 +230,25 @@ apt-get(){ :; }; updates
         self.send('0\n');self.wait_for('CLEAN_EXIT')
 
     def test_operational_one_confirmation_full_access(self):
-        self.assertIn('Включить полный доступ'.encode(),self.initial)
-        self.send('11\n');self.wait_for('[Y/n]: ');self.send('y\n')
+        self.send('3\n');data=self.frame()
+        self.assertIn('Включить полный доступ'.encode(),data)
+        self.send('3\n');self.wait_for('[Y/n]: ');self.send('y\n')
         data=self.wait_for('MOCK_FULL_ENABLE')
         self.assertIn(b'MOCK_MONITOR enable',data)
         self.assertIn(b'MOCK_MANAGEMENT_ENABLE',data)
         self.assertNotIn(b'[Y/n]',data)
-        self.send('\n');self.frame(ROOT_PROMPT)
-        self.send('11\n');self.wait_for('MOCK_FULL_DISABLE')
-        self.send('\n');self.frame(ROOT_PROMPT)
-        self.send('0\n');self.wait_for('CLEAN_EXIT')
+        self.send('\n');self.frame()
+        self.send('3\n');self.wait_for('MOCK_FULL_DISABLE')
+        self.send('\n');self.frame()
+        self.send('0\n');self.frame(ROOT_PROMPT);self.send('0\n');self.wait_for('CLEAN_EXIT')
     def test_resize_preserves_choice_and_exit(self):
-        self.send('7');time.sleep(.12);self.resize(18,60)
-        self.wait_for(ROOT_PROMPT+'7')
-        self.send('\n');self.wait_for('MOCK_UPDATE');self.frame(ROOT_PROMPT)
+        self.send('7\n');self.frame();self.send('3');time.sleep(.12);self.resize(18,60)
+        self.wait_for(BACK_PROMPT+'3')
+        self.send('\n');self.wait_for('MOCK_UPDATE');self.frame();self.send('0\n');self.frame(ROOT_PROMPT)
         self.resize(12,40);self.frame('RFS> ')
-        self.send('2\n');data=self.frame('RFS> ');self.assertIn('[1] Резервное копирование'.encode(),data)
-        self.send('1\n');self.wait_for('MOCK_BACKUP');self.frame('RFS> ')
+        self.send('2\n');data=self.frame('RFS> ');self.assertIn('[1] Интерфейсы и маршруты'.encode(),data)
+        self.send('0\n');self.frame('RFS> ');self.send('6\n');self.wait_for('MOCK_BACKUP');self.frame('RFS> ')
+        self.send('2\n');self.frame('RFS> ')
         self.send('0\n');self.frame('RFS> ')
         self.send('\n');data=self.wait_for('CLEAN_EXIT');self.assertIn(b'\x1b[?1049l',data)
     def test_idle_repaint_and_no_redraw_during_action(self):
@@ -262,15 +264,15 @@ apt-get(){ :; }; updates
         for number in range(1,8):self.assertIn(f'[{number}]'.encode(),data)
         self.assertNotIn(b'[S]',data);self.assertNotIn(b'[31]',data)
         self.send('b\n');self.frame(ROOT_PROMPT)
-        self.send('2\n');data=self.frame();self.assertIn('[1] Резервное копирование'.encode(),data)
-        self.resize(40,132);data=self.frame();self.assertIn('[2] Reverse Proxy Manager'.encode(),data)
-        self.send('2\n');self.wait_for('MOCK_PROXY');self.frame()
+        self.send('2\n');data=self.frame();self.assertIn('[1] Интерфейсы и маршруты'.encode(),data)
+        self.resize(40,132);data=self.frame();self.assertIn('[2] Управление портами'.encode(),data)
+        self.send('0\n');self.frame(ROOT_PROMPT);self.send('4\n');self.frame();self.send('3\n');self.wait_for('MOCK_PROXY');self.frame()
         self.send('0\n');self.frame(ROOT_PROMPT)
         self.send('0\n');self.wait_for('CLEAN_EXIT')
     def test_all_sections_restart_at_one_and_share_header(self):
         import re
-        expected=[5,2,4,4,4,2]
-        names=['Система и диагностика','Управление сервером','SSH и защита','Установка сервисов','Сканирование и отчёты','Настройки']
+        expected=[4,9,3,7,3]
+        names=['Система и диагностика','Сеть и Firewall','Доступ и безопасность','Приложения и службы','RouterForge Server']
         self.assertIn(CLEAR,self.initial)
         initial=self.initial.rsplit(CLEAR,1)[-1]
         header=initial.split('Главное меню'.encode(),1)[0]
@@ -278,13 +280,13 @@ apt-get(){ :; }; updates
         self.assertIn('████'.encode(),header)
         self.assertNotIn(b'\x1b[1;96m',header,'NO_COLOR must be honored')
         for page,count in enumerate(expected,1):
-            self.send(f'{page}\n');data=self.frame()
+            self.send(f'{7 if page==5 else page}\n');data=self.frame()
             self.assertTrue(data.startswith(header),'header changed between pages')
             body=data[len(header):]
             self.assertTrue(body.startswith(names[page-1].encode()))
             self.assertEqual([int(x) for x in re.findall(rb'\[([0-9]+)\] ',body)],list(range(1,count+1))+[0])
             self.send('\n');root=self.frame(ROOT_PROMPT);self.assertTrue(root.startswith(header))
-        self.send('7\n');self.wait_for('MOCK_UPDATE');self.frame(ROOT_PROMPT)
+        self.send('7\n');self.frame();self.send('3\n');self.wait_for('MOCK_UPDATE');self.frame();self.send('0\n');self.frame(ROOT_PROMPT)
         self.send('\n');self.wait_for('CLEAN_EXIT')
     def test_full_frame_overwrites_old_glyphs_after_resize(self):
         # Seed old logo glyphs. Overwrite alone would leave them to the right.
@@ -305,7 +307,7 @@ apt-get(){ :; }; updates
                         screen[row][col]=c;col+=1
         self.assertFalse(any('█' in line for line in screen),'old logo pixels remain')
         self.assertIn('RouterForge Server',''.join(screen[0]))
-        self.assertIn('SSH и защита','\n'.join(''.join(line) for line in screen))
+        self.assertIn('Доступ и безопасность','\n'.join(''.join(line) for line in screen))
         self.send('\n');self.frame(ROOT_PROMPT)
         self.send('\n');self.wait_for('CLEAN_EXIT')
 
@@ -316,14 +318,11 @@ apt-get(){ :; }; updates
             self.assertIn('1234567890ab',data)
             self.assertTrue('ОБНОВЛЕНИЕ' in data or 'Обновление' in data or 'Доступно обновление' in data)
             numbered=[line for line in data.splitlines() if re.search(r'\[[0-9]+\] ',line)]
-            self.assertEqual(len(numbered),12)
-            self.assertEqual([int(re.search(r'\[([0-9]+)\] ',line)[1]) for line in numbered],list(range(1,12))+[0])
-            self.assertIn('Миграция сервера',numbered[7])
-            self.assertIn('Управление портами',numbered[8])
-            self.assertIn('Управление SWAP',numbered[9])
-            self.assertIn('Включить полный доступ',numbered[10])
+            self.assertEqual([int(re.search(r'\[([0-9]+)\] ',line)[1]) for line in numbered],list(range(1,8))+[0])
+            self.assertIn('Миграция сервера',numbered[4])
+            self.assertIn('Резервное копирование',numbered[5])
             self.assertTrue(all(len(line.rstrip('\r'))<=cols for line in numbered))
-            if cols>=80:self.assertIn('(VPS, Ubuntu, APT, мониторинг)',data)
+            if cols>=80:self.assertIn('(VPS, Ubuntu, APT, SWAP)',data)
         self.send('\n');self.wait_for('CLEAN_EXIT')
     def test_status_variants_and_hint_color(self):
         import subprocess
