@@ -1455,6 +1455,10 @@ def inspect_host(cmd,platform=None):
                          '--plain','--no-legend','--no-pager')
     data['route'] = cmd('sh','-c','ip -4 route get 1.1.1.1 || true')
     data['ufw'] = cmd('sh','-c','if command -v ufw >/dev/null; then LC_ALL=C ufw status verbose; fi')
+    data['holds'] = cmd('apt-mark','showhold')
+    data['listeners'] = cmd('ss','-Hlnptu')
+    data['storage'] = cmd('df','-PT')
+    data['memory'] = cmd('cat','/proc/meminfo')
     data['dkms'] = cmd('sh','-c','if command -v dkms >/dev/null; then dkms status; fi')
     data['docker'] = cmd('sh','-c','if systemctl is-active --quiet docker; then docker ps -q --no-trunc; fi').split()
     if 'docker.service' in app_units(data['active']):
@@ -2056,10 +2060,13 @@ def stop_destination(s,src):
     return loaded
 
 
-def unit_status(cmd,unit):
+def unit_status(cmd,unit,allow_condition_skip=False):
     import backup
     props = cmd('systemctl','show','-p',backup.SYSTEMD_START_PROPERTIES+',NRestarts',unit)
     data = backup.systemd_properties(props)
+    if allow_condition_skip and data.get('ActiveState')=='inactive' and data.get('ConditionResult')=='no':
+        print('INFO',unit,'skipped by systemd condition',flush=True)
+        return None
     require(data.get('ConditionResult')!='no',unit+' skipped by systemd condition')
     require(backup.systemd_unit_ready(unit,data),unit+' '+data.get('ActiveState','unavailable'))
     return data.get('NRestarts','0')
@@ -2137,7 +2144,7 @@ def restore_source(s,src,remote,start=True):
         for unit in units:
             if unit in failures:
                 continue
-            status = attempt(unit,lambda:unit_status(remote,unit))
+            status = attempt(unit,lambda:unit_status(remote,unit,allow_condition_skip=unit not in infrastructure))
             if status and unit.endswith('.service'):
                 if delay==10 and previous.get(unit)!=status:
                     failures[unit] = 'restart count still increasing'
@@ -2505,6 +2512,17 @@ def native_package(name):
     return name.removesuffix(':amd64')
 
 
+def time_provider_replacement(old,installing):
+    provided=call('dpkg-query','-W','-f=$'+'{Provides}',old)
+    if 'time-daemon' not in provided.replace(',',' ').split():return None
+    for name in sorted(installing):
+        data=call('apt-cache','show','--no-all-versions',name)
+        fields=dict(line.split(': ',1) for line in data.splitlines() if ': ' in line and not line.startswith(' '))
+        if all('time-daemon' in fields.get(k,'').replace(',',' ').split() for k in ('Provides','Conflicts')):
+            return name
+    return None
+
+
 def replacement_flags(preview,owned):
     import backup
     flags=backup.APT_RECOVERY_FLAGS
@@ -2515,7 +2533,9 @@ def replacement_flags(preview,owned):
     for old in removed:
         replacement=backup.APT_TOOL_REPLACEMENTS.get(old) or {'dnsutils':'bind9-dnsutils','libgl1-mesa-glx':'libgl1'}.get(old)
         if old.startswith('lib') and old+'t64' in installing:replacement=old+'t64'
-        require(replacement in installing and old not in owned and not backup.protected_package(old),
+        if not replacement and (old=='systemd-timesyncd' or not backup.protected_package(old)):
+            replacement=time_provider_replacement(old,installing)
+        require(replacement in installing and old not in owned and (old=='systemd-timesyncd' or not backup.protected_package(old)),
                 'Unexpected package removal: '+old)
         priority=call('dpkg-query','-W',r'-f=${db:Status-Abbrev}${Essential} ${Protected} ${Priority}',old)
         require(priority.startswith('ii ') and not set(priority.split()) & {'yes','required','important'},'Protected package: '+old)
@@ -2564,12 +2584,25 @@ def simulate_packages(run,names,critical,owned=(),installed=()):
     return selected,skipped,preview(selected)
 
 
+def working_dkms(src):
+    kernel=src.get('kernel','').strip()
+    selected={}
+    for line in src.get('dkms','').splitlines():
+        match=re.match(r'^([\w.-]+)(?:/|,\s*)([\w.+~-]+),\s*([^,]+),\s*[^:]+:\s*installed\b',line)
+        if not match:continue
+        name,version,release=match.groups()
+        if release.strip()!=kernel:continue
+        require(name not in ('.','..') and selected.setdefault(name,version)==version,'Ambiguous DKMS module '+name)
+    return selected
+
+
 def install_packages(job,src,dst,report=None,activate=None):
     import backup
     preflight=report is not None
     if not preflight:report=api_read(job/'presentation.json').get('apt',dict(warnings=[]))
     versions=packages(src['packages'])
-    dkms=bool(src['dkms'] or any(x.endswith('-dkms') for x in versions))
+    modules=working_dkms(src)
+    dkms=bool(modules or any(x.endswith('-dkms') for x in versions))
     release=os.uname().release
     def run(argv,**kwargs):
         kwargs['capture']=True
@@ -2583,7 +2616,7 @@ def install_packages(job,src,dst,report=None,activate=None):
     if (runtimes or 'python3.12' in versions or 'python3.12-minimal' in versions) and not Path('/usr/bin/python3.12').exists():
         names.append('python3.12')
     if dkms:
-        names.append('dkms')
+        names.extend(['dkms','build-essential'])
         if not Path('/lib/modules',release,'build/Makefile').exists():names.append('linux-headers-'+release)
     notes=list(report.get('warnings',[]))
     for attempt in range(2):
@@ -2677,15 +2710,16 @@ def install_packages(job,src,dst,report=None,activate=None):
                         if not backup.protected_package(n) and installed.get(n)!=v})
     if dkms:
         require(Path('/lib/modules',release,'build/Makefile').is_file(),'Kernel headers unavailable')
-        for mod,version in re.findall(r'(?m)^([\w.-]+)/([\w.+~-]+)',src['dkms']):
-            if Path('/usr/src',mod+'-'+version,'dkms.conf').exists() and not Path('/var/lib/dkms',mod,version).exists():
-                run(['dkms','add','-m',mod,'-v',version],timeout=120)
-        try:run(['dkms','autoinstall','-k',release],timeout=1800)
-        except backup.Failure:backup.component_check(False,'DKMS',release)
-        if src.get('portable'):
-            status=call('dkms','status','-k',release)
-            for mod in re.findall(r'(?m)^([\w.-]+)[/,]',src['dkms']):
-                backup.component_check(re.search(r'(?m)^'+re.escape(mod)+r'[/,].*: installed',status),'DKMS',mod)
+        for mod,version in modules.items():
+            view_update(job,operation='dkms',operationDetail=mod+' '+version+' / '+release)
+            args=['-m',mod,'-v',version]
+            if not Path('/var/lib/dkms',mod,version).exists():
+                require(Path('/usr/src',mod+'-'+version,'dkms.conf').is_file(),'Missing DKMS sources: '+mod)
+                run(['dkms','add',*args],timeout=120)
+            run(['dkms','install',*args,'-k',release],timeout=1800)
+            status=call('dkms','status',*args,'-k',release)
+            require(working_dkms(dict(kernel=release,dkms=status)).get(mod)==version,'DKMS unavailable: '+mod)
+        view_update(job,operation='',operationDetail='')
         if 'amneziawg' in src['dkms'].lower() or 'amneziawg-dkms' in versions:
             backup.prepare_awg(backup.awg_action(),run)
 
@@ -3502,6 +3536,10 @@ def clone_plan(stage,target,job,changed=None):
                     if entry in dirs and rel not in parents:dirs.remove(entry)
                     if rel not in changed:continue
                 require(dest.parent.resolve()==dest.parent,'Unsafe target parent: '+name)
+                if dest.is_symlink() and not path.is_symlink() and path.is_dir() and name.startswith('/usr/share/doc/'):
+                    # Preserve target package documentation aliases without traversing them.
+                    if entry in dirs:dirs.remove(entry)
+                    continue
                 if dest.is_symlink() and path.is_symlink() and os.readlink(dest)==os.readlink(path):continue
                 require(not exists(dest) or dest.is_symlink() or path.is_symlink() or
                         path.is_dir()==dest.is_dir(),'Target type conflict: '+name)
@@ -3735,7 +3773,7 @@ def clone_packages(stage,target,job):
     dst=target/'var/lib/dpkg'
     out=job/'clone-dpkg'
     require(out.resolve()==out and src.resolve()==src and dst.resolve()==dst,'Unsafe dpkg directory')
-    keep={p for p in local if p not in source or BOOT_PACKAGE.match(p) or HOST_PACKAGE.match(p)}
+    keep={p for p in local if p not in source or BOOT_PACKAGE.match(p) or HOST_PACKAGE.match(p) or re.match(r'^(apt(?:-|$)|libapt)',p)}
     drop={p for p in source if BOOT_PACKAGE.match(p) and p not in local}
     expected={p:v for p,v in source.items() if p not in drop}
     expected.update({p:local[p] for p in keep})
@@ -4207,6 +4245,12 @@ def api_status():
     if task.get('op')=='check' and phase in (None,'cancelled'):log=[task['error']] if task.get('error') else []
     outcome,actions=view_result(state,task,view,active,reboot)
     rows=view_timing(view,active)
+    now=time.time()
+    if state.get('jobStarted'):
+        view['totalSeconds']=int(max(0,state.get('jobEnded',now)-state['jobStarted']))
+        view['downtimeSeconds']=int(state.get('outageSeconds',0)+max(0,now-state.get('outageStart',now)))
+    for row,step in zip(rows,view.get('steps',[])):
+        row['previous']=step.get('run')!=task.get('run') and step.get('status') in ('failed','paused')
     view.pop('steps',None)
     view.pop('run',None)
     run=task.get('run')
@@ -5005,6 +5049,16 @@ def main(lang,automatic=None,choice=None,api=None):
             raise ValueError('Legacy operation state requires the matching migration version')
 
         def phase(value):
+            now=time.time()
+            s.setdefault('jobStarted',now)
+            if s.get('fenced') and value=='final':
+                s.setdefault('outageStart',now)
+            if 'outageStart' in s and (not s.get('fenced') or value=='done'):
+                s['outageSeconds']=s.get('outageSeconds',0)+max(0,now-s.pop('outageStart'))
+            if value in ('done','cancelled','returned'):
+                s['jobEnded']=now
+            else:
+                s.pop('jobEnded',None)
             if value!=s.get('phase'):
                 s['resume_count']=0
             if api:
@@ -5301,6 +5355,11 @@ def main(lang,automatic=None,choice=None,api=None):
                 clone_validate(stage)
                 backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
                 if s['phase']=='retry' and not s['activationRetry']:sync(ssh,peer,stage,['/'],False,repair='refresh')
+                if not s['activationRetry']:
+                    # Check the private candidate database while the source still serves traffic.
+                    # Recompute after the delta because package versions may change.
+                    clone_accounts(stage,Path('/'))
+                    clone_packages(stage,Path('/'),job)
             else:
                 s['paths'] = refresh_manifest(src,dst,remote,job,repair,backup.atomic_json)
                 if s['phase']=='retry' and s['paths']:

@@ -16,6 +16,21 @@ import migration as m
 
 
 class MigrationPresentation(unittest.TestCase):
+    def test_provider_replacement(self):
+        def command(*args):
+            if args[0]=='apt-cache':return 'Provides: time-daemon\nConflicts: time-daemon\n'
+            if 'Provides' in args[2]:return 'time-daemon'
+            return 'ii  optional'
+        with patch.object(m,'call',command):
+            flags=m.replacement_flags('Remv systemd-timesyncd\nInst chrony',set())
+            self.assertNotIn('--no-remove',flags)
+            with self.assertRaises(ValueError):
+                m.replacement_flags('Remv openssh-server\nInst chrony',set())
+
+    def test_working_dkms(self):
+        src=dict(kernel='6.8',dkms='vpn/1, 6.7, x86_64: installed\nvpn/2, 6.8, x86_64: installed\nother/1, 6.8, x86_64: built')
+        self.assertEqual(m.working_dkms(src),{'vpn':'2'})
+
     def test_stream_records_and_silent_cancel(self):
         import backup
         from concurrent.futures import ThreadPoolExecutor
@@ -981,8 +996,9 @@ class Planner(unittest.TestCase):
             return ''
         src=dict(docker=['b'*64],runtime={'firewall':{'families':{}}})
         with patch.object(m.time,'sleep'),patch.object(m,'runtime_errors',return_value=['VPN awg6']) as runtime:
-            with self.assertRaisesRegex(ValueError,'VPN awg6.*broken.service.*demo.service skipped') as error:
+            with self.assertRaisesRegex(ValueError,'VPN awg6.*broken.service') as error:
                 m.restore_source(state,src,remote)
+            self.assertNotIn('demo.service',str(error.exception))
             self.assertNotIn('mtproxyl',str(error.exception))
             self.assertIs(runtime.call_args.args[-1],remote)
         order=[a[-1] for a in events if a[:2]==('systemctl','start') or a[0]=='sh' or a[:2]==('docker','start')]

@@ -21,6 +21,13 @@ import https_api as h
 class Config(unittest.TestCase):
     def settings(self):
         return h.certificate_settings('api.example.net',2233,False,'/etc/test/fullchain.pem','/etc/test/privkey.pem')
+    def test_foreign_listener_before_setup(self):
+        with patch.object(h,'run') as command,patch.object(h,'ensure_dependencies') as install:
+            command.return_value.stdout='LISTEN 0 128 *:80 *:* users:(("caddy",pid=20,fd=3))'
+            with self.assertRaisesRegex(ValueError,'80 occupied: caddy'):
+                h.configure(dict(enabled=True,automatic=True,port=2233),obtain=True)
+            install.assert_not_called()
+
     def test_validation(self):
         for host in ('bad;host.example','127.0.0.1','10.0.0.1','example.com\nserver','*.example.com'):
             with self.assertRaises(ValueError):h.host_value(host)

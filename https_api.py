@@ -417,7 +417,20 @@ def migrate_acme_webroot(s):
     print('ACME WEBROOT MIGRATION: PASS',flush=True)
 
 
+def check_listeners(settings,obtain):
+    ports={settings['port']}
+    if settings['automatic'] and obtain:ports.add(80)
+    for port in sorted(ports):
+        listeners=run('ss','-Hlnpt','sport = :'+str(port),capture=True).stdout
+        for line in listeners.splitlines():
+            owners=set(re.findall(r'\("([^"]+)",pid=',line))
+            if owners!={'nginx'}:
+                raise ValueError('TCP '+str(port)+' occupied: '+', '.join(sorted(owners) or ['unknown'])+
+                                 (' / use an external certificate and a free HTTPS port' if port==80 else ''))
+
+
 def configure(s, obtain=False):
+    if s['enabled']:check_listeners(s,obtain)
     if obtain and s['automatic'] and not managed_acme(s):
         s=certificate_settings(s['host'],s['port'],True)
     old=config_snapshot()
