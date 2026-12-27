@@ -91,7 +91,8 @@ def api_hosts(src,dst,remote,stage,platforms):
             listenerCount=len(data.get('listeners','').splitlines()),modules=names(working_dkms(data)),
             interfaces=names(interfaces) if interfaces is not None else None,
             ufw=('Status: active' in data['ufw']) if data.get('ufw') else None,
-            routeCount=len(data['routes'].splitlines()),ruleCount=len(data['rules'].splitlines()))
+            routeCount=len(data['routes'].splitlines()) if 'routes' in data else None,
+            ruleCount=len(data['rules'].splitlines()) if 'rules' in data else None)
     result['destination']['free']=shutil.disk_usage(stage).free
     return result
 
@@ -1296,6 +1297,40 @@ def start_applications(job,src,units):
         prepare_tools(job,src)
         call('systemctl','reset-failed',*failed)
         control(call,units,False,job.name)
+
+
+def classify_applications(units):
+    """Only a confirmed application exit or an unmet condition is reviewable."""
+    import backup
+    issues=[]
+    for unit in units:
+        require(UNIT.fullmatch(unit) and not SYSTEM.match(unit) and not infrastructure(unit),'Invalid service')
+        props=call('systemctl','show','-p',backup.SYSTEMD_START_PROPERTIES+',LoadState',unit)
+        data=backup.systemd_properties(props)
+        if backup.systemd_unit_ready(unit,data):continue
+        require(data.get('LoadState')=='loaded' and unit.endswith('.service') and
+                not unit.startswith(('docker.','containerd.','ipset','antiscan','wg-','awg-','openvpn','mysql','mariadb','postgresql')),
+                'Required service unavailable: '+unit)
+        if data.get('ActiveState')=='inactive' and data.get('ConditionResult')=='no':
+            print('INFO',unit,'skipped by systemd condition',flush=True)
+            continue
+        require(data.get('ActiveState')=='failed' and data.get('Result')=='exit-code' and
+                data.get('ExecMainStatus','').isdigit() and 0<int(data['ExecMainStatus'])<200,
+                'Service startup unconfirmed: '+unit)
+        issues.append(unit)
+    return issues
+
+
+def reviewed_start(job,src,units):
+    try:
+        start_applications(job,src,units)
+        return []
+    except (ValueError,subprocess.CalledProcessError) as error:
+        if isinstance(error,subprocess.CalledProcessError) and list(error.cmd)[:2]!=['systemctl','start']:raise
+        if isinstance(error,ValueError) and not any(str(error)==u+' failed' or str(error)==u+' inactive' for u in units):raise
+        issues=classify_applications(units)
+        if not issues and isinstance(error,subprocess.CalledProcessError):raise
+        return issues
 
 
 def listener_diagnostics(src,cmd,errors):
@@ -3890,6 +3925,97 @@ def reconcile_admin(src,dst,out,keep,drop,protected):
         else:path.unlink(missing_ok=True)
 
 
+def refresh_clone_repositories(job,stage,codename,probe_allowed=True):
+    """Probe a changed vendor suite with APT signature checks in private lists."""
+    import tempfile,hashlib,backup
+    proofs=api_read(job/'repo-proofs.json')
+    if codename not in ('noble','resolute'):return
+    folder=stage/'etc/apt/sources.list.d'
+    require(folder.resolve()==folder,'Unsafe repository directory')
+    warnings=[]
+    for path in sorted(folder.glob('*')):
+        if path.suffix not in ('.sources','.list') or path.is_symlink() or not path.is_file():continue
+        body=path.read_text()
+        records=list(apt_records(path,body))
+        if len(records)!=1:continue
+        enabled,url,suite,components,key,arch=records[0]
+        if not enabled or suite==codename or suite not in ('focal','jammy','noble','resolute'):continue
+        if not re.fullmatch(r'https://[\w.-]+(?:/[\w./+-]*)?',url):continue
+        if not re.fullmatch(r'/(?:etc/apt/keyrings|usr/share/keyrings)/[\w.-]+\.(?:asc|gpg)',key):continue
+        if not re.fullmatch(r'[\w .+-]*',components+arch):continue
+        signing=stage/key[1:]
+        if signing.resolve()!=signing or not signing.is_file():continue
+        if path.suffix=='.sources':
+            changed=re.sub(r'(?im)^(Suites:\s*)'+suite+r'(?=\s|$)',r'\g<1>'+codename,body)
+        else:
+            changed=body.replace(url+' '+suite+' ',url+' '+codename+' ')
+        if body==changed:continue
+        require(path.stat().st_nlink==1,'Linked repository definition')
+        digest=hashlib.sha256(changed.encode()+b'\0'+signing.read_bytes()).hexdigest()
+        if proofs.get(path.name)==digest:
+            path.write_text(changed)
+            continue
+        if not probe_allowed:
+            warnings.append(path.name)
+            continue
+        with tempfile.TemporaryDirectory(dir=job) as tmp:
+            probe=Path(tmp)/'probe.sources'
+            probe.write_text(f'Types: deb\nURIs: {url}\nSuites: {codename}\nComponents: {components}\nSigned-By: {signing}\n')
+            try:
+                subprocess.run(['apt-get','-o','Dir::Etc::sourcelist='+str(probe),'-o','Dir::Etc::sourceparts=-',
+                                '-o','Dir::State::lists='+tmp,'-o','APT::Update::Error-Mode=any','update'],
+                               timeout=120,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
+                warnings.append(path.name)
+                continue
+        proofs[path.name]=digest
+        backup.atomic_json(job/'repo-proofs.json',proofs)
+        path.write_text(changed)
+    view_update(job,repositoryWarnings=warnings)
+
+
+def clone_replacements(incoming,installed):
+    import backup
+    def names(record,field):
+        value=re.search(rb'(?m)^'+field+rb': (.*)$',record)
+        return set(re.findall(r'(?:^|,)\s*([a-z0-9][a-z0-9+.-]*)',value[1].decode())) if value else set()
+    selected={}
+    for old in installed.keys()-incoming.keys():
+        if b'Status: install ok installed\n' not in installed[old]:continue
+        capabilities=names(installed[old],b'Provides') & {'time-daemon'}
+        tool=backup.APT_TOOL_REPLACEMENTS.get(old)
+        if not capabilities and not tool:continue
+        for new in incoming.keys()-installed.keys():
+            record=incoming[new]
+            if b'Status: install ok installed\n' not in record:continue
+            if new==tool or capabilities & names(record,b'Provides') & names(record,b'Conflicts'):
+                require(old not in selected,'Ambiguous replacement: '+old)
+                selected[old]=new
+    return selected
+
+
+def prepare_clone_packages(job,stage):
+    import backup
+    status=stage/'var/lib/dpkg/status'
+    require(status.resolve()==status,'Unsafe staged package database')
+    replacements=clone_replacements(package_records(status.parent),package_records(Path('/var/lib/dpkg')))
+    if not replacements:return
+    activity(job,'dependencies')
+    command=[x for x in backup.APT_RECOVERY_FLAGS if x!='--no-remove']
+    args=['install',*sorted(replacements.values()),*(x+'-' for x in sorted(replacements))]
+    run=backup.deploy_command
+    run(['apt-get','update'],timeout=600)
+    preview=run([*command,'-s',*args],capture=True,timeout=240)
+    replacement_flags(preview,set())
+    removed={native_package(row.split()[1]) for row in preview.splitlines() if row.startswith('Remv ')}
+    require(removed==set(replacements),'Unexpected dependency removal')
+    require(not re.search(r'(?m)^Inst \S+ \[',preview),'Unexpected dependency upgrade')
+    activity(job,'install',str(len(replacements)))
+    run([*command,'-y',*args],timeout=1800)
+    call('apt-get','-s','check')
+    view_update(job,cloneReplacements=[old+' → '+new for old,new in sorted(replacements.items())])
+
+
 def clone_packages(stage,target,job):
     import backup,shutil
     source=clone_validate(stage)
@@ -4044,6 +4170,7 @@ def clone_publish(job,s,src,dst,target=Path('/')):
     problems=clone_sqlite(job,s.get('activeSQLite',[]))
     problems+=clone_overlay(stage,target)
     clone_packages(stage,target,job)
+    if target==Path('/'):refresh_clone_repositories(job,stage,dst.get('release',{}).get('VERSION_CODENAME'),False)
     if not s.get('releasing') or s.get('switching'):
         clone_config(stage,src,dst)
     backup.atomic_json(job/'clone-conflicts.json',problems)
@@ -5322,6 +5449,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 import https_api
                 https_api.local_health(management_https())
             view=api_read(job/'presentation.json')
+            errors.extend(classify_applications(view.get('reviewUnits',[])))
             accepted=not errors and not src.get('logical') and not view.get('repairRequired')
             view_update(job,accepted=accepted,verification=backup.recovery_result(accepted,bool(view.get('sqliteWarnings'))),
                         verificationIssues=errors[:60],sshChecked=bool(dst.get('verified_ssh')))
@@ -5533,6 +5661,8 @@ def main(lang,automatic=None,choice=None,api=None):
                 if not s['activationRetry']:
                     # Check the private candidate database while the source still serves traffic.
                     # Recompute after the delta because package versions may change.
+                    refresh_clone_repositories(job,stage,dst.get('release',{}).get('VERSION_CODENAME'))
+                    prepare_clone_packages(job,stage)
                     prepare_clone_modules(job,src)
                     activity(job,'dependencies')
                     clone_accounts(stage,Path('/'))
@@ -5664,7 +5794,8 @@ def main(lang,automatic=None,choice=None,api=None):
                 else:
                     s.pop('cache_before_start',None)
                 if api:activity(job,'systemd',str(len(units)))
-                start_applications(job,src,[u for u in units if u not in schedules])
+                review=reviewed_start(job,src,[u for u in units if u not in schedules])
+                view_update(job,reviewUnits=review,verificationIssues=review)
                 if full:clone_user_services(job,True)
                 if 'runtime' in src:
                     restore_hooks(job,src['runtime']['firewall'])
@@ -5675,7 +5806,15 @@ def main(lang,automatic=None,choice=None,api=None):
                 verify_store(src)
                 network(job,src,dst)
                 if api:activity(job,'checks')
-                check_runtime(job,src,dst,units)
+                if review and 'runtime' in src:
+                    issues=runtime_errors(src,dst)
+                    owners={unit.removesuffix('.service') for unit in review}
+                    related={f'IPv{family} {proto}/{port}' for family,proto,addr,port,processes in src['runtime']['ports']
+                             if processes and set(processes)<=owners and int(port) not in (22,2233)}
+                    require(set(issues)<=related,'Runtime missing: '+', '.join(issues))
+                    view_update(job,verificationIssues=review+issues)
+                else:
+                    check_runtime(job,src,dst,units)
                 if management_https():
                     import https_api
                     https_api.local_health(management_https())
@@ -5690,12 +5829,12 @@ def main(lang,automatic=None,choice=None,api=None):
                     control(call,schedules,False,s['id'])
                 if api:
                     refresh_inventory(job,src,dst,remote,stage)
-                    checked='runtime' in src and not src.get('logical') and not api_read(job/'presentation.json').get('repairRequired')
+                    checked=not review and 'runtime' in src and not src.get('logical') and not api_read(job/'presentation.json').get('repairRequired')
                     restored_apps=sorted({row['name'] for row in src.get('software',{}).get('rows',[])
                         if row.get('kind')=='application' and re.fullmatch(r'[\w@. +:/-]{1,96}',row.get('name',''),re.ASCII)
-                        and any(service.get('name') in units for service in row.get('services',[]))})
+                        and any(service.get('name') in units and service.get('name') not in review for service in row.get('services',[]))})
                     result=backup.recovery_result(checked,bool(api_read(job/'presentation.json').get('sqliteWarnings')))
-                    view_update(job,accepted=checked,verification=result,restoredApps=restored_apps[:60],restored=sorted(units)[:100],restoredCount=len(units),
+                    view_update(job,accepted=checked,verification=result,restoredApps=restored_apps[:60],restored=sorted(set(units)-set(review))[:100],restoredCount=len(set(units)-set(review)),
                                 endpoints=len(src.get('runtime',{}).get('ports',[])) if checked else None,
                                 dockerChecked='docker_store' in src,sshChecked=bool(dst.get('verified_ssh')),
                                 reportReady=False)

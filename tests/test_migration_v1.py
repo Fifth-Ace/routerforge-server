@@ -74,6 +74,47 @@ class MigrationPresentation(unittest.TestCase):
             self.assertTrue((target/alias).is_symlink())
             self.assertFalse(list(outside.iterdir()))
 
+    def test_classify_applications(self):
+        def status(*args):
+            return 'LoadState=loaded\nActiveState=failed\nResult=exit-code\nExecMainStatus=1'
+        with patch.object(m,'call',status):
+            self.assertEqual(m.classify_applications(['demo.service']),['demo.service'])
+            for name in ('ssh.service','docker.service','postgresql.service'):
+                with self.assertRaises(ValueError):m.classify_applications([name])
+        with patch.object(m,'call',return_value='LoadState=loaded\nActiveState=inactive\nConditionResult=no'):
+            self.assertEqual(m.classify_applications(['upower.service']),[])
+
+    def test_clone_replacements(self):
+        record=b'Status: install ok installed\nProvides: time-daemon\nConflicts: time-daemon\n'
+        tool=b'Status: install ok installed\n'
+        source={'chrony':record,'mtr':tool}
+        target={'systemd-timesyncd':record,'mtr-tiny':tool,'openssh-server':tool}
+        self.assertEqual(m.clone_replacements(source,target),{'systemd-timesyncd':'chrony','mtr-tiny':'mtr'})
+        self.assertEqual(m.clone_replacements(source,source),{})
+
+    def test_repo_proof(self):
+        with tempfile.TemporaryDirectory() as temp:
+            job=Path(temp).resolve()
+            stage=job/'stage'
+            key=stage/'etc/apt/keyrings/vendor.gpg'
+            key.parent.mkdir(parents=True)
+            key.write_text('fixture')
+            path=stage/'etc/apt/sources.list.d/vendor.list'
+            path.parent.mkdir(parents=True)
+            line='deb [signed-by=/etc/apt/keyrings/vendor.gpg] https://vendor.example/linux noble stable'
+            path.write_text(line)
+            with patch.object(m.subprocess,'run') as probe:
+                m.refresh_clone_repositories(job,stage,'resolute')
+                self.assertIn('resolute',path.read_text())
+                path.write_text(line)
+                m.refresh_clone_repositories(job,stage,'resolute',False)
+                self.assertIn('resolute',path.read_text())
+                key.write_text('changed')
+                path.write_text(line)
+                m.refresh_clone_repositories(job,stage,'resolute',False)
+                self.assertEqual(line,path.read_text())
+                probe.assert_called_once()
+
     def test_activity_window(self):
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)
