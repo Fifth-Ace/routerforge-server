@@ -96,6 +96,21 @@ def api_hosts(src,dst,remote,stage,platforms):
     return result
 
 
+def refresh_inventory(job,src,dst,remote,stage):
+    import software_inventory
+    # Preserve the rollback baseline and the last usable presentation on probe failure.
+    require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+    try:
+        pair=platform_pair(remote,call)
+        current=inspect_host(call,pair['destination'])
+        current['software']=software_inventory.scan()
+        hosts=api_hosts(src,current,remote,stage,pair)
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+        view_update(job,inventoryStale=True)
+        return
+    view_update(job,hosts=hosts,inventoryStale=False)
+
+
 def view_update(job,**fields):
     import backup
     path=job/'presentation.json'
@@ -2636,6 +2651,53 @@ def install_dkms(job,modules,release,run):
         view_update(job,operation='',operationDetail='')
 
 
+def pending_module_kernel(src,root=Path('/')):
+    # Only switch to an already installed default kernel, and only if the
+    # running kernel has neither headers nor an installable header candidate.
+    if not working_dkms(src) or not (root/'run/reboot-required').is_file():return ''
+    current=os.uname().release
+    if (root/'lib/modules'/current/'build/Makefile').is_file():return ''
+    image=(root/'boot/vmlinuz').resolve()
+    if image.parent!=root/'boot' or not image.is_file() or not image.name.startswith('vmlinuz-'):return ''
+    release=image.name[len('vmlinuz-'):]
+    if release==current or not re.fullmatch(r'[0-9][\w.+-]+',release):return ''
+    if not (root/'boot'/('initrd.img-'+release)).is_file():return ''
+    if not (root/'lib/modules'/release/'build/Makefile').is_file():return ''
+    policy=call('env','LC_ALL=C','apt-cache','policy','linux-headers-'+current)
+    if policy.strip() and 'Candidate: (none)' not in policy:return ''
+    return release
+
+
+def resume_kernel_preparation(state,job):
+    import backup
+    pending=state['kernelResume']
+    if pending['boot']==Path('/proc/sys/kernel/random/boot_id').read_text().strip():return False
+    task=api_read(ROOT/'api.json')
+    require(task.get('run')==pending['run'] and state['phase']=='prepare' and state.get('fullRoot')
+            and not state.get('fenced'),'Stale kernel checkpoint')
+    try:
+        require(call('cat','/etc/machine-id')==pending['machine'],'Target identity changed')
+        require(os.uname().release==pending['kernel'],'Unexpected boot kernel')
+        call('sshd','-t')
+        clone_validate(job/'stage')
+        prepare_clone_modules(job,api_read(job/'source.json'))
+        call('apt-get','-s','check')
+        view_update(job,prepared=True,inventoryStale=True)
+        state['phase']='ready'
+        task.pop('error',None)
+        task.update(phase='ready',paused=False)
+        activity(job,'ready')
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,backup.Failure) as exc:
+        task.update(error='MIGRATION_KERNEL_PREPARATION_FAILED',paused=False)
+        remember_failure(job,state,exc)
+    state.pop('kernelResume')
+    task.update(running=False,ended=time.time())
+    backup.atomic_json(ROOT/'api.json',task)
+    backup.atomic_json(ROOT/'current.json',state)
+    (job/'reboot').unlink(missing_ok=True)
+    return True
+
+
 def prepare_clone_modules(job,src):
     import backup
     modules=working_dkms(src)
@@ -4255,6 +4317,7 @@ def api_read(path):
 
 def api_actions(state):
     phase=state.get('phase')
+    if state.get('kernelResume'):return []
     if phase in (None,'cancelled'):return ['check','prepare']
     if phase=='inventory':return ['check','resume','cancel']
     if phase=='deferred':
@@ -4346,6 +4409,7 @@ def api_status():
     before=phase in ('inventory','initial','prepare','ready')
     source='unchanged' if before else 'unknown'
     destination='staging' if before and phase!='inventory' else 'unchanged' if before else 'unverified'
+    view['kernelResume']=bool(state.get('kernelResume'))
     view['cutover']=bool(state.get('cutover') and state.get('sourceStopped'))
     return dict(id=ident,phase=phase or 'idle',active=active,actions=actions,requested=request,events=events,
                 outcome=outcome,supported=SUPPORTED,adaptive=True,speed=state.get('speed','auto'),defer=state.get('defer',True),summary=view,steps=rows,
@@ -5058,7 +5122,9 @@ def main(lang,automatic=None,choice=None,api=None):
         if api:
             require(s.get('id')==api['id'] and api['op'] in api_actions(s) and API_ACTIONS[api['op']]==choice,'MIGRATION_STALE')
         if automatic and s.get('api_mode'):
-            if s.get('id')==automatic:reconcile_fences(s,bool(management_https()))
+            if s.get('id')==automatic:
+                reconcile_fences(s,bool(management_https()))
+                if s.get('kernelResume') and not resume_kernel_preparation(s,root/automatic):return
             resume_timer(automatic,False)
             return
         if automatic:
@@ -5395,6 +5461,27 @@ def main(lang,automatic=None,choice=None,api=None):
         if full and s['phase']=='prepare':
             import shutil
             clone_validate(stage)
+            if api and not s.get('kernelAttempted') and not s.get('fenced') and working_dkms(src):
+                call('apt-get','update')
+                kernel=pending_module_kernel(src)
+                if kernel:
+                    require(call('cat','/etc/machine-id')==dst['machine']!=src['machine'],'Target identity changed')
+                    call('sshd','-t')
+                    s['kernelAttempted']=True
+                    s['kernelResume']=dict(kernel=kernel,run=api['run'],machine=dst['machine'],
+                        boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+                    backup.atomic_json(state,s)
+                    (job/'reboot').write_text(os.uname().release)
+                    activity(job,'reboot',kernel)
+                    resume_timer(s['id'],True)
+                    try:call('systemctl','reboot')
+                    except Exception:
+                        s.pop('kernelResume')
+                        backup.atomic_json(state,s)
+                        (job/'reboot').unlink(missing_ok=True)
+                        raise
+                    return
+            prepare_clone_modules(job,src)
             if api:view_update(job,free=shutil.disk_usage(stage).free,prepared=True)
             phase('ready')
             if api:return
@@ -5426,12 +5513,7 @@ def main(lang,automatic=None,choice=None,api=None):
         if s['phase'] in ('ready','retry'):
             if automatic:
                 return
-            if api:
-                pair=platform_pair(remote,call)
-                current_target=inspect_host(call,pair['destination'])
-                current_target['software']=software_inventory.scan()
-                require(current_target['machine']==dst['machine'],'Target identity changed')
-                view_update(job,hosts=api_hosts(src,current_target,remote,stage,pair))
+            if api:refresh_inventory(job,src,dst,remote,stage)
             planned=s.setdefault('plannedUnits',list(units))
             units=source_plan(remote,planned,src,job)
             prepare_runtime(src,dst,remote,job,units)
@@ -5607,13 +5689,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 if schedules:
                     control(call,schedules,False,s['id'])
                 if api:
-                    try:
-                        pair=platform_pair(remote,call)
-                        current_target=inspect_host(call,pair['destination'])
-                        current_target['software']=software_inventory.scan()
-                        view_update(job,hosts=api_hosts(src,current_target,remote,stage,pair),inventoryStale=False)
-                    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
-                        view_update(job,inventoryStale=True)
+                    refresh_inventory(job,src,dst,remote,stage)
                     checked='runtime' in src and not src.get('logical') and not api_read(job/'presentation.json').get('repairRequired')
                     restored_apps=sorted({row['name'] for row in src.get('software',{}).get('rows',[])
                         if row.get('kind')=='application' and re.fullmatch(r'[\w@. +:/-]{1,96}',row.get('name',''),re.ASCII)

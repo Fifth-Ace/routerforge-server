@@ -27,6 +27,53 @@ class MigrationPresentation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.replacement_flags('Remv openssh-server\nInst chrony',set())
 
+    @unittest.skipUnless(sys.platform=='linux','Linux kernel layout')
+    def test_kernel_resume(self):
+        import backup
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)):
+            root=Path(temp)
+            job=root/('a'*32)
+            job.mkdir()
+            (root/'boot').mkdir()
+            (root/'run').mkdir()
+            (root/'run/reboot-required').touch()
+            (root/'boot/vmlinuz-9.1').touch()
+            (root/'boot/vmlinuz').symlink_to('vmlinuz-9.1')
+            (root/'boot/initrd.img-9.1').touch()
+            (root/'lib/modules/9.1/build').mkdir(parents=True)
+            (root/'lib/modules/9.1/build/Makefile').touch()
+            src=dict(kernel='old',dkms='vpn/1, old, x86_64: installed')
+            with patch.object(m,'call',return_value='Candidate: (none)'):
+                self.assertEqual(m.pending_module_kernel(src,root),'9.1')
+            with patch.object(m,'call',return_value='Candidate: 1.0'):
+                self.assertEqual(m.pending_module_kernel(src,root),'')
+            state=dict(id=job.name,phase='prepare',fullRoot=True,kernelResume=dict(
+                boot='previous',run='a',machine='target',kernel=os.uname().release))
+            backup.atomic_json(root/'api.json',dict(run='a'))
+            backup.atomic_json(job/'source.json',src)
+            with patch.object(m,'call',return_value='target'),patch.object(m,'clone_validate'),patch.object(m,'prepare_clone_modules') as prepare:
+                self.assertTrue(m.resume_kernel_preparation(state,job))
+                prepare.assert_called_once_with(job,src)
+            self.assertEqual(state['phase'],'ready')
+            self.assertNotIn('kernelResume',state)
+
+    def test_document_alias_preserved(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            stage=root/'stage'
+            target=root/'target'
+            alias=Path('usr/share/doc/grub2-common')
+            (stage/alias/'examples').mkdir(parents=True)
+            (target/alias).parent.mkdir(parents=True)
+            outside=root/'outside'
+            outside.mkdir()
+            (target/alias).symlink_to(outside,target_is_directory=True)
+            with patch.object(m,'clone_preserved',return_value=set()):
+                plan=m.clone_plan(stage,target,root).read_bytes()
+            self.assertNotIn(b'grub2-common',plan)
+            self.assertTrue((target/alias).is_symlink())
+            self.assertFalse(list(outside.iterdir()))
+
     def test_activity_window(self):
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)
