@@ -783,6 +783,14 @@ self_update(){
  channel=dev
  if [[ -f "$APP_DIR/channel" ]]; then channel=$(cat "$APP_DIR/channel"); fi
  [[ "$channel" == dev || "$channel" == main ]] || { die 'Unknown installed channel. Reinstall from GitHub first'; return 1; }
+ if [[ -t 0 ]]; then
+  local requested
+  read -r -p "$(rfs_t 'Канал обновления [main/dev, Enter — текущий]: ')" requested || return 1
+  if [[ -n "$requested" ]]; then
+   [[ "$requested" == main || "$requested" == dev ]] || { die 'CHANNEL must be main or dev'; return 2; }
+   if [[ "$requested" != "$channel" ]]; then rfs_channel_set "$requested" || return 1; channel=$requested; fi
+  fi
+ fi
  [[ -f "$APP_DIR/bootstrap.sh" ]] || { die 'Bootstrap not installed'; return 1; }
  rfs_heading 'UPDATE / ROUTERFORGE SERVER'
  info "CHANNEL: $channel"
