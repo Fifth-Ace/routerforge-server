@@ -23,7 +23,19 @@ exec 9>"$lock_dir/install.lock"
 flock -n 9 || { echo 'FAIL: another install/update is running' >&2; exit 1; }
 stage=$(mktemp -d "/opt/.routerforge-server.stage.XXXXXXXX")
 previous="/opt/.routerforge-server.previous"
-trap 'rm -rf -- "$stage"' EXIT
+release_switched=0
+cleanup_install(){
+  local rc=$?
+  [[ -z "$stage" ]] || rm -rf -- "$stage"
+  if (( rc != 0 && release_switched == 1 )) && [[ -d "$app" && -d "$previous" ]]; then
+    failed="/opt/.routerforge-server.failed.$$.${RANDOM}"
+    mv -- "$app" "$failed" || true
+    mv -- "$previous" "$app" || true
+    echo 'FAIL: post-install check failed; previous release restored' >&2
+  fi
+  exit "$rc"
+}
+trap cleanup_install EXIT
 install -m 0755 "$source_dir/manager.sh" "$stage/manager.sh"
 install -m 0755 "$source_dir/bootstrap.sh" "$stage/bootstrap.sh"
 install -m 0644 "$source_dir/ui.sh" "$stage/ui.sh"
@@ -66,6 +78,7 @@ if ! mv -- "$stage" "$app"; then
   exit 1
 fi
 stage=''
+release_switched=1
 if ! "$app/manager.sh" --version >/dev/null 2>&1; then
   failed="/opt/.routerforge-server.failed.$$.${RANDOM}"
   mv -- "$app" "$failed" || true
@@ -93,9 +106,9 @@ ln -sfn "$app/manager.sh" /usr/local/bin/vps-manager
 # Explicit bootstrap upgrade: retain both legacy credentials and import the
 # existing management hash into the unprivileged monitoring service.
 if [[ -f /etc/routerforge-server/management/token.sha256 ]] && systemctl is-active --quiet routerforge-monitor.service; then
-  /usr/local/bin/rfs management sync-monitor
+  /usr/local/bin/rfs management sync-monitor || exit 1
 fi
 if [[ -f /etc/routerforge-server/https/settings.json ]]; then
-  /usr/local/bin/rfs https reconcile
+  /usr/local/bin/rfs https reconcile || exit 1
 fi
 printf '=== RESULT ===\nSTATE: PASS\nCOMMAND: rfs\nALIAS: vps-manager\nREVISION: %s\nCHANNEL: %s\nSSH / UFW / OTHER SERVICES: UNTOUCHED\n' "$revision" "$channel"
