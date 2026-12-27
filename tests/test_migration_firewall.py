@@ -935,7 +935,7 @@ with patch.object(shutil,"which",lambda name:nft if name=="nft" else None):
                 resumed=m.api_read(self.root/'current.json')
                 self.assertEqual(resumed['phase'],'deferred')
                 self.assertIn('activate',m.api_actions(resumed))
-                self.assertEqual(m.api_actions(dict(resumed,phase='done',cutover=True)),['return'])
+                self.assertEqual(m.api_actions(dict(resumed,phase='done',cutover=True)),['return','verify'])
             self.assertEqual(keep.stat().st_ino,ino)
             self.assertEqual((stage/history).read_bytes(),broken)
             self.assertEqual((source/(live+'-wal')).read_bytes(),(stage/(live+'-wal')).read_bytes())

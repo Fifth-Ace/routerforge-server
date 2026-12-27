@@ -87,6 +87,8 @@ def api_hosts(src,dst,remote,stage,platforms):
             userUnits=names(users) if users is not None else None,databases=dbs,
             containers=names(containers) if containers is not None else None,
             volumes=names(data['docker_store']['volumes']) if 'docker_store' in data else None,
+            packageCount=len(data.get('packages','').splitlines()),held=names(data.get('holds','').splitlines()),
+            listenerCount=len(data.get('listeners','').splitlines()),modules=names(working_dkms(data)),
             interfaces=names(interfaces) if interfaces is not None else None,
             ufw=('Status: active' in data['ufw']) if data.get('ufw') else None,
             routeCount=len(data['routes'].splitlines()),ruleCount=len(data['rules'].splitlines()))
@@ -102,8 +104,18 @@ def view_update(job,**fields):
     backup.atomic_json(path,data)
 
 
+def activity(job,operation,detail=''):
+    # Structured events only. Command lines and raw environment never reach RPC.
+    import backup
+    path=job/'activity.json'
+    events=api_read(path).get('events',[])
+    events.append(dict(at=int(time.time()),operation=operation,detail=detail))
+    backup.atomic_json(path,dict(events=events[-80:]))
+
+
 def view_step(job,run,phase=None,outcome=None):
     """Persist measured intervals, excluding the wait for user input."""
+    if phase:activity(job,phase)
     data=api_read(job/'presentation.json')
     steps=data.get('steps',[])
     now=time.time()
@@ -1457,7 +1469,7 @@ def inspect_host(cmd,platform=None):
     data['ufw'] = cmd('sh','-c','if command -v ufw >/dev/null; then LC_ALL=C ufw status verbose; fi')
     data['holds'] = cmd('apt-mark','showhold')
     data['listeners'] = cmd('ss','-Hlnptu')
-    data['storage'] = cmd('df','-PT')
+    data['storage'] = cmd('df','-lPT')
     data['memory'] = cmd('cat','/proc/meminfo')
     data['dkms'] = cmd('sh','-c','if command -v dkms >/dev/null; then dkms status; fi')
     data['docker'] = cmd('sh','-c','if systemctl is-active --quiet docker; then docker ps -q --no-trunc; fi').split()
@@ -1917,6 +1929,8 @@ def clone_sqlite(job,active,paths=('/',)):
         return not roots.isdisjoint(lineage) and excluded.isdisjoint(lineage)
     def scan_error(exc):
         raise exc
+    prior=api_read(job/'source.json')
+    addresses=[ip for ip in prior.get('public_ipv4',[])+prior.get('public_ipv6',[]) if isinstance(ip,str)]
     pending={name for name in active if included(name)}
     for root in sorted(roots):
         folder=stage.joinpath(*root.parts[1:])
@@ -1937,6 +1951,16 @@ def clone_sqlite(job,active,paths=('/',)):
                 if not header_ok:
                     if was_active:failed.append(rel+' / invalid SQLite header')
                     continue
+                if addresses:
+                    with path.open('rb') as db:
+                        tail=b''
+                        while block:=db.read(1024*1024):
+                            data=tail+block
+                            matches=[ip for ip in addresses if ip.encode() in data]
+                            if matches:
+                                warnings.append(rel+' / IP: '+', '.join(matches))
+                                break
+                            tail=data[-64:]
                 problem=backup.sqlite_snapshot_check(path,job)
                 if problem:
                     (failed if was_active else warnings).append(rel+' / '+problem)
@@ -2513,7 +2537,7 @@ def native_package(name):
 
 
 def time_provider_replacement(old,installing):
-    provided=call('dpkg-query','-W','-f=$'+'{Provides}',old)
+    provided=call('dpkg-query','-W','-f=${Provides}',old)
     if 'time-daemon' not in provided.replace(',',' ').split():return None
     for name in sorted(installing):
         data=call('apt-cache','show','--no-all-versions',name)
@@ -2592,13 +2616,60 @@ def working_dkms(src):
         if not match:continue
         name,version,release=match.groups()
         if release.strip()!=kernel:continue
-        require(name not in ('.','..') and selected.setdefault(name,version)==version,'Ambiguous DKMS module '+name)
+        require(name not in ('.','..') and version not in ('.','..') and selected.setdefault(name,version)==version,'Ambiguous DKMS module '+name)
     return selected
+
+
+def install_dkms(job,modules,release,run):
+    try:
+        for mod,version in modules.items():
+            activity(job,'dkms',mod+' '+version+' / '+release)
+            view_update(job,operation='dkms',operationDetail=mod+' '+version+' / '+release)
+            args=['-m',mod,'-v',version]
+            if not Path('/var/lib/dkms',mod,version).exists():
+                require(Path('/usr/src',mod+'-'+version,'dkms.conf').is_file(),'Missing DKMS sources: '+mod)
+                run(['dkms','add',*args],timeout=120)
+            run(['dkms','install',*args,'-k',release],timeout=1800)
+            status=call('dkms','status',*args,'-k',release)
+            require(working_dkms(dict(kernel=release,dkms=status)).get(mod)==version,'DKMS unavailable: '+mod)
+    finally:
+        view_update(job,operation='',operationDetail='')
+
+
+def prepare_clone_modules(job,src):
+    import backup
+    modules=working_dkms(src)
+    if not modules:return
+    release=os.uname().release
+    current=call('sh','-c','if command -v dkms >/dev/null; then dkms status; fi')
+    present=working_dkms(dict(kernel=release,dkms=current))
+    modules={name:version for name,version in modules.items() if present.get(name)!=version}
+    if not modules:return
+    dependencies=['dkms','build-essential']
+    if not Path('/lib/modules',release,'build/Makefile').is_file():
+        dependencies.append('linux-headers-'+release)
+    run=backup.deploy_command
+    activity(job,'dependencies',release)
+    run(['apt-get','update'],timeout=600)
+    flags=['apt-get','--no-remove','--no-install-recommends']
+    run([*flags,'-s','install',*dependencies],timeout=240)
+    run([*flags,'-y','install',*dependencies],timeout=1800)
+    require(Path('/lib/modules',release,'build/Makefile').is_file(),'Kernel headers unavailable')
+    for name,version in modules.items():
+        dest=Path('/usr/src',name+'-'+version)
+        source=job/'stage'/dest.relative_to('/')
+        require(dest.resolve()==dest and source.resolve()==source,'Unsafe module path')
+        if not exists(dest):
+            require((source/'dkms.conf').is_file() and not (source/'dkms.conf').is_symlink(),'Missing source: '+name)
+            checkpoint(job,dest)
+            copy_tree(source,dest)
+    install_dkms(job,modules,release,run)
 
 
 def install_packages(job,src,dst,report=None,activate=None):
     import backup
     preflight=report is not None
+    activity(job,'dependencies')
     if not preflight:report=api_read(job/'presentation.json').get('apt',dict(warnings=[]))
     versions=packages(src['packages'])
     modules=working_dkms(src)
@@ -2696,6 +2767,7 @@ def install_packages(job,src,dst,report=None,activate=None):
     if created:
         marker.touch(exist_ok=False)
     try:
+        if pinned:activity(job,'install',str(len(pinned)))
         if pinned:run(['unshare','--mount','--propagation','private','sh','-ec',
              'mount --bind "$1" /usr/sbin/policy-rc.d; shift; exec "$@"','rfs',str(policy),
              *flags,'-y','install',*pinned,*(old+'-' for old in sorted(removed))],timeout=5400)
@@ -2710,16 +2782,7 @@ def install_packages(job,src,dst,report=None,activate=None):
                         if not backup.protected_package(n) and installed.get(n)!=v})
     if dkms:
         require(Path('/lib/modules',release,'build/Makefile').is_file(),'Kernel headers unavailable')
-        for mod,version in modules.items():
-            view_update(job,operation='dkms',operationDetail=mod+' '+version+' / '+release)
-            args=['-m',mod,'-v',version]
-            if not Path('/var/lib/dkms',mod,version).exists():
-                require(Path('/usr/src',mod+'-'+version,'dkms.conf').is_file(),'Missing DKMS sources: '+mod)
-                run(['dkms','add',*args],timeout=120)
-            run(['dkms','install',*args,'-k',release],timeout=1800)
-            status=call('dkms','status',*args,'-k',release)
-            require(working_dkms(dict(kernel=release,dkms=status)).get(mod)==version,'DKMS unavailable: '+mod)
-        view_update(job,operation='',operationDetail='')
+        install_dkms(job,modules,release,run)
         if 'amneziawg' in src['dkms'].lower() or 'amneziawg-dkms' in versions:
             backup.prepare_awg(backup.awg_action(),run)
 
@@ -3514,7 +3577,7 @@ def rows_tab(text):
 def clone_plan(stage,target,job,changed=None):
     # Build a NUL-delimited plan before touching the destination. Do not copy
     # a directory recursively from this plan: every child must pass separately.
-    protect=set(CLONE_RUNTIME+CLONE_HOST+CLONE_CONTROL+('/etc/ufw','/usr/lib/modules',
+    protect=set(CLONE_RUNTIME+CLONE_HOST+CLONE_CONTROL+('/etc/ufw','/usr/lib/modules','/var/lib/dkms',
         '/var/lib/dpkg','/etc/default/nginx','/etc/passwd','/etc/shadow','/etc/group','/etc/gshadow',
         '/etc/passwd-','/etc/shadow-','/etc/group-','/etc/gshadow-')) | clone_preserved(job,target)
     protected_packages=set(api_read(job/'clone-keep.json'))
@@ -4181,7 +4244,7 @@ def menu_prompt(lang):
 API_RUN=Path('/run/routerforge-migration')
 API_ID=re.compile('[a-f0-9]{32}')
 API_KEY=re.compile(r'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}')
-API_ACTIONS={'activate':'2','prepare':'1','start':'2','resume':'2','retry':'2','cancel':'3','return':'4','source':'5'}
+API_ACTIONS={'verify':'6','activate':'2','prepare':'1','start':'2','resume':'2','retry':'2','cancel':'3','return':'4','source':'5'}
 API_PHASES=('deferred','inventory','initial','prepare','ready','final','resume-source','publish','start','done',
             'recovering','retry','undo','restart-source','returning','returned','cancelled','legacy-source')
 
@@ -4196,8 +4259,8 @@ def api_actions(state):
     if phase=='inventory':return ['check','resume','cancel']
     if phase=='deferred':
         return ['resume','cancel'] if state.get('cloneBlocked') else ['resume','activate','cancel']
-    if phase=='done' and state.get('cutover'):return ['return']
-    if phase=='done':return ['return','source','retry','cancel']
+    if phase=='done' and state.get('cutover'):return ['return','verify']
+    if phase=='done':return ['return','source','retry','cancel','verify']
     if phase=='returned':return ['retry','cancel']
     if phase=='ready':return ['start','cancel']
     if phase=='retry':return ['retry','cancel']
@@ -4232,6 +4295,8 @@ def api_status():
                     if len(fields)==2 and fields[1] in API_PHASES:log.append(line[:100])
     if task.get('error'):log.append(task['error'])
     view=api_read(ROOT/ident/'presentation.json') if ident else {}
+    if ident:
+        view['activity']=api_read(ROOT/ident/'activity.json').get('events',[])
     if state.get('fullRoot'):drop_expired_error(view)
     log.extend('ABI / '+warning for warning in view.get('abiWarnings',[]))
     log.extend('WARNING / SQLite / '+item for item in view.get('sqliteWarnings',[]))
@@ -4281,6 +4346,7 @@ def api_status():
     before=phase in ('inventory','initial','prepare','ready')
     source='unchanged' if before else 'unknown'
     destination='staging' if before and phase!='inventory' else 'unchanged' if before else 'unverified'
+    view['cutover']=bool(state.get('cutover') and state.get('sourceStopped'))
     return dict(id=ident,phase=phase or 'idle',active=active,actions=actions,requested=request,events=events,
                 outcome=outcome,supported=SUPPORTED,adaptive=True,speed=state.get('speed','auto'),defer=state.get('defer',True),summary=view,steps=rows,
                 workSeconds=round(sum(x['seconds'] or 0 for x in rows),1),
@@ -4980,7 +5046,7 @@ def main(lang,automatic=None,choice=None,api=None):
         choice = '2'
     elif choice is None:
         choice = input(menu_prompt(lang))
-    if choice not in ('1','2','3','4','5'):
+    if choice not in ('1','2','3','4','5') and not (api and choice=='6' and api['op']=='verify'):
         return
     with migration_lock(root),recovery_target_lock(root):
         # A queued recovery worker may still be waiting for this lock
@@ -5057,7 +5123,7 @@ def main(lang,automatic=None,choice=None,api=None):
             if 'outageStart' in s and (not s.get('fenced') or value=='done'):
                 s['outageSeconds']=s.get('outageSeconds',0)+max(0,now-s.pop('outageStart'))
             if value in ('done','cancelled','returned'):
-                s['jobEnded']=now
+                s.setdefault('jobEnded',now)
             else:
                 s.pop('jobEnded',None)
             if value!=s.get('phase'):
@@ -5174,6 +5240,26 @@ def main(lang,automatic=None,choice=None,api=None):
             require(remote('cat','/etc/machine-id')==s['machine'],'Source changed')
         src,dst = [json.loads((job/(name+'.json')).read_text()) for name in ('source','target')]
         sanitize_operation(job,s,src,dst)
+        if api and api['op']=='verify':
+            require(s['phase']=='done' and src.get('runtime'),'Missing runtime baseline')
+            activity(job,'checks')
+            view_update(job,accepted=False)
+            require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+            require(remote('cat','/etc/machine-id')==src['machine'],'Source identity changed')
+            call('sshd','-t')
+            ensure_access(remote,dst)
+            call('apt-get','-s','check')
+            require(not call('dpkg','--audit').strip(),'Incomplete package database')
+            errors=runtime_errors(src,dst)
+            if 'docker_store' in src:reconcile_docker(call,src,job,False)
+            if management_https():
+                import https_api
+                https_api.local_health(management_https())
+            view=api_read(job/'presentation.json')
+            accepted=not errors and not src.get('logical') and not view.get('repairRequired')
+            view_update(job,accepted=accepted,verification=backup.recovery_result(accepted,bool(view.get('sqliteWarnings'))),
+                        verificationIssues=errors[:60],sshChecked=bool(dst.get('verified_ssh')))
+            return
         if s['phase']=='deferred' and api and api['op']=='resume':
             require(clone_platform(platform_pair(remote,call)),'Full clone requires identical Ubuntu releases')
             s['defer']=True
@@ -5340,6 +5426,12 @@ def main(lang,automatic=None,choice=None,api=None):
         if s['phase'] in ('ready','retry'):
             if automatic:
                 return
+            if api:
+                pair=platform_pair(remote,call)
+                current_target=inspect_host(call,pair['destination'])
+                current_target['software']=software_inventory.scan()
+                require(current_target['machine']==dst['machine'],'Target identity changed')
+                view_update(job,hosts=api_hosts(src,current_target,remote,stage,pair))
             planned=s.setdefault('plannedUnits',list(units))
             units=source_plan(remote,planned,src,job)
             prepare_runtime(src,dst,remote,job,units)
@@ -5359,6 +5451,8 @@ def main(lang,automatic=None,choice=None,api=None):
                 if not s['activationRetry']:
                     # Check the private candidate database while the source still serves traffic.
                     # Recompute after the delta because package versions may change.
+                    prepare_clone_modules(job,src)
+                    activity(job,'dependencies')
                     clone_accounts(stage,Path('/'))
                     clone_packages(stage,Path('/'),job)
             else:
@@ -5487,6 +5581,7 @@ def main(lang,automatic=None,choice=None,api=None):
                     backup.atomic_json(state,s)
                 else:
                     s.pop('cache_before_start',None)
+                if api:activity(job,'systemd',str(len(units)))
                 start_applications(job,src,[u for u in units if u not in schedules])
                 if full:clone_user_services(job,True)
                 if 'runtime' in src:
@@ -5497,6 +5592,7 @@ def main(lang,automatic=None,choice=None,api=None):
                     reconcile_docker(call,src,job)
                 verify_store(src)
                 network(job,src,dst)
+                if api:activity(job,'checks')
                 check_runtime(job,src,dst,units)
                 if management_https():
                     import https_api
@@ -5511,6 +5607,13 @@ def main(lang,automatic=None,choice=None,api=None):
                 if schedules:
                     control(call,schedules,False,s['id'])
                 if api:
+                    try:
+                        pair=platform_pair(remote,call)
+                        current_target=inspect_host(call,pair['destination'])
+                        current_target['software']=software_inventory.scan()
+                        view_update(job,hosts=api_hosts(src,current_target,remote,stage,pair),inventoryStale=False)
+                    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+                        view_update(job,inventoryStale=True)
                     checked='runtime' in src and not src.get('logical') and not api_read(job/'presentation.json').get('repairRequired')
                     restored_apps=sorted({row['name'] for row in src.get('software',{}).get('rows',[])
                         if row.get('kind')=='application' and re.fullmatch(r'[\w@. +:/-]{1,96}',row.get('name',''),re.ASCII)

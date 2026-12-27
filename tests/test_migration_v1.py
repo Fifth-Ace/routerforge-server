@@ -27,6 +27,15 @@ class MigrationPresentation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.replacement_flags('Remv openssh-server\nInst chrony',set())
 
+    def test_activity_window(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)
+            for i in range(90):m.activity(path,'install',str(i))
+            events=m.api_read(path/'activity.json')['events']
+            self.assertEqual(len(events),80)
+            self.assertEqual(events[0]['detail'],'10')
+            self.assertEqual(events[-1]['detail'],'89')
+
     def test_working_dkms(self):
         src=dict(kernel='6.8',dkms='vpn/1, 6.7, x86_64: installed\nvpn/2, 6.8, x86_64: installed\nother/1, 6.8, x86_64: built')
         self.assertEqual(m.working_dkms(src),{'vpn':'2'})
