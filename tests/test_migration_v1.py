@@ -31,6 +31,18 @@ class MigrationPresentation(unittest.TestCase):
             self.assertGreaterEqual(disk['estimatedPeak'],38*2**30)
             self.assertEqual(disk['managedSwap'],4*2**30)
 
+    def test_legacy_disk_accounting_uses_destination_free_space(self):
+        with tempfile.TemporaryDirectory() as temp:
+            job=Path(temp)/('a'*32);job.mkdir()
+            state=dict(spaceEfficient=False,diskBaseline=dict(used=47*2**30),plannedBytes=22*2**30)
+            with patch.object(m,'disk_snapshot',return_value=dict(total=58*2**30,used=47*2**30,free=11*2**30)), \
+                 patch.object(m,'disk_path_bytes',side_effect=lambda path: 22*2**30 if str(path).endswith('stage') else 0), \
+                 patch.object(m,'managed_swap_bytes',return_value=int(4.1*2**30)):
+                disk=m.disk_accounting(job,state,dict(planned=22*2**30))
+            self.assertEqual(disk['free'],11*2**30)
+            self.assertEqual(disk['staging'],22*2**30)
+
+
     def test_same_size_direct_capacity_uses_delta_and_rollback_overhead(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(m,'ROOT',Path(temp)):
             root=Path(temp);job=root/('a'*32);job.mkdir();(job/'presentation.json').write_text('{}')
@@ -350,6 +362,88 @@ time.sleep(12)"""
             self.assertIn('PostgreSQL',hosts['source']['databases'])
             self.assertNotIn('PRIVATE',str(hosts))
             self.assertNotIn('secret',str(hosts))
+
+class VpnPortRuntime(unittest.TestCase):
+    def _port_probe(self,calls):
+        def cmd(*args):
+            calls.append(args)
+            if args[:2]==('sh','-c'):
+                return 'awg20\t55055\tfixed\nawg43\t55155\tfixed\n'
+            if args==('awg','show','all','listen-port'):
+                return 'awgo-1 39992\nawg20 55055\nawg43 55155\n'
+            return ''
+        return cmd
+
+    def test_specialized_listen_port_maps_native_awg_without_dump(self):
+        calls=[]
+        metadata=m.vpn_port_metadata(self._port_probe(calls),{'awgo-1','awg20','awg43'})
+        self.assertEqual(metadata['awgo-1'],dict(port=39992,kind='dynamic',current=39992))
+        self.assertEqual(metadata['awg20'],dict(port=55055,kind='fixed',current=55055))
+        self.assertEqual(metadata['awg43'],dict(port=55155,kind='fixed',current=55155))
+        self.assertFalse(any('dump' in call for row in calls for call in row))
+
+    def test_unknown_port_without_policy_is_not_dynamic(self):
+        def cmd(*args):
+            if args[:2]==('sh','-c'):return ''
+            if args==('awg','show','all','listen-port'):return 'awg99 40123\n'
+            return ''
+        metadata=m.vpn_port_metadata(cmd,{'awg99'})
+        self.assertEqual(metadata['awg99']['kind'],'unknown')
+
+    def test_dynamic_rebind_passes_and_missing_fixed_listener_fails(self):
+        expected_ports=[
+            [4,'udp','0.0.0.0',39992,[]],[6,'udp','::',39992,[]],
+            [4,'udp','0.0.0.0',55055,[]],[6,'udp','::',55055,[]],
+            [4,'udp','0.0.0.0',55155,[]],[6,'udp','::',55155,[]]]
+        bindings=m.classify_vpn_ports(self._port_probe([]),expected_ports,
+                                      {'awgo-1','awg20','awg43'})
+        runtime=dict(vpn=['awgo-1','awg20','awg43'],ports=expected_ports,
+                     port_bindings=bindings,fixed_bindings=True,tables=[],
+                     firewall=dict(active=False,families={}))
+        current={
+            4:[('udp','0.0.0.0',50125,[]),('udp','0.0.0.0',55055,[])],
+            6:[('udp','::',50125,[]),('udp','::',55055,[])]}
+        def live(_cmd,family,autobound=False):return current[family]
+        def target_probe(*args):
+            if args[:2]==('sh','-c'):
+                return 'awg20\t55055\tfixed\nawg43\t55155\tfixed\n'
+            if args==('awg','show','all','listen-port'):
+                return 'awgo-1 50125\nawg20 55055\nawg43 55155\n'
+            return ''
+        with patch.object(m,'check_firewall',return_value=[]), \
+             patch.object(m,'ssh_listeners',return_value=[]), \
+             patch.object(m,'up_interfaces',return_value={'awgo-1','awg20','awg43'}), \
+             patch.object(m,'live_ports',side_effect=live), \
+             patch.object(m,'vpn_interfaces',return_value={'awgo-1','awg20','awg43'}):
+            errors=m.runtime_errors(
+                dict(machine='src',public_ipv4=[],public_ipv6=[],runtime=runtime),
+                dict(machine='dst',public_ipv4=[],public_ipv6=[],live_ssh=[]),
+                target_probe)
+        self.assertNotIn('IPv4 udp/39992',errors)
+        self.assertNotIn('IPv6 udp/39992',errors)
+        self.assertNotIn('IPv4 udp/55055',errors)
+        self.assertNotIn('IPv6 udp/55055',errors)
+        self.assertIn('IPv4 udp/55155',errors)
+        self.assertIn('IPv6 udp/55155',errors)
+
+    def test_empty_target_vpn_baseline_is_valid_and_cleanup_is_scoped(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(m,'ROOT',Path(temp)), \
+             patch.object(m,'vpn_interfaces',return_value={'awgo-1'}), \
+             patch.object(m,'call',return_value='') as call:
+            ident='a'*32;job=Path(temp)/ident;job.mkdir()
+            (job/'target.json').write_text(json.dumps({'vpn_baseline':[]}))
+            m.cleanup_created_vpn(dict(id=ident),dict(runtime={'vpn':['awgo-1']}))
+        call.assert_any_call('ip','link','del','dev','awgo-1')
+
+    def test_missing_target_vpn_baseline_is_not_treated_as_empty(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(m,'ROOT',Path(temp)), \
+             patch.object(m,'vpn_interfaces',return_value={'awgo-1'}), \
+             patch.object(m,'call',return_value='') as call:
+            ident='a'*32;job=Path(temp)/ident;job.mkdir()
+            (job/'target.json').write_text('{}')
+            m.cleanup_created_vpn(dict(id=ident),dict(runtime={'vpn':['awgo-1']}))
+        call.assert_not_called()
+
 
 class MigrationAPI(unittest.TestCase):
     def test_access(self):

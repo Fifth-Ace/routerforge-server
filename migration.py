@@ -198,7 +198,7 @@ def disk_accounting(job,state=None,view=None):
         estimated_peak=max(current_used,int(baseline)+int(stage)+int(rollback)+int(temporary)+swap,
                            int(baseline)+int(published)+int(rollback)+int(temporary)+swap)
     reclaimable=0 if state.get('cleanupAccepted') else stage+rollback
-    return dict(total=root.get('total'),used=current_used,free=root.get('free'),
+    return dict(measuredAt=time.time(),total=root.get('total'),used=current_used,free=root.get('free'),
                 existing=int(baseline),incoming=int(incoming),staging=stage,
                 published=int(published),rollback=rollback,temporary=temporary,
                 managedSwap=swap,estimatedPeak=estimated_peak,
@@ -916,6 +916,10 @@ def up_interfaces(cmd):
 
 
 VPN_NAME = re.compile(r'^(?:awg|tun|tap|wg)[\w.-]*$')
+# LucX native AWG uses an application-managed outbound interface rather than
+# an awg-quick *.conf. Its name is stable evidence of an auto-bound listener;
+# other interfaces without an explicit policy remain unknown/protected.
+NATIVE_AWG_OUTBOUND = re.compile(r'^awgo(?:-[0-9]+)?$')
 
 
 def vpn_interfaces(cmd):
@@ -932,14 +936,15 @@ def vpn_interfaces(cmd):
             if name and (kind in ('tun','tap','wireguard','amneziawg') or VPN_NAME.fullmatch(name))}
 
 
-def vpn_port_metadata(cmd,vpn):
-    """Map current VPN listen ports to interfaces and fixed/dynamic policy.
+def vpn_port_metadata(cmd,vpn,src=None):
+    """Map VPN listen ports without reading private keys or peer dumps.
 
-    ``wg/awg show ... dump`` gives the kernel's current listen port.  The
-    configuration probe is deliberately metadata-only: it reports only an
-    interface name and ListenPort, never private keys or peer configuration.
-    Missing ListenPort means the interface is allowed to use an auto-bound
-    port; it is not inferred from a numeric range or from absent PIDs.
+    ``wg/awg show all dump`` is deliberately not used here: its interface
+    columns differ between implementations and the fourth/fifth field is not
+    a portable listen-port field (it may be the fwmark). The specialised
+    ``show all listen-port`` operation is the only live port source. A
+    missing *.conf is not treated as dynamic; only an explicit config without
+    ListenPort or the known LucX native ``awgo-*`` outbound is auto-bound.
     """
     vpn=set(vpn or ())
     result={}
@@ -964,30 +969,38 @@ done
             result[fields[0]]=dict(port=port,kind=fields[2])
     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
         pass
-    # Prefer awg for AmneziaWG, then wireguard.  Some installations expose
-    # only one of these commands, and a failed probe is not a reason to reject
-    # an otherwise valid inventory.
+    # Read only the specialised listen-port projection. Some installations
+    # expose only one of these commands, and a failed probe is not a reason to
+    # reject an otherwise valid inventory. Never fall back to ``dump``.
+    current={}
     for tool in ('awg','wg'):
-        try:text=cmd(tool,'show','all','dump')
+        try:text=cmd(tool,'show','all','listen-port')
         except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):continue
         for line in text.splitlines():
             fields=line.split()
-            if len(fields)<5 or fields[0] not in vpn:continue
-            try:port=int(fields[4])
+            if len(fields)!=2 or fields[0] not in vpn:continue
+            try:port=int(fields[1])
             except ValueError:continue
-            if not 0<=port<=65535:continue
-            row=result.setdefault(fields[0],dict(port=0,kind='dynamic'))
-            row['current']=port
-            if row.get('kind')=='fixed' and row.get('port'):continue
+            if not 1<=port<=65535:continue
+            current[fields[0]]=port
+    for name,port in current.items():
+        row=result.setdefault(name,dict(kind='unknown'))
+        row['current']=port
+        if row.get('kind')=='fixed' and row.get('port'):continue
+        if row.get('kind')=='dynamic' or NATIVE_AWG_OUTBOUND.fullmatch(name):
+            row['kind']='dynamic'
             row['port']=port
-        if result:break
+        else:
+            # A live port with no declared policy is protected evidence, not
+            # an invitation to accept an arbitrary replacement.
+            row['port']=port
     return result
 
 
-def classify_vpn_ports(cmd,ports,vpn=None):
+def classify_vpn_ports(cmd,ports,vpn=None,src=None):
     """Attach non-secret interface/policy metadata to live UDP endpoints."""
     vpn=set(vpn if vpn is not None else vpn_interfaces(cmd))
-    metadata=vpn_port_metadata(cmd,vpn)
+    metadata=vpn_port_metadata(cmd,vpn,src)
     result=[]
     for family,proto,address,port,owners in ports:
         row=dict(family=family,proto=proto,address=address,port=port,
@@ -1412,7 +1425,7 @@ def runtime_snapshot(cmd,src):
             if proto=='udp' and not owners and not vpn:
                 continue
             result['ports'].append([family,proto,address,port,owners])
-    result['port_bindings']=classify_vpn_ports(cmd,result['ports'],vpn)
+    result['port_bindings']=classify_vpn_ports(cmd,result['ports'],vpn,src)
     return result
 
 
@@ -1627,7 +1640,10 @@ def _dynamic_binding_present(cmd,expected,current,meta):
     if not interface:return False
     current_vpn=vpn_interfaces(cmd)
     if interface not in current_vpn:return False
-    current_meta=classify_vpn_ports(cmd,current,current_vpn)
+    # live_ports() is family-scoped and returns four fields; restore the
+    # family captured by the expected binding before applying interface
+    # classification.
+    current_meta=classify_vpn_ports(cmd,[(expected[0],*row) for row in current],current_vpn)
     for row in current_meta:
         if (row.get('proto')=='udp' and row.get('interface')==interface and
                 row.get('kind')=='dynamic' and row.get('family')==expected[0] and
@@ -2530,20 +2546,28 @@ def docker_ready(cmd):
 
 def _target_vpn_baseline(state):
     target=api_read(ROOT/state['id']/'target.json') if state.get('id') else {}
-    return set(target.get('vpn_baseline',[])) if isinstance(target.get('vpn_baseline',[]),list) else set()
+    value=target.get('vpn_baseline')
+    # Missing metadata on an old operation is different from a measured empty
+    # baseline. Never infer ownership of every current VPN link for legacy
+    # state, but do handle a valid target with no pre-existing VPN links.
+    return set(value) if isinstance(value,list) else None
 
 
 def cleanup_created_vpn(state,src):
     """Remove only VPN links first observed during this migration attempt."""
     expected=set((src.get('runtime') or {}).get('vpn',[]))
     baseline=_target_vpn_baseline(state)
+    if baseline is None:
+        return
     try:current=vpn_interfaces(call)
     except Exception:return
     created=set(state.get('targetVpnCreated',[]))
-    if not created and baseline:
+    if not created:
         created=(current-baseline)&expected
         if created:
             state['targetVpnCreated']=sorted(created)
+            import backup
+            backup.atomic_json(ROOT/'current.json',state)
     failures=[]
     for dev in sorted(created-baseline):
         if not VPN_NAME.fullmatch(dev) or dev not in current:continue
@@ -5331,6 +5355,10 @@ def prepare_runtime(src,dst,remote,job,units):
             continue
         if call('systemctl','show','--value','-p','LoadState',unit).strip()=='masked':
             call('systemctl','unmask',unit)
+    # Retry/activation must use the measured port bindings, including native
+    # AWG interfaces that are not represented by a standard *.conf.
+    backup.atomic_json(job/'source.json',src)
+    backup.atomic_json(job/'target.json',dst)
 
 
 
@@ -5440,6 +5468,18 @@ def api_status():
     view=api_read(ROOT/ident/'presentation.json') if ident else {}
     if ident:
         view['activity']=api_read(ROOT/ident/'activity.json').get('events',[])
+        # Legacy staged jobs may have been left with the old stage-free value
+        # and no disk projection. Refresh the real destination filesystem
+        # view periodically without changing migration state or cleanup policy.
+        measured=view.get('disk',{}).get('measuredAt',0) if isinstance(view.get('disk'),dict) else 0
+        try:age=time.time()-float(measured or 0)
+        except (TypeError,ValueError):age=float('inf')
+        if age>=5:
+            try:
+                refresh_disk_accounting(ROOT/ident,state)
+                view=api_read(ROOT/ident/'presentation.json')
+            except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+                pass
     if state.get('fullRoot'):drop_expired_error(view)
     log.extend('ABI / '+warning for warning in view.get('abiWarnings',[]))
     log.extend('WARNING / SQLite / '+item for item in view.get('sqliteWarnings',[]))
