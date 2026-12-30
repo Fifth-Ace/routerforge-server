@@ -5357,8 +5357,13 @@ def prepare_runtime(src,dst,remote,job,units):
             call('systemctl','unmask',unit)
     # Retry/activation must use the measured port bindings, including native
     # AWG interfaces that are not represented by a standard *.conf.
-    backup.atomic_json(job/'source.json',src)
-    backup.atomic_json(job/'target.json',dst)
+    # ``job`` is optional for the inventory-only/runtime probe path (and is
+    # deliberately omitted by callers that do not own a migration yet).  Do
+    # not turn that read-only probe into a persistence failure; normal
+    # migration jobs always provide the directory and retain the bindings.
+    if job is not None:
+        backup.atomic_json(job/'source.json',src)
+        backup.atomic_json(job/'target.json',dst)
 
 
 
