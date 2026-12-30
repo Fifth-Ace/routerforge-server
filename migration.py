@@ -197,16 +197,29 @@ def disk_accounting(job,state=None,view=None):
     else:
         estimated_peak=max(current_used,int(baseline)+int(stage)+int(rollback)+int(temporary)+swap,
                            int(baseline)+int(published)+int(rollback)+int(temporary)+swap)
+    completed=state.get('phase')=='done'
     reclaimable=0 if state.get('cleanupAccepted') else stage+rollback
+    # A completed migration no longer has a capacity reservation.  Keep the
+    # measured component accounting and reclaimable artifacts, but do not
+    # present the preflight peak/deficit as a current requirement.  This also
+    # prevents baseline + incoming from being counted a second time after the
+    # cutover has already been accepted.
+    if completed:
+        estimated_peak=current_used
+        required_free=0
+        deficit=0
+    else:
+        required_free=max(0,(incoming if state.get('spaceEfficient') else stage)+rollback+rollback_estimate+temporary+swap)
+        deficit=max(0,estimated_peak-(root.get('total') or estimated_peak))
     return dict(measuredAt=time.time(),total=root.get('total'),used=current_used,free=root.get('free'),
                 existing=int(baseline),incoming=int(incoming),staging=stage,
                 published=int(published),rollback=rollback,temporary=temporary,
                 managedSwap=swap,estimatedPeak=estimated_peak,
-                requiredFree=max(0,(incoming if state.get('spaceEfficient') else stage)+rollback+rollback_estimate+temporary+swap),
+                requiredFree=required_free,
                 reclaimable=reclaimable,cleanupReady=bool(
                     state.get('phase')=='done' and view.get('accepted') and view.get('reportReady')),
                 rollbackEstimate=rollback_estimate,
-                deficit=max(0,estimated_peak-(root.get('total') or estimated_peak)))
+                deficit=deficit)
 
 
 def refresh_disk_accounting(job,state):
@@ -5905,11 +5918,18 @@ def api_rpc(req,engine=None):
         return {'requested':True}
     if op=='cleanup':
         status=api_status()
-        require(req.get('id')==status.get('id') and 'cleanup' in status.get('actions',[]) and not status.get('active'),
+        require(req.get('id')==status.get('id') and not status.get('active'),
                 'MIGRATION_STALE')
         with migration_lock(ROOT),recovery_target_lock(ROOT):
             state=api_read(ROOT/'current.json')
             require(state.get('id')==status.get('id'),'MIGRATION_STALE')
+            # Cleanup is an explicit, idempotent post-acceptance operation.
+            # A repeated click must report the current disk state rather than
+            # becoming a stale-action error after the first successful pass.
+            if state.get('cleanupAccepted'):
+                refresh_disk_accounting(ROOT/state['id'],state)
+                return dict(cleaned=True,removed=[],disk=api_read(ROOT/state['id']/'presentation.json').get('disk',{}))
+            require('cleanup' in status.get('actions',[]),'MIGRATION_STALE')
             removed=cleanup_migration_artifacts(ROOT/state['id'],state)
             return dict(cleaned=True,removed=removed,disk=api_read(ROOT/state['id']/'presentation.json').get('disk',{}))
     require(op in API_ACTIONS or op=='check','MIGRATION_ACTION')

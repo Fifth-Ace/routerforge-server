@@ -42,6 +42,21 @@ class MigrationPresentation(unittest.TestCase):
             self.assertEqual(disk['free'],11*2**30)
             self.assertEqual(disk['staging'],22*2**30)
 
+    def test_completed_disk_accounting_drops_preflight_reservation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            job=Path(temp)/('b'*32);job.mkdir()
+            state=dict(spaceEfficient=False,diskBaseline=dict(used=47*2**30),plannedBytes=22*2**30,
+                       phase='done',published=True)
+            view=dict(accepted=True,reportReady=True,planned=22*2**30)
+            with patch.object(m,'disk_snapshot',return_value=dict(total=58*2**30,used=47*2**30,free=11*2**30)), \
+                 patch.object(m,'disk_path_bytes',side_effect=lambda path: 22*2**30 if str(path).endswith('stage') else 0), \
+                 patch.object(m,'managed_swap_bytes',return_value=int(4.1*2**30)):
+                disk=m.disk_accounting(job,state,view)
+            self.assertEqual(disk['estimatedPeak'],47*2**30)
+            self.assertEqual(disk['requiredFree'],0)
+            self.assertEqual(disk['deficit'],0)
+            self.assertEqual(disk['reclaimable'],22*2**30)
+
 
     def test_same_size_direct_capacity_uses_delta_and_rollback_overhead(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(m,'ROOT',Path(temp)):
@@ -100,6 +115,35 @@ class MigrationPresentation(unittest.TestCase):
             self.assertIn('stage',removed)
             self.assertFalse((job/'stage').exists())
             self.assertTrue(state['cleanupAccepted'])
+
+    def test_cleanup_is_idempotent_after_first_pass(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)):
+            root=Path(temp);job=root/('c'*32);job.mkdir()
+            (job/'stage').mkdir();(job/'stage'/'payload').write_text('x')
+            state=dict(id=job.name,phase='done',cleanupAccepted=False)
+            m.view_update(job,accepted=True,reportReady=True)
+            with patch.object(m,'disk_snapshot',return_value=dict(total=1,used=1,free=0)), \
+                 patch.object(m,'disk_path_bytes',return_value=0),patch.object(m,'managed_swap_bytes',return_value=0):
+                self.assertEqual(m.cleanup_migration_artifacts(job,state),['stage'])
+                self.assertEqual(m.cleanup_migration_artifacts(job,state),[])
+            self.assertTrue(m.api_read(job/'presentation.json')['cleanup']['verified'])
+
+    def test_cleanup_rpc_is_idempotent_without_source_credentials(self):
+        import backup
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)):
+            root=Path(temp);ident='d'*32;job=root/ident;job.mkdir()
+            (job/'stage').mkdir();(job/'stage'/'payload').write_text('x')
+            backup.atomic_json(root/'current.json',dict(id=ident,phase='done',source_live=True,cleanupAccepted=False))
+            backup.atomic_json(root/'api.json',dict(running=False,started=0,ended=0))
+            backup.atomic_json(job/'presentation.json',dict(accepted=True,reportReady=True,planned=1))
+            with patch.object(m,'disk_snapshot',return_value=dict(total=10,used=5,free=5)), \
+                 patch.object(m,'disk_path_bytes',return_value=0),patch.object(m,'managed_swap_bytes',return_value=0):
+                first=m.api_rpc(dict(action='migration-cleanup',id=ident))
+                second=m.api_rpc(dict(action='migration-cleanup',id=ident))
+            self.assertTrue(first['cleaned'])
+            self.assertEqual(first['removed'],['stage'])
+            self.assertEqual(second['removed'],[])
+            self.assertEqual(second['disk']['reclaimable'],0)
 
     def test_provider_replacement(self):
         def command(*args):
