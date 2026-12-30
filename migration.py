@@ -98,7 +98,10 @@ def api_hosts(src,dst,remote,stage,platforms):
             ufw=('Status: active' in data['ufw']) if data.get('ufw') else None,
             routeCount=len(data['routes'].splitlines()) if 'routes' in data else None,
             ruleCount=len(data['rules'].splitlines()) if 'rules' in data else None)
-    result['destination']['free']=shutil.disk_usage(stage).free
+    # ``stage`` may live on a different mount and is not the destination's
+    # available capacity.  Report the actual target filesystem here; detailed
+    # migration accounting is refreshed separately once a job exists.
+    result['destination']['free']=shutil.disk_usage(Path('/')).free
     return result
 
 
@@ -123,6 +126,114 @@ def view_update(job,**fields):
     data=api_read(path)
     data.update(fields)
     backup.atomic_json(path,data)
+
+
+def disk_path_bytes(path):
+    """Best-effort byte accounting for a local migration artifact."""
+    path=Path(path)
+    if not path.exists() or path.is_symlink():return 0
+    try:
+        value=call('du','-sx','-B1','--',str(path)).split()[0]
+        return int(value)
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+        return 0
+
+
+def disk_snapshot(path=Path('/')):
+    import shutil
+    try:
+        usage=shutil.disk_usage(path)
+        return dict(total=usage.total,used=usage.used,free=usage.free)
+    except OSError:
+        return dict(total=None,used=None,free=None)
+
+
+def managed_swap_bytes():
+    total=0
+    try:text=Path('/proc/swaps').read_text(errors='replace')
+    except OSError:return 0
+    for line in text.splitlines()[1:]:
+        fields=line.split()
+        if len(fields)<5 or not fields[0].startswith('/var/lib/routerforge-server/swap/'):
+            continue
+        try:total+=int(fields[2])*1024
+        except ValueError:continue
+    return total
+
+
+def disk_accounting(job,state=None,view=None):
+    """Return live destination accounting without deleting anything.
+
+    ``used`` is the complete destination filesystem usage.  The component
+    fields are intentionally separate so the UI cannot present stage free
+    space as if it were the host's available space.
+    """
+    state=state or {}
+    view=view or api_read(Path(job)/'presentation.json')
+    job=Path(job)
+    root=disk_snapshot(Path('/'))
+    stage=0 if state.get('spaceEfficient') else disk_path_bytes(job/'stage')
+    rollback=sum(disk_path_bytes(job/name) for name in
+                 (('direct-rollback',) if state.get('spaceEfficient') else
+                  ('original','clone-rollback','activation-rollback','prior-stage')))
+    rollback_estimate=int(state.get('directRollbackEstimate',0) or 0) if state.get('spaceEfficient') else 0
+    job_total=disk_path_bytes(job)
+    temporary=max(0,job_total-stage-rollback)
+    baseline=(state.get('diskBaseline') or {}).get('used')
+    if not isinstance(baseline,(int,float)):baseline=root.get('used') or 0
+    incoming=view.get('planned',state.get('plannedBytes',0))
+    if not isinstance(incoming,(int,float)):incoming=0
+    published=0 if state.get('spaceEfficient') else (incoming if state.get('published') else 0)
+    swap=managed_swap_bytes()
+    current_used=root.get('used') or 0
+    # Stage and rollback are already included in current_used.  The peak is
+    # therefore the larger of measured usage and the conservative preflight
+    # estimate for the next operation, never a hidden reservation.
+    if state.get('spaceEfficient'):
+        # Direct mode never reserves a second complete source tree.  The
+        # incoming payload is streamed into the fenced destination and only
+        # files overwritten by this operation are retained for rollback.
+        estimated_peak=max(current_used,int(baseline)+int(incoming)+int(rollback)+rollback_estimate+int(temporary)+swap)
+    else:
+        estimated_peak=max(current_used,int(baseline)+int(stage)+int(rollback)+int(temporary)+swap,
+                           int(baseline)+int(published)+int(rollback)+int(temporary)+swap)
+    reclaimable=0 if state.get('cleanupAccepted') else stage+rollback
+    return dict(total=root.get('total'),used=current_used,free=root.get('free'),
+                existing=int(baseline),incoming=int(incoming),staging=stage,
+                published=int(published),rollback=rollback,temporary=temporary,
+                managedSwap=swap,estimatedPeak=estimated_peak,
+                requiredFree=max(0,(incoming if state.get('spaceEfficient') else stage)+rollback+rollback_estimate+temporary+swap),
+                reclaimable=reclaimable,cleanupReady=bool(
+                    state.get('phase')=='done' and view.get('accepted') and view.get('reportReady')),
+                rollbackEstimate=rollback_estimate,
+                deficit=max(0,estimated_peak-(root.get('total') or estimated_peak)))
+
+
+def refresh_disk_accounting(job,state):
+    view=api_read(Path(job)/'presentation.json')
+    view_update(job,disk=disk_accounting(job,state,view))
+
+
+def cleanup_migration_artifacts(job,state):
+    """Explicit, post-acceptance cleanup; rollback is retained beforehand."""
+    import shutil
+    job=Path(job)
+    view=api_read(job/'presentation.json')
+    require(state.get('phase')=='done' and view.get('accepted') and view.get('reportReady'),
+            'MIGRATION_CLEANUP_NOT_READY')
+    removed=[]
+    for name in ('stage','prior-stage','original','clone-rollback','activation-rollback','direct-rollback',
+                 'direct-manifest','direct-rollback-manifest','clone-dpkg','builds'):
+        path=job/name
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+            removed.append(name)
+    state['cleanupAccepted']=True
+    import backup
+    backup.atomic_json(ROOT/'current.json',state)
+    refresh_disk_accounting(job,state)
+    view_update(job,cleanup=dict(verified=True,removed=removed,at=time.time()))
+    return removed
 
 
 def activity(job,operation,detail=''):
@@ -199,6 +310,13 @@ def inventory(cmd,platform=None):
         'routes':'ip route show table all',
         'units':'systemctl list-units --type=service,timer,socket --state=active --plain --no-pager'
     }.items()}
+    # Keep the historical IPv4 fields for older operations, but retain the
+    # family-specific snapshots needed to restore IPv6 policy routing without
+    # accidentally copying the host's main/default tables.
+    for family in (4,6):
+        flag='-'+str(family)
+        data['rules'+str(family)] = cmd('ip',flag,'rule','show')
+        data['routes'+str(family)] = cmd('ip',flag,'route','show','table','all')
     clean_host(data)
     return data
 
@@ -797,6 +915,98 @@ def up_interfaces(cmd):
     return {name for name,_,flags,_ in network_links(rows) if name and 'UP' in flags}
 
 
+VPN_NAME = re.compile(r'^(?:awg|tun|tap|wg)[\w.-]*$')
+
+
+def vpn_interfaces(cmd):
+    """Return VPN-like links without consulting process ownership.
+
+    WireGuard/AmneziaWG sockets are kernel-owned and therefore commonly have
+    no PID in ``ss``.  Link identity is the stable part of the evidence.
+    """
+    try:
+        rows=json.loads(cmd('ip','-j','-d','link','show'))
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+        return set()
+    return {name for name,kind,_,_ in network_links(rows)
+            if name and (kind in ('tun','tap','wireguard','amneziawg') or VPN_NAME.fullmatch(name))}
+
+
+def vpn_port_metadata(cmd,vpn):
+    """Map current VPN listen ports to interfaces and fixed/dynamic policy.
+
+    ``wg/awg show ... dump`` gives the kernel's current listen port.  The
+    configuration probe is deliberately metadata-only: it reports only an
+    interface name and ListenPort, never private keys or peer configuration.
+    Missing ListenPort means the interface is allowed to use an auto-bound
+    port; it is not inferred from a numeric range or from absent PIDs.
+    """
+    vpn=set(vpn or ())
+    result={}
+    if not vpn:return result
+    probe=r'''
+for root in /etc/wireguard /etc/amnezia /etc/amneziawg; do
+  for file in "$root"/*.conf; do
+    test -f "$file" || continue
+    name=${file##*/}; name=${name%.conf}
+    port=$(sed -n -E 's/^[[:space:]]*[Ll]isten[Pp]ort[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$file" | head -n1)
+    if test -n "$port"; then printf '%s\t%s\tfixed\n' "$name" "$port"; else printf '%s\t0\tdynamic\n' "$name"; fi
+  done
+done
+'''
+    try:
+        for line in cmd('sh','-c',probe).splitlines():
+            fields=line.split('\t')
+            if len(fields)!=3 or fields[0] not in vpn or not re.fullmatch(r'\d{1,5}',fields[1]):
+                continue
+            port=int(fields[1])
+            if not 0<=port<=65535:continue
+            result[fields[0]]=dict(port=port,kind=fields[2])
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+        pass
+    # Prefer awg for AmneziaWG, then wireguard.  Some installations expose
+    # only one of these commands, and a failed probe is not a reason to reject
+    # an otherwise valid inventory.
+    for tool in ('awg','wg'):
+        try:text=cmd(tool,'show','all','dump')
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):continue
+        for line in text.splitlines():
+            fields=line.split()
+            if len(fields)<5 or fields[0] not in vpn:continue
+            try:port=int(fields[4])
+            except ValueError:continue
+            if not 0<=port<=65535:continue
+            row=result.setdefault(fields[0],dict(port=0,kind='dynamic'))
+            row['current']=port
+            if row.get('kind')=='fixed' and row.get('port'):continue
+            row['port']=port
+        if result:break
+    return result
+
+
+def classify_vpn_ports(cmd,ports,vpn=None):
+    """Attach non-secret interface/policy metadata to live UDP endpoints."""
+    vpn=set(vpn if vpn is not None else vpn_interfaces(cmd))
+    metadata=vpn_port_metadata(cmd,vpn)
+    result=[]
+    for family,proto,address,port,owners in ports:
+        row=dict(family=family,proto=proto,address=address,port=port,
+                 owners=list(owners),interface='',kind='unknown')
+        if proto=='udp':
+            matches=[(name,meta) for name,meta in metadata.items()
+                     if meta.get('current',meta.get('port'))==port]
+            if len(matches)==1:
+                name,meta=matches[0]
+                row['interface']=name
+                row['kind']='fixed' if meta.get('kind')=='fixed' else 'dynamic'
+            elif owners and not all(x in ('sshd','sshd-session') or infrastructure(x) for x in owners):
+                row['kind']='fixed'
+        elif owners:
+            row['kind']='fixed'
+        result.append(row)
+    return result
+
+
 def dns_report(src,dst):
     lines = []
     for family,key in [('A','public_ipv4'),('AAAA','public_ipv6')]:
@@ -1168,8 +1378,9 @@ def ssh_listeners(cmd):
 def runtime_snapshot(cmd,src):
     links = json.loads(cmd('ip','-j','-d','link','show'))
     vpn = sorted(name for name,kind,_,_ in network_links(links) if name and (
-        kind in ('tun','tap','wireguard','amneziawg') or re.fullmatch(r'(?:awg|tun|tap|wg)\d+',name)))
-    result = dict(vpn=vpn,ports=[],tables=[],firewall=firewall_snapshot(cmd),fixed_bindings=True)
+        kind in ('tun','tap','wireguard','amneziawg') or VPN_NAME.fullmatch(name)))
+    result = dict(vpn=vpn,ports=[],tables=[],routing=[],port_bindings=[],
+                  firewall=firewall_snapshot(cmd),fixed_bindings=True)
     for family in (4,6):
         flag = '-'+str(family)
         routes = cmd('ip',flag,'route','show','table','all')
@@ -1179,6 +1390,16 @@ def runtime_snapshot(cmd,src):
             table = re.search(r'\btable ([\w.-]+)',line)
             if dev and dev[1] in vpn and table and table[1] not in ('local','default','main','255','254','253'):
                 result['tables'].append([family,table[1],dev[1],bool(re.search(r'\blookup '+re.escape(table[1])+r'\b',rules))])
+        # Capture the complete application table and its selectors.  The
+        # output of ``ip route show table N`` intentionally omits ``table N``;
+        # network() adds it back when replaying the route on the destination.
+        for table in sorted({row[1] for row in result['tables'] if row[0]==family}):
+            table_rows=cmd('ip',flag,'route','show','table',table).splitlines()
+            table_rules=[line for line in rules.splitlines()
+                         if re.search(r'\b(?:lookup|table) '+re.escape(table)+r'\b',line)]
+            for dev in sorted({row[2] for row in result['tables'] if row[0]==family and row[1]==table}):
+                result['routing'].append(dict(family=family,table=table,dev=dev,
+                                              routes=table_rows,rules=table_rules))
         # INET_DIAG_BC_AUTO checks SOCK_BINDPORT_LOCK, not a high-port cutoff.
         automatic = live_ports(cmd,family,True)
         for proto,address,port,owners in live_ports(cmd,family):
@@ -1191,6 +1412,7 @@ def runtime_snapshot(cmd,src):
             if proto=='udp' and not owners and not vpn:
                 continue
             result['ports'].append([family,proto,address,port,owners])
+    result['port_bindings']=classify_vpn_ports(cmd,result['ports'],vpn)
     return result
 
 
@@ -1392,6 +1614,28 @@ def enable_ufw(ports,config,imported=False):
     require(set(ports)<=set(ssh_listeners(call)),'SSH listener lost')
 
 
+def _binding_for(bindings,row):
+    family,proto,address,port,owners=row
+    return next((item for item in bindings
+                 if item.get('family')==family and item.get('proto')==proto
+                 and item.get('address')==address and item.get('port')==port),None)
+
+
+def _dynamic_binding_present(cmd,expected,current,meta):
+    """Prove a changed listen port belongs to the same auto-bound interface."""
+    interface=meta.get('interface','') if meta else ''
+    if not interface:return False
+    current_vpn=vpn_interfaces(cmd)
+    if interface not in current_vpn:return False
+    current_meta=classify_vpn_ports(cmd,current,current_vpn)
+    for row in current_meta:
+        if (row.get('proto')=='udp' and row.get('interface')==interface and
+                row.get('kind')=='dynamic' and row.get('family')==expected[0] and
+                row.get('address') in (expected[2],'*','0.0.0.0','::')):
+            return True
+    return False
+
+
 def runtime_errors(src,dst,cmd=None):
     cmd = cmd or call
     expected = src['runtime']
@@ -1412,7 +1656,11 @@ def runtime_errors(src,dst,cmd=None):
         if policy and not re.search(r'\blookup '+re.escape(table)+r'\b',rules):
             errors.append('policy '+table)
     endpoints = {f:[row for row in live_ports(cmd,f) if not transport_endpoint(row[3])] for f in (4,6)}
-    if expected.get('fixed_bindings'):
+    # Do not globally discard ownerless UDP endpoints.  A kernel-owned VPN
+    # listener is valid evidence; only a per-interface dynamic binding may
+    # move to another port.
+    bindings=expected.get('port_bindings',[])
+    if expected.get('fixed_bindings') and not bindings:
         for family,rows in endpoints.items():
             automatic = live_ports(cmd,family,True)
             endpoints[family] = [row for row in rows if row[0]!='udp' or not row[3] or row not in automatic]
@@ -1431,6 +1679,10 @@ def runtime_errors(src,dst,cmd=None):
             target = dst['public_ipv6'][0]
         if not any(p==proto and n==port and a in (target,'*','0.0.0.0','::')
                    for p,a,n,_ in endpoints[family]):
+            meta=_binding_for(bindings,(family,proto,addr,port,owners))
+            if meta and meta.get('kind')=='dynamic' and _dynamic_binding_present(
+                    cmd,(family,proto,addr,port,owners),endpoints[family],meta):
+                continue
             if proto=='udp' and owners and replacements.get(family):
                 row = next((r for r in replacements[family] if r[1]==addr and set(r[3])==set(owners)),None)
                 if row:
@@ -2276,6 +2528,30 @@ def docker_ready(cmd):
     raise ValueError('Docker API unavailable')
 
 
+def _target_vpn_baseline(state):
+    target=api_read(ROOT/state['id']/'target.json') if state.get('id') else {}
+    return set(target.get('vpn_baseline',[])) if isinstance(target.get('vpn_baseline',[]),list) else set()
+
+
+def cleanup_created_vpn(state,src):
+    """Remove only VPN links first observed during this migration attempt."""
+    expected=set((src.get('runtime') or {}).get('vpn',[]))
+    baseline=_target_vpn_baseline(state)
+    try:current=vpn_interfaces(call)
+    except Exception:return
+    created=set(state.get('targetVpnCreated',[]))
+    if not created and baseline:
+        created=(current-baseline)&expected
+        if created:
+            state['targetVpnCreated']=sorted(created)
+    failures=[]
+    for dev in sorted(created-baseline):
+        if not VPN_NAME.fullmatch(dev) or dev not in current:continue
+        try:call('ip','link','del','dev',dev)
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):failures.append(dev)
+    if failures:raise ValueError('VPN rollback incomplete: '+', '.join(failures))
+
+
 def stop_destination(s,src):
     if s.get('fullRoot'):clone_user_services(ROOT/s['id'],False)
     if management_https():
@@ -2299,6 +2575,11 @@ def stop_destination(s,src):
         docker_ready(call)
         stop_containers(call)
     control(call,[u for u in loaded if u not in triggers],True,s['id'])
+    # A stopped awg-quick service can leave a kernel-owned interface behind
+    # when activation was interrupted between link creation and ExecStop.
+    # Remove only links absent from the destination baseline and belonging to
+    # the source VPN set; unrelated VPN, SSH and host routes remain untouched.
+    cleanup_created_vpn(s,src)
     if docker:
         require(not call('sh','-c',"ps -eo args= | grep '[c]ontainerd-shim.*-namespace moby ' || true").strip(),
                 'Docker containers may still be running on target')
@@ -2420,11 +2701,21 @@ def recover_source(s,src,remote,phase):
     # Keep the destination fenced until the next explicit cutover.
     phase('recovering')
     stop_destination(s,src)
+    # Undo only route/rule operations recorded by this migration.  The
+    # journal is empty for legacy operations, so recovery remains compatible
+    # with older migration IDs.
+    network_error=None
+    try:
+        network(ROOT/s['id'],src,{},True)
+    except (OSError,ValueError,RuntimeError,subprocess.CalledProcessError) as error:
+        network_error=error
     if 'runtime' in src:
         try:
             firewall_restore(ROOT/s['id'])
         except (OSError,ValueError,subprocess.CalledProcessError) as error:
             print('Target firewall rollback incomplete:',type(error).__name__,flush=True)
+    if network_error is not None:
+        raise ValueError('Network rollback incomplete: '+str(network_error)) from network_error
     restore_source(s,src,remote,start=not s.get('source_live'))
     s.update(fenced=False,docker_frozen=False,sourceStopped=False,quiescing=False,source_recovered=True,source_live=True)
     job=ROOT/s['id']
@@ -3226,7 +3517,7 @@ def publish_workloads(s,src,dst,enabled,job,phase,api):
     import backup
     enabled=workloads(enabled)
     s['units']=workloads(s['units'])
-    if not s.get('fullRoot') and not s.get('releasing') and src.get('portable'):
+    if not s.get('fullRoot') and not s.get('directDeployment') and not s.get('releasing') and src.get('portable'):
         portable_apps(job,s['paths'],True)
     if not s.get('releasing') and api_read(job/'presentation.json').get('repairRequired'):
         s['defer']=True
@@ -3245,7 +3536,7 @@ def publish_workloads(s,src,dst,enabled,job,phase,api):
         s['guarded']=target_units(sorted(set(enabled)|set(s['units'])))
         backup.atomic_json(ROOT/'current.json',s)
         activation_guards(s,enabled,True)
-    if not s.get('fullRoot'):dispatch(s)
+    if not s.get('fullRoot') and not s.get('directDeployment'):dispatch(s)
     if not hold and management_https():
         import https_api
         https_api.release(job)
@@ -3265,7 +3556,7 @@ def publish_workloads(s,src,dst,enabled,job,phase,api):
     if s.get('releasing'):
         activation_guards(s,s.get('guarded',[]),False)
         if api:view_update(job,activationPending=False)
-    if not s.get('fullRoot'):import_logical(job,src)
+    if not s.get('fullRoot') and not s.get('directDeployment'):import_logical(job,src)
     s.pop('releasing',None)
     phase('start')
     return True
@@ -3761,7 +4052,65 @@ def clone_platform(pair):
             and a.get('version')==b.get('version') and a.get('arch')==b.get('arch')=='x86_64')
 
 
-def clone_exclusions(remote):
+DIRECT_EXTRA_EXCLUSIONS = (
+    '/var/lib/dpkg','/var/lib/apt','/etc/apt','/usr/lib/modules','/var/lib/dkms',
+    '/usr/src','/boot','/etc/cloud','/var/lib/cloud')
+
+
+def validate_disk_exclusions(values,candidates=()):
+    allowed={str(x.get('path')) for x in candidates if isinstance(x,dict) and isinstance(x.get('path'),str)}
+    result=[]
+    for value in values or ():
+        require(isinstance(value,str) and re.fullmatch(r'/[A-Za-z0-9][A-Za-z0-9_./@:+-]{0,255}',value),
+                'MIGRATION_DISK_EXCLUSION')
+        path=str(PurePosixPath(value))
+        require(path==value and path not in ('/','/etc','/var','/opt','/home','/root'),
+                'MIGRATION_DISK_EXCLUSION')
+        if allowed:require(path in allowed,'MIGRATION_DISK_EXCLUSION_NOT_ANALYZED')
+        result.append(path)
+    return sorted(set(result),key=lambda x:(len(x),x))
+
+
+def disk_candidates(remote):
+    """Read-only hints for optional cache/log cleanup; never excludes by itself."""
+    paths=('/opt/lucx-country-patch','/var/log','/root/.cache','/root/go',
+           '/var/backups','/opt/backups','/var/lib/routerforge-server/backups')
+    try:
+        text=remote('sh','-c','for p in "$@"; do test -e "$p" && du -sx -B1 -- "$p" 2>/dev/null || true; done','rfs',*paths)
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+        return []
+    result=[]
+    for line in text.splitlines():
+        fields=line.split('\t',1)
+        if len(fields)!=2:fields=line.split(None,1)
+        if len(fields)!=2 or not fields[0].isdigit():continue
+        path=fields[1].strip()
+        if path in paths:result.append(dict(path=path,bytes=int(fields[0])))
+    return sorted(result,key=lambda row:(-row['bytes'],row['path']))
+
+
+def estimate_remote_bytes(remote,paths):
+    values=[]
+    for start in range(0,len(paths),64):
+        batch=[p for p in paths[start:start+64] if isinstance(p,str) and p.startswith('/')]
+        if not batch:continue
+        try:text=remote('sh','-c','total=0; for p in "$@"; do test -e "$p" || continue; n=$(du -sx -B1 -- "$p" 2>/dev/null | awk "NR==1{print \\$1}"); case "$n" in (*[!0-9]*|"") continue;; esac; total=$((total+n)); done; echo "$total"','rfs',*batch)
+        except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):continue
+        for line in text.splitlines():
+            if line.strip().isdigit():values.append(int(line.strip()))
+    # ``du`` reports one row per selected root.  Duplicate nested roots are
+    # removed by discover(), but retain the defensive maximum instead of
+    # claiming a smaller requirement when a remote implementation aggregates.
+    return sum(values)
+
+
+def apply_disk_exclusions(paths,excluded):
+    excluded=tuple(PurePosixPath(x) for x in excluded or ())
+    return [path for path in paths if not any(PurePosixPath(path)==root or root in PurePosixPath(path).parents
+                                              for root in excluded)]
+
+
+def clone_exclusions(remote,selected=()):
     import backup
     # Inspect the actual mount tree on each pass. Do not use -x: /home,
     # /srv and application volumes can be separate persistent filesystems.
@@ -3779,7 +4128,194 @@ def clone_exclusions(remote):
         if kind in temporary or (kind=='overlay' and path.endswith('/merged')) or (
                 kind=='squashfs' and path.startswith('/snap/')):
             excluded.add(path)
+    excluded.update(validate_disk_exclusions(selected))
     return sorted(excluded)
+
+
+def direct_exclusions(remote,selected=()):
+    """Protected paths for same-size deployment into the live destination."""
+    excluded=set(clone_exclusions(remote,selected))
+    excluded.update(CLONE_HOST)
+    excluded.update(DIRECT_EXTRA_EXCLUSIONS)
+    # These are selectively copied by the bounded auxiliary pass when needed.
+    excluded.update(FIREWALL_FILES)
+    return sorted(excluded)
+
+
+def direct_manifest(job,paths):
+    manifest=Path(job)/'direct-manifest'
+    safe=[]
+    for path in sorted(set(paths)):
+        require(isinstance(path,str) and path.startswith('/') and '..' not in PurePosixPath(path).parts,
+                'MIGRATION_PATH')
+        safe.append(path.lstrip('/') or '.')
+    manifest.write_text(''.join(x+'\n' for x in safe))
+    return manifest
+
+
+def direct_sync(ssh,peer,job,paths,remote,final=False):
+    """Stream selected source paths into the fenced destination.
+
+    Unlike full staging this never creates a second source tree. Rsync's
+    backup-dir contains only files actually replaced by this attempt, forming
+    the selective rollback journal. No destination-only files are deleted.
+    """
+    from backup import RECOVERY_RSYNC
+    job=Path(job)
+    manifest=direct_manifest(job,paths)
+    rollback=job/'direct-rollback'
+    rollback.mkdir(mode=0o700,exist_ok=True)
+    state=api_read(job.parent/'current.json')
+    excluded=direct_exclusions(remote,state.get('diskExclusions',[]))
+    args=[*RECOVERY_RSYNC,'--relative','--partial','--checksum','--no-implied-dirs',
+          '--files-from='+str(manifest),'--backup','--backup-dir='+str(rollback),
+          '--timeout=120','--stats','--outbuf=L',*clone_filters(excluded),
+          '-e',shlex.join(ssh),peer+':/','/']
+    state=api_read(job.parent/'current.json')
+    run=state.get('apiRun') if state.get('id')==job.name and '-F' in ssh else None
+    if run:
+        actions=['pause'] if final else ['pause','stop'] if state.get('phase')=='initial' else []
+        with sync_lock(job):
+            import backup
+            backup.atomic_json(job/'sync.json',dict(run=run,actions=actions))
+    try:
+        result=api_transfer(args,job,None)
+    finally:
+        request=api_read(job/'sync.json').get('request') if run else None
+        if run:
+            with sync_lock(job):
+                import backup
+                backup.atomic_json(job/'sync.json',{})
+        if request:raise TransferStopped(request)
+    if result.returncode:raise RuntimeError('Direct deployment transfer failed (rc=%s)'%result.returncode)
+    state=api_read(job.parent/'current.json')
+    view=api_read(job/'presentation.json')
+    received=result.stdout.get('Total bytes received',0) if isinstance(result.stdout,dict) else 0
+    transferred=result.stdout.get('Total transferred file size',0) if isinstance(result.stdout,dict) else 0
+    backup_manifest=job/'direct-rollback-manifest'
+    if rollback.is_dir():
+        backup_manifest.write_text(''.join(str(p.relative_to(rollback))+'\n' for p in rollback.rglob('*')
+                                           if p.is_file() or p.is_symlink()))
+    view_update(job,received=view.get('received',0)+received,transferred=view.get('transferred',0)+transferred,
+                directMode=True,stagingBytes=0,rollbackBytes=disk_path_bytes(rollback))
+    refresh_disk_accounting(job,state)
+    return result
+
+
+def direct_adapt(job,src,dst,paths):
+    issues=set();tracked=set();mapping=address_map(src,dst)
+    for name in paths:
+        path=Path(name)
+        if not path.exists() or path.is_symlink() or path.parent.resolve()!=path.parent:continue
+        tree=path.rglob('*') if path.is_dir() else (path,)
+        for file in tree:
+            if file.is_symlink() or not file.is_file():continue
+            if adapt(file,src.get('route',''),dst.get('route',''),issues,mapping):
+                tracked.add(str(file))
+    backup.atomic_json(Path(job)/'review-files.json',sorted(tracked))
+    backup.atomic_json(Path(job)/'review.json',[(p,n) for p,n in sorted(issues)])
+    if issues:
+        view=api_read(Path(job)/'presentation.json')
+        view_update(job,repairRequired=sorted(set(view.get('repairRequired',[]))))
+
+
+def restore_direct_rollback(job):
+    from backup import RECOVERY_RSYNC
+    rollback=Path(job)/'direct-rollback'
+    if not rollback.is_dir():return []
+    manifest=Path(job)/'direct-rollback-manifest'
+    rows=[str(path.relative_to(rollback)) for path in rollback.rglob('*')
+          if path.is_file() or path.is_symlink()]
+    if rows:
+        manifest.write_text(''.join(row+'\n' for row in rows))
+        call(*RECOVERY_RSYNC,'--relative','--files-from='+str(manifest),str(rollback)+'/', '/')
+    return rows
+
+
+def direct_capacity_check(job,state):
+    view=api_read(Path(job)/'presentation.json')
+    disk=disk_accounting(job,state,view)
+    view_update(job,disk=disk)
+    # This is an actual direct-deployment capacity gate: there is no hidden
+    # second source tree to make the check pass after the copy starts.
+    require((disk.get('free') or 0)>=disk.get('requiredFree',0)+256*2**20,
+            'MIGRATION_INSUFFICIENT_SPACE')
+    return disk
+
+
+def direct_delta(ssh,peer,job,paths,remote):
+    """Measure changed bytes against the live destination without staging."""
+    from backup import RECOVERY_RSYNC
+    job=Path(job)
+    manifest=direct_manifest(job,paths)
+    state=api_read(job.parent/'current.json')
+    excluded=direct_exclusions(remote,state.get('diskExclusions',[]))
+    itemized=[]
+    args=[*RECOVERY_RSYNC,'--relative','--dry-run','--checksum','--no-implied-dirs',
+          '--files-from='+str(manifest),'--itemize-changes','--out-format=%i|%n',
+          '--stats','--outbuf=L',*clone_filters(excluded),
+          '-e',shlex.join(ssh),peer+':/','/']
+    result=api_transfer(args,job,None,scan=True,itemized=itemized)
+    if result.returncode:raise RuntimeError('Direct deployment preflight failed (rc=%s)'%result.returncode)
+    total=result.stdout.get('Total transferred file size',0) if isinstance(result.stdout,dict) else 0
+    # Rsync's backup directory stores only destination entries that are
+    # replaced. New files need incoming space but no rollback copy. Use the
+    # itemized dry-run to keep same-size migrations from reserving a second
+    # complete source tree merely because the source has new files.
+    rollback=0
+    for marker,name in itemized:
+        if marker[0] not in '<>c' or len(marker)<2 or marker[1] not in 'fLDS':continue
+        if '+' in marker[2:]:continue
+        path=Path('/')/name.lstrip('/')
+        try:
+            rollback+=path.lstat().st_size
+        except OSError:
+            continue
+    state['plannedBytes']=int(total or 0)
+    state['directRollbackEstimate']=int(rollback)
+    import backup
+    backup.atomic_json(job.parent/'current.json',state)
+    view_update(job,planned=state['plannedBytes'],directDelta=state['plannedBytes'],
+                directRollbackEstimate=state['directRollbackEstimate'])
+    return state['plannedBytes']
+
+
+def direct_prepare(job,state,src,dst,ssh,peer,remote):
+    """Fence destination applications and stream the bounded initial pass."""
+    import backup
+    if not state.get('directTargetFenced'):
+        target=target_units(sorted(set(src.get('apps',[]))|set(dst.get('apps',[]))))
+        loaded=[u for u in target if call('systemctl','show','--value','-p','LoadState',u).strip()=='loaded']
+        if loaded:
+            # Keep the pre-existing destination state so cancelling before
+            # cutover can restore only services that were running beforehand.
+            state['directTargetUnits']=[u for u in loaded if
+                                        call('systemctl','show','--value','-p','ActiveState',u).strip()=='active']
+            control(call,loaded,True,state['id'])
+        state['directTargetFenced']=True
+        backup.atomic_json(ROOT/'current.json',state)
+    direct_delta(ssh,peer,job,state['paths'],remote)
+    state.update(plannedBytes=api_read(ROOT/'current.json').get('plannedBytes',state.get('plannedBytes',0)),
+                 directRollbackEstimate=api_read(ROOT/'current.json').get('directRollbackEstimate',state.get('directRollbackEstimate',0)))
+    direct_capacity_check(job,state)
+    request=api_read(Path(job)/'sync.json').get('request')
+    if request:raise TransferStopped(request)
+    direct_sync(ssh,peer,job,state['paths'],remote,False)
+    request=api_read(Path(job)/'sync.json').get('request')
+    if request:raise TransferStopped(request)
+    direct_adapt(job,src,dst,state['paths'])
+
+
+def direct_restore_destination(job,state,restart=False):
+    if not state.get('directDeployment'):return
+    restore_direct_rollback(job)
+    if state.get('directTargetFenced'):
+        for unit in target_units(state.get('units',[])):
+            guard=UNIT_DIR/(unit+'.d')/('90-rfs-'+state['id']+'.conf')
+            guard.unlink(missing_ok=True)
+        call('systemctl','daemon-reload')
+        if restart and state.get('directTargetUnits'):
+            control(call,state['directTargetUnits'],False,state['id'])
 
 
 def clone_target_swap(target):
@@ -3830,7 +4366,7 @@ def begin_clone(job,state,src,dst,remote,phase):
                                  (set(active)-set(dst.get('apps',[]))))
     state['units']=list(state['plannedUnits'])
     backup.atomic_json(job/'source.json',src)
-    backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
+    backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote,state.get('diskExclusions',[])))
     view_update(job,prepared=False,accepted=False,reportReady=False,activationPending=False,fullRoot=True)
     phase('initial')
 
@@ -4398,7 +4934,13 @@ def activation_retry(job,s):
     if not (s.get('fullRoot') and s.get('published') and s.get('phase')=='retry'
             and s.get('source_live') and not s.get('fenced') and s.get('paths')==['/']):return False
     error=api_read(job/'presentation.json').get('originalError') or {}
-    return ((s.get('activationRetry') or error.get('phase')=='start' and error.get('op')=='activate') and
+    # ``activationRetry`` was not persisted by early workers.  A durable
+    # publish/start failure is sufficient evidence when the staging and clone
+    # manifests are intact; never force a full 19 GiB recopy merely because
+    # that advisory flag is false.
+    activation_failure=(error.get('phase') in ('publish','start') and
+                        error.get('op') in ('activate','start','resume','retry'))
+    return ((s.get('activationRetry') or activation_failure) and
             all((job/name).is_file() for name in ('clone-plan','clone-ids.json','clone-keep.json',
                                                  'clone-versions.json','clone-packages.json')))
 
@@ -4571,18 +5113,94 @@ def sync_pass(ssh,peer,stage,paths,final,repair=False):
     retry(transfer,(10,12,30,35,255))
 
 
+def _route_tokens(line,table):
+    tokens=shlex.split(line)
+    if not tokens:return []
+    clean=[];skip=False
+    for token in tokens:
+        if skip:
+            skip=False
+            continue
+        if token in ('table','proto'):
+            skip=True
+            continue
+        clean.append(token)
+    # ``proto kernel`` is a property of the source route, not a valid
+    # migration request.  Static route attributes (scope, src, metric, ...)
+    # remain intact.
+    if 'proto' in clean:
+        index=clean.index('proto')
+        clean[index:index+2]=[]
+    if not clean or 'dev' not in clean:return []
+    dev=clean[clean.index('dev')+1] if clean.index('dev')+1<len(clean) else ''
+    if not VPN_NAME.fullmatch(dev):return []
+    clean.extend(['table',str(table)])
+    return clean
+
+
+def _rule_tokens(line,table):
+    tokens=shlex.split(line)
+    if not tokens:return []
+    priority=''
+    if re.fullmatch(r'\d+:',tokens[0]):priority=tokens.pop(0)[:-1]
+    elif re.fullmatch(r'\d+',tokens[0]):priority=tokens.pop(0)
+    if not priority or not re.search(r'\b(?:lookup|table)\s+'+re.escape(str(table))+r'\b',' '.join(tokens)):
+        return []
+    # ip rule accepts the printed selector after an explicit priority.  Keep
+    # every selector (including iif/oif, fwmark, from/to and suppressors).
+    return ['priority',priority,*tokens]
+
+
+def _network_routing(src):
+    runtime=src.get('runtime',{}) if isinstance(src,dict) else {}
+    rows=[]
+    for row in runtime.get('routing',[]) if isinstance(runtime,dict) else []:
+        if not isinstance(row,dict):continue
+        try:family=int(row['family']);table=str(row['table']);dev=str(row['dev'])
+        except (KeyError,TypeError,ValueError):continue
+        if family not in (4,6) or table in ('0','253','254','255','local','main','default') or not VPN_NAME.fullmatch(dev):continue
+        routes=[x for x in row.get('routes',[]) if isinstance(x,str)]
+        rules=[x for x in row.get('rules',[]) if isinstance(x,str)]
+        rows.append((family,table,dev,routes,rules))
+    if rows:return rows
+    tables={(int(f),str(t),str(d)) for f,t,d,_ in runtime.get('tables',[])
+            if str(t) not in ('0','253','254','255','local','main','default') and VPN_NAME.fullmatch(str(d))}
+    for family in (4,6):
+        routes=src.get('routes'+str(family),src.get('routes',''))
+        rules=src.get('rules'+str(family),src.get('rules',''))
+        for line in routes.splitlines():
+            match=re.search(r'\bdev (\S+).*?\btable ([\w.-]+)\b',line)
+            if not match:continue
+            dev,table=match.groups()
+            if (family,table,dev) not in tables:continue
+            rows.append((family,table,dev,[line],rules.splitlines()))
+    return rows
+
+
+def _network_undo(entry):
+    if isinstance(entry,dict):
+        return entry.get('undo')
+    # Journals written before H1 contain command arrays.
+    if not isinstance(entry,list) or not entry:return None
+    if entry[0]=='ufw':
+        return ['ufw','--force','delete',*(entry[2:] if len(entry)>1 and entry[1]=='--force' else entry[1:])]
+    if entry[0]=='iptables':return [*entry[:4],'-D',*entry[5:]]
+    if entry[0]=='ip':
+        if len(entry)>2 and entry[1] in ('-4','-6'):
+            return ['ip',entry[1],entry[2],'del',*entry[3:]]
+        return ['ip',entry[1],'del',*entry[3:]]
+    return None
+
+
 def network(job,src,dst,undo=False):
     import backup
     journal = job/'network.json'
     applied = json.loads(journal.read_text()) if journal.exists() else []
     if undo:
-        for args in reversed(applied):
-            if args[0]=='ufw':
-                call('ufw','--force','delete',*args[1:])
-            elif args[0]=='iptables':
-                call(*args[:4],'-D',*args[5:])
-            else:
-                subprocess.run(['ip',args[1],'del',*args[3:]],check=False)
+        for entry in reversed(applied):
+            command=_network_undo(entry)
+            if command:
+                subprocess.run(command,check=False,stderr=subprocess.DEVNULL)
             applied.pop()
             backup.atomic_json(journal,applied)
         return
@@ -4591,31 +5209,64 @@ def network(job,src,dst,undo=False):
             call(*args)
             applied.append(args)
             backup.atomic_json(journal,applied)
+    def add_ip(command,inverse,kind):
+        call(*command)
+        applied.append(dict(kind=kind,command=command,undo=inverse))
+        backup.atomic_json(journal,applied)
     # Only point-to-point tunnel forwarding. Never replace the host's default policy.
     for line in src.get('forward','').splitlines():
         if not re.fullmatch(r'-A FORWARD -[io] (?:tun|awg|wg)[\w.-]* -j ACCEPT',line):
             continue
         if Path('/sys/class/net',line.split()[3]).exists() and line not in call('iptables','-S','FORWARD').splitlines():
             add(['iptables','-w','-t','filter',*line.split()])
-    for line in src['nat'].splitlines():
+    for line in src.get('nat','').splitlines():
         # Replay tunnel egress only. Do not copy Docker, provider or SSH DNAT chains.
         if not re.fullmatch(r'-A POSTROUTING -s [0-9./]+ -o [\w.-]+ -j MASQUERADE',line):
             continue
-        old,new = (re.search(r'\bdev (\S+)',x['route']) for x in (src,dst))
+        old,new = (re.search(r'\bdev (\S+)',x.get('route','')) for x in (src,dst))
         if old and new:
             line = line.replace(' -o '+old[1]+' ',' -o '+new[1]+' ')
         if line not in call('iptables-save','-t','nat').splitlines():
             add(['iptables','-w','-t','nat',*line.split()])
-    for route in src['routes'].splitlines():
-        # Restrict policy replay to application tunnel tables, never replace main.
-        match = re.fullmatch(r'(default|[\d./]+) dev ((?:tun|awg|wg)[\w.-]*) table (\d+)(?: .*)?',route)
-        if match and int(match[3]) not in (0,253,254,255) and Path('/sys/class/net',match[2]).exists():
-            if route not in call('ip','route','show','table','all').splitlines():
-                add(['ip','route','add',*match[0].split()[:5]])
-            for rule in src['rules'].splitlines():
-                m = re.fullmatch(r'(\d+):\s+from all fwmark ([\da-fx/]+) lookup '+match[3],rule)
-                if m and rule not in call('ip','rule').splitlines():
-                    add(['ip','rule','add','priority',m[1],'fwmark',m[2],'lookup',match[3]])
+    for family,table,dev,routes,rules in _network_routing(src):
+        flag='-'+str(family)
+        # The table belongs to a VPN interface recorded in the source
+        # snapshot.  Never copy a route into main or a provider table.
+        if not Path('/sys/class/net',dev).exists():
+            continue
+        current=call('ip',flag,'route','show','table',table).splitlines()
+        for line in routes:
+            spec=_route_tokens(line,table)
+            if not spec:continue
+            rendered=' '.join(x for x in spec if x not in ('table',str(table)))
+            exact=any(' '.join(_route_tokens(old,table))==' '.join(spec) for old in current)
+            if exact:continue
+            destination=spec[0]
+            conflicts=[old for old in current if old.split() and old.split()[0]==destination]
+            if conflicts and not any(('dev '+dev+' ') in old+' ' for old in conflicts):
+                raise ValueError('ROUTE_CONFLICT IPv'+str(family)+' '+destination+'/'+table)
+            prior=conflicts[0] if conflicts else None
+            command=['ip',flag,'route','replace',*spec]
+            inverse_spec=_route_tokens(prior,table) if prior else spec
+            inverse=['ip',flag,'route','replace' if prior else 'del',*inverse_spec]
+            add_ip(command,inverse,'route')
+            current.append(' '.join(spec))
+        current_rules=call('ip',flag,'rule','show').splitlines()
+        seen=set()
+        for line in rules:
+            spec=_rule_tokens(line,table)
+            if not spec or tuple(spec) in seen:continue
+            seen.add(tuple(spec))
+            normalized=' '.join(spec)
+            if any(normalized==(' '.join(_rule_tokens(old,table))) for old in current_rules):continue
+            priority=spec[1]
+            occupied=[old for old in current_rules if old.split(':',1)[0].strip()==priority]
+            if occupied:
+                raise ValueError('POLICY_RULE_CONFLICT IPv'+str(family)+' '+priority+'/'+table)
+            command=['ip',flag,'rule','add',*spec]
+            inverse=['ip',flag,'rule','del',*spec]
+            add_ip(command,inverse,'rule')
+            current_rules.append(priority+': '+' '.join(spec[2:]))
 
 
 
@@ -4660,6 +5311,11 @@ def prepare_runtime(src,dst,remote,job,units):
         for family in (4,6):
             data['public_ipv'+str(family)] = public_addresses(links,family)
     src['runtime'] = runtime_snapshot(remote,src)
+    # Persist the destination VPN set before any migrated service is started.
+    # It is the boundary used by rollback to distinguish a residual link
+    # created by this operation from an administrator-owned interface.
+    if 'vpn_baseline' not in dst:
+        dst['vpn_baseline'] = sorted(vpn_interfaces(call))
     dst['verified_ssh'] = ssh_reachable(remote,dst['public_ipv4']+dst['public_ipv6'],dst['live_ssh'])
     for unit in app_units(src['enabled']):
         if unit.lower().startswith(('antiscan-ipset-restore','mtproxyl.')) and unit not in units and successful_oneshot(remote,unit):
@@ -4737,10 +5393,16 @@ def api_actions(state):
     if phase in (None,'cancelled'):return ['check','prepare']
     if phase=='inventory':return ['check','resume','cancel']
     if phase=='deferred':
-        return ['resume','cancel'] if state.get('cloneBlocked') else ['resume','activate','cancel']
+        # Activation is the explicit next step after a deferred publish.
+        # Resume is retained for a blocked/preparation state, but must not be
+        # presented as the primary action when the destination is ready.
+        return ['resume','cancel'] if state.get('cloneBlocked') else ['activate','resume','cancel']
     if phase=='done':
         actions=['return','verify'] if state.get('cutover') else ['return','source','retry','cancel','verify']
         if state.get('reviewUnits'):actions.append('restart')
+        view=api_read(ROOT/state.get('id','')/'presentation.json') if state.get('id') else {}
+        if view.get('accepted') and view.get('reportReady') and not state.get('cleanupAccepted'):
+            actions.append('cleanup')
         return actions
     if phase=='returned':return ['retry','cancel']
     if phase=='ready':return ['start','cancel']
@@ -4834,6 +5496,8 @@ def api_status():
                 workSeconds=round(sum(x['seconds'] or 0 for x in rows),1),
                 host=state.get('host',''),user=state.get('user','root'),port=state.get('port',22),
                 source=state.get('api_source',''),mode=state.get('api_mode','ssh'),
+                spaceEfficient=bool(state.get('spaceEfficient',not state.get('fullRoot',False))),directDeployment=bool(state.get('directDeployment')),
+                fullStaging=bool(state.get('fullRoot') and not state.get('spaceEfficient')),
                 sourceState='unknown' if phase in ('undo','restart-source') and not state.get('verifiedUndo') else 'stopped' if state.get('sourceStopped') and state.get('fenced') else
                     'stopping' if state.get('fenced') else 'restored' if state.get('source_live') or state.get('source_recovered') else source,
                 destinationState='deferred' if phase=='deferred' else 'verified' if phase=='done' and view.get('accepted') else ('stopped' if phase in ('returned','retry') else destination),
@@ -5077,7 +5741,9 @@ def api_queue(req,op):
     old=api_read(ROOT/'api.json')
     speed=req.get('speed',state.get('speed','auto'))
     defer=req.get('defer',state.get('defer',True))
-    require(speed in ('single','auto','fast') and type(defer)==bool,'MIGRATION_OPTIONS')
+    space_efficient=req.get('spaceEfficient',state.get('spaceEfficient',not state.get('fullRoot',False)))
+    disk_exclusions=validate_disk_exclusions(req.get('diskExclusions',state.get('diskExclusions',[])))
+    require(speed in ('single','auto','fast') and type(defer)==bool and type(space_efficient)==bool,'MIGRATION_OPTIONS')
     view=api_read(ROOT/state['id']/'presentation.json') if state.get('id') else {}
     if old.get('op')=='check' and old.get('hosts'):view['hosts']=old['hosts']
     _,available=view_result(state,old,view,False,False)
@@ -5114,7 +5780,9 @@ def api_queue(req,op):
                     and not any(c in password for c in '\r\n\0'),'MIGRATION_CREDENTIAL')
             if password:(folder/'password').write_text(password)
             if key:(folder/'identity').write_text(key.strip()+'\n')
-        spec=dict(op=op,run=run,speed=speed,defer=defer,host=host,user=user,port=port,source=source,lease=req.get('lease',''),
+        spec=dict(op=op,run=run,speed=speed,defer=defer,spaceEfficient=space_efficient,
+                  diskExclusions=disk_exclusions,
+                  host=host,user=user,port=port,source=source,lease=req.get('lease',''),
                   id=state.get('id'),mode='token' if ticket else 'ssh')
         if ticket:
             # Synchronous probe from the destination. A rejected request is
@@ -5127,7 +5795,9 @@ def api_queue(req,op):
                 backup.atomic_json(ROOT/'progress.json',{})
                 raise
         backup.atomic_json(folder/'request.json',spec)
-        task=dict(run=run,op=op,speed=speed,defer=defer,started=started,streaming=True,running=True,host=host,mode=spec['mode'],source=source,port=port,user=user)
+        task=dict(run=run,op=op,speed=speed,defer=defer,spaceEfficient=space_efficient,
+                  diskExclusions=disk_exclusions,
+                  started=started,streaming=True,running=True,host=host,mode=spec['mode'],source=source,port=port,user=user)
         if req.get('requestId'):task['requestId']=req['requestId']
         backup.atomic_json(ROOT/'api.json',task)
         backup.atomic_json(ROOT/'progress.json',{})
@@ -5155,7 +5825,8 @@ def api_rpc(req,engine=None):
     backup.private_dir(ROOT)
     backup.private_dir(API_RUN)
     op=req['action'].removeprefix('migration-')
-    if op=='capabilities':return dict(lifecycle=1,scopedTransport=True,version=1,ssh=True,token=True,deferred=True,adaptive=True,requiresRoot=True)
+    if op=='capabilities':return dict(lifecycle=1,scopedTransport=True,version=1,ssh=True,token=True,deferred=True,adaptive=True,requiresRoot=True,
+                                      directDeployment=True,fullStaging=True,diskAccounting=1,cleanup=1)
     if op in ('status','log'):return api_status()
     if op=='grant':return api_grant(req['public'],req.get('destination'))
     if op=='revoke':
@@ -5187,6 +5858,15 @@ def api_rpc(req,engine=None):
                     backup.atomic_json(ROOT/'api.json',dict(task,paused=False,cancelled=True))
         else:(job/'cancel-request').touch(mode=0o600)
         return {'requested':True}
+    if op=='cleanup':
+        status=api_status()
+        require(req.get('id')==status.get('id') and 'cleanup' in status.get('actions',[]) and not status.get('active'),
+                'MIGRATION_STALE')
+        with migration_lock(ROOT),recovery_target_lock(ROOT):
+            state=api_read(ROOT/'current.json')
+            require(state.get('id')==status.get('id'),'MIGRATION_STALE')
+            removed=cleanup_migration_artifacts(ROOT/state['id'],state)
+            return dict(cleaned=True,removed=removed,disk=api_read(ROOT/state['id']/'presentation.json').get('disk',{}))
     require(op in API_ACTIONS or op=='check','MIGRATION_ACTION')
     ident=req.get('requestId','')
     require(isinstance(ident,str) and (not ident or API_ID.fullmatch(ident)),'MIGRATION_INVALID')
@@ -5396,7 +6076,7 @@ def stop_group(proc):
     proc.wait()
 
 
-def api_transfer(argv,job,pending,scan=False,payloads=None,lane=None,reconcile=False):
+def api_transfer(argv,job,pending,scan=False,payloads=None,lane=None,reconcile=False,itemized=None):
     import backup,selectors
     path=job/'stream.json'
     control=api_read(job/'sync.json')
@@ -5433,6 +6113,10 @@ def api_transfer(argv,job,pending,scan=False,payloads=None,lane=None,reconcile=F
             return
         line=raw.decode('ascii','replace').strip()
         if not line:return
+        if itemized is not None:
+            marker,name=line.partition('|')
+            if name and marker and marker[0] in '<>c' and len(marker)>=2 and marker[1] in 'fLDS':
+                itemized.append((marker,name))
         stat=re.match(r'^(Total bytes received|Total transferred file size|Number of regular files transferred|Literal data|Matched data): ([0-9,]+)',line)
         if stat:
             totals[stat[1]]=int(stat[2].replace(',',''))
@@ -5592,7 +6276,9 @@ def main(lang,automatic=None,choice=None,api=None):
         require(s and s['phase']!='cancelled','No operation')
         if api:
             if s['phase'] in ('inventory','initial','prepare','ready','retry'):
-                s.update(speed=api.get('speed','auto'),defer=api.get('defer',True))
+                s.update(speed=api.get('speed','auto'),defer=api.get('defer',True),
+                         spaceEfficient=api.get('spaceEfficient',s.get('spaceEfficient',not s.get('fullRoot',False))),
+                         diskExclusions=api.get('diskExclusions',s.get('diskExclusions',[])))
             s.update(action=api['op'],api_mode=api['mode'],api_source=api['source'],user=api['user'],port=api['port'],apiRun=api['run'])
         if not automatic:
             s['resume_count']=0
@@ -5623,6 +6309,8 @@ def main(lang,automatic=None,choice=None,api=None):
                 view_step(job,api['run'],event)
             s['phase'] = value
             backup.atomic_json(state,s)
+            if job.exists() and (job/'presentation.json').exists():
+                refresh_disk_accounting(job,s)
             labels = {
                 'inventory':tr('Инвентаризация','Inventory'),
                 'initial':tr('Первичная синхронизация','Initial synchronization'),
@@ -5683,7 +6371,9 @@ def main(lang,automatic=None,choice=None,api=None):
             for side,host in (('source',src),('destination',dst)):
                 version=platforms[side]['version']
                 host['release']=dict(ID='ubuntu',VERSION_ID=version,VERSION_CODENAME=backup.UBUNTU_RELEASES[version])
-            s['fullRoot']=bool(clone_platform(platforms))
+            clone_capable=bool(clone_platform(platforms))
+            s['fullRoot']=clone_capable and not s.get('spaceEfficient',True)
+            s['directDeployment']=bool(clone_capable and s.get('spaceEfficient',True))
             if not s['fullRoot'] and '26.04' in (src['release']['VERSION_ID'],dst['release']['VERSION_ID']):
                 src['portable']=True
                 src['manual']=remote('apt-mark','showmanual').splitlines()
@@ -5695,6 +6385,8 @@ def main(lang,automatic=None,choice=None,api=None):
                 require(dst['machine']==prior['machine'],'Repeat destination changed')
             require(src['machine'].strip() and src['machine']!=dst['machine'],'Same machine')
             src['runtime'] = runtime_snapshot(remote,src)
+            src['diskCandidates'] = disk_candidates(remote)
+            s['diskExclusions']=validate_disk_exclusions(s.get('diskExclusions',[]),src['diskCandidates'])
             # Keep shared infrastructure running. Cron must be fenced with application writers.
             src['apps'] = [u for u in src['apps'] if u not in dst['apps'] or u.startswith(
                 ('cron.', 'antiscan', 'ipset', 'docker.', 'containerd.', 'mysql.', 'postgresql', 'redis', 'nginx.', 'apache2.', 'fail2ban.'))]
@@ -5719,7 +6411,12 @@ def main(lang,automatic=None,choice=None,api=None):
             backup.atomic_json(job/'source.json',src)
             backup.atomic_json(job/'target.json',dst)
             paths = ['/'] if s['fullRoot'] else discover(src,dst,remote)
-            s.update(machine=src['machine'],units=src['apps'],paths=paths)
+            if not s['fullRoot']:
+                paths=apply_disk_exclusions(paths,s.get('diskExclusions',[]))
+            s.update(machine=src['machine'],units=src['apps'],paths=paths,
+                     diskBaseline=disk_snapshot(Path('/')),plannedBytes=estimate_remote_bytes(remote,paths))
+            view_update(job,planned=s['plannedBytes'],diskCandidates=src['diskCandidates'],
+                        directMode=bool(s.get('directDeployment')))
             print(tr('Службы источника:','Source units:'),*s['units'])
             print(tr('Путей:','Paths:'),len(paths))
             resume_timer(s['id'],True)
@@ -5763,10 +6460,15 @@ def main(lang,automatic=None,choice=None,api=None):
                         verificationIssues=errors[:60],sshChecked=bool(dst.get('verified_ssh')))
             return
         if s['phase']=='deferred' and api and api['op']=='resume':
-            require(clone_platform(platform_pair(remote,call)),'Full clone requires identical Ubuntu releases')
             s['defer']=True
             sqlite_errors=api_read(job/'sqlite-check.json').get('activeErrors')
-            if s.get('fullRoot') and s.get('published') and not sqlite_errors:
+            if s.get('directDeployment') and s.get('published') and not sqlite_errors:
+                require(s.get('source_live') and not s.get('fenced'),'Source recovery required')
+                direct_delta(ssh,peer,job,s['paths'],remote)
+                s.update(api_read(state))
+                direct_capacity_check(job,s)
+                phase('publish')
+            elif s.get('fullRoot') and s.get('published') and not sqlite_errors:
                 require(s.get('source_live') and not s.get('fenced'),'Source recovery required')
                 phase('publish')
             else:
@@ -5786,6 +6488,10 @@ def main(lang,automatic=None,choice=None,api=None):
         if s['phase']=='deferred' and choice!='3':
             require(api and api['op']=='activate','MIGRATION_ACTIVATION_REQUIRED')
             require(call('cat','/etc/machine-id')==dst['machine'],'Target identity changed')
+            if s.get('directDeployment'):
+                direct_delta(ssh,peer,job,s['paths'],remote)
+                s.update(api_read(state))
+                direct_capacity_check(job,s)
             phase('ready' if full else 'publish')
             if not full:s['releasing']=True
         require(not s.get('cutover') or choice=='4' or s['phase']=='returning','Stop destination before source restart')
@@ -5850,6 +6556,8 @@ def main(lang,automatic=None,choice=None,api=None):
                 if s.get('undo_stop'):
                     network(job,src,dst,True)
                     firewall_restore(job)
+                    if s.get('directDeployment'):
+                        direct_restore_destination(job,s)
                     for unit in s.get('enabled',[]):
                         if unit in loaded:
                             call('systemctl','disable',unit)
@@ -5874,7 +6582,7 @@ def main(lang,automatic=None,choice=None,api=None):
             return
         # Retry preparation independently of the payload manifest. Older
         # operations never staged disabled repositories or their keyrings.
-        if not full and s['phase'] in ('initial','prepare') and not (s['phase']=='initial' and (job/'cancel-request').exists() and not (api and api['op']=='resume')):
+        if not full and not s.get('directDeployment') and s['phase'] in ('initial','prepare') and not (s['phase']=='initial' and (job/'cancel-request').exists() and not (api and api['op']=='resume')):
             prepare_apt(job,src,dst,remote)
         if s['phase']=='initial':
             # A request queued against a previous Worker must never delete
@@ -5882,7 +6590,11 @@ def main(lang,automatic=None,choice=None,api=None):
             if api and api['op']=='resume':(job/'cancel-request').unlink(missing_ok=True)
             cancel=api and (job/'cancel-request').exists()
             if not cancel:
-                try:sync(ssh,peer,stage,s['paths'],False)
+                try:
+                    if s.get('directDeployment'):
+                        direct_prepare(job,s,src,dst,ssh,peer,remote)
+                    else:
+                        sync(ssh,peer,stage,s['paths'],False)
                 except TransferStopped as exc:
                     if exc.args[0]!='stop':raise
                     cancel=True
@@ -5890,7 +6602,14 @@ def main(lang,automatic=None,choice=None,api=None):
                 if full and (job/'before-full.json').is_file():
                     phase('deferred')
                     raise TransferStopped('pause')
-                clear_initial(job)
+                if s.get('directDeployment'):
+                    # This is the pre-cutover cancellation path. Restore
+                    # services that were running on the destination before
+                    # fencing; post-cutover rollback deliberately leaves the
+                    # destination stopped for explicit retry.
+                    direct_restore_destination(job,s,restart=not s.get('undo_stop'))
+                else:
+                    clear_initial(job)
                 phase('cancelled')
                 return
             phase('prepare')
@@ -5931,12 +6650,23 @@ def main(lang,automatic=None,choice=None,api=None):
             reboot = job/'reboot'
             if reboot.exists() and reboot.read_text()!=os.uname().release:
                 reboot.unlink()
-            if not reboot.exists():
+            if not reboot.exists() and not s.get('directDeployment'):
                 dispatch(s)
             if reboot.exists():
                 if not automatic and prompt('Перезагрузить цель и затем продолжить миграцию?','Reboot target, then resume migration?','REBOOT')=='REBOOT':
                     call('systemctl','reboot')
                 return
+            if s.get('directDeployment'):
+                # Direct mode has no full staged dpkg tree. Resolve only the
+                # package delta against the destination's package database;
+                # the selected application files were already streamed into
+                # the fenced root and the destination identity is untouched.
+                prepare_apt(job,src,dst,remote)
+                prepare_tools(job,src)
+                call('apt-get','-s','check')
+                if api:view_update(job,prepared=True,directMode=True)
+                phase('ready')
+                if api and api['op'] in ('prepare','resume','retry'):return
             if src.get('portable'):
                 portable_apps(job,s['paths'])
                 sql_snapshot(job,src,ssh,peer,True)
@@ -5964,7 +6694,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 s['publishPending']=False
                 require(clone_platform(platform_pair(remote,call)),'Clone platform changed')
                 clone_validate(stage)
-                backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
+                backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote,s.get('diskExclusions',[])))
                 if s['phase']=='retry' and not s['activationRetry']:sync(ssh,peer,stage,['/'],False,repair='refresh')
                 if not s['activationRetry']:
                     # Check the private candidate database while the source still serves traffic.
@@ -5976,18 +6706,34 @@ def main(lang,automatic=None,choice=None,api=None):
                     clone_accounts(stage,Path('/'))
                     clone_packages(stage,Path('/'),job)
             else:
-                s['paths'] = refresh_manifest(src,dst,remote,job,repair,backup.atomic_json)
-                if s['phase']=='retry' and s['paths']:
-                    # Refresh changed files, not only missing descendants.
-                    sync(ssh,peer,stage,s['paths'],False,repair='refresh')
-                if src.get('portable'):
+                if s.get('directDeployment'):
+                    s['paths']=apply_disk_exclusions(discover(src,dst,remote),s.get('diskExclusions',[]))
+                    s['plannedBytes']=estimate_remote_bytes(remote,s['paths'])
+                    view_update(job,planned=s['plannedBytes'],directMode=True)
+                    direct_delta(ssh,peer,job,s['paths'],remote)
+                    refreshed=api_read(state)
+                    s.update(plannedBytes=refreshed.get('plannedBytes',s['plannedBytes']),
+                             directRollbackEstimate=refreshed.get('directRollbackEstimate',0))
+                    direct_capacity_check(job,s)
+                    if s['phase']=='retry' and s['paths']:
+                        # Reuse the deployed destination and transfer only the
+                        # changed source paths; never rebuild a full staging tree.
+                        direct_sync(ssh,peer,job,s['paths'],remote,False)
+                        direct_adapt(job,src,dst,s['paths'])
+                else:
+                    s['paths'] = refresh_manifest(src,dst,remote,job,repair,backup.atomic_json)
+                    if s['phase']=='retry' and s['paths']:
+                        # Refresh changed files, not only missing descendants.
+                        sync(ssh,peer,stage,s['paths'],False,repair='refresh')
+                if src.get('portable') and not s.get('directDeployment'):
                     pair=platform_pair(remote,call)
                     for side,host in (('source',src),('destination',dst)):
                         backup.component_check(pair[side]['compatible'] and pair[side]['version']==host['release']['VERSION_ID'] and pair[side]['kernel'].strip()==host['kernel'].strip(),'CHANGED',side)
                     backup.component_check(sql_catalog(src,remote)==src['logical'],'CHANGED','SQL')
                     backup.component_check(not src['logical'] or not any((job/'logical').glob('*.json')),'SQL','retry')
                     portable_apps(job,s['paths'])
-                prepare_tools(job,src)
+                if not s.get('directDeployment'):
+                    prepare_tools(job,src)
             verify_firewall_stage(job,src,dst)
             backup.atomic_json(state,s)
             (job/'manifest').write_text(''.join(p[1:]+'\n' for p in s['paths']))
@@ -5997,13 +6743,15 @@ def main(lang,automatic=None,choice=None,api=None):
                 if unit in sql_units and unit.startswith('postgresql@'):continue
                 if call('systemctl','show','-p','LoadState','--value',unit).strip()!='loaded':
                     template = re.sub(r'@[^.]+\.', '@.',unit)
-                    if not any((stage/folder/name).is_file() for name in (unit,template)
-                               for folder in ('etc/systemd/system','usr/lib/systemd/system')):
+                    roots=(Path('/etc/systemd/system'),Path('/usr/lib/systemd/system')) if s.get('directDeployment') else (
+                        stage/'etc/systemd/system',stage/'usr/lib/systemd/system')
+                    if not any((folder/name).is_file() for name in (unit,template) for folder in roots):
                         missing_units.append(unit)
             application_report(job,units=missing_units)
             if not full:
                 check_bindings(src,dst,remote,job,s['paths'])
-                resources(stage,s['paths'])
+                if not s.get('directDeployment'):
+                    resources(stage,s['paths'])
             if dst.get('ssh_ports'):
                 call('sshd','-t')
                 require(call('sh','-c',"sshd -T | sed -n 's/^port //p'")==dst['ssh_ports'],'SSH ports changed')
@@ -6054,8 +6802,14 @@ def main(lang,automatic=None,choice=None,api=None):
                     import https_api
                     https_api.isolate(job)
                 control(call,target_units(loaded),True,s['id'])
-                if full:backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote))
-                sync(ssh,peer,stage,s['paths'],True)
+                if full:backup.atomic_json(job/'clone-excludes.json',clone_exclusions(remote,s.get('diskExclusions',[])))
+                if s.get('directDeployment'):
+                    s['activeSQLite']=open_sqlite(remote)
+                    backup.atomic_json(state,s)
+                    direct_sync(ssh,peer,job,s['paths'],remote,True)
+                    direct_adapt(job,src,dst,s['paths'])
+                else:
+                    sync(ssh,peer,stage,s['paths'],True)
                 if full:s['publishPending']=not s.get('switching')
                 # Durable boundary: never re-run the cold copy against a live source.
                 phase('publish' if s.get('switching') else 'resume-source')
@@ -6073,11 +6827,15 @@ def main(lang,automatic=None,choice=None,api=None):
                     s['publishPending']=not s.get('releasing')
                     backup.atomic_json(state,s)
                 else:
-                    if 'activeSQLite' not in s:
-                        s['activeSQLite']=open_sqlite(remote)
-                        backup.atomic_json(state,s)
-                    problems=clone_sqlite(job,s['activeSQLite'],s['paths'])
-                    if problems:raise ValueError(problems[0])
+                    if s.get('directDeployment'):
+                        problems=[]
+                        direct_adapt(job,src,dst,s['paths'])
+                    else:
+                        if 'activeSQLite' not in s:
+                            s['activeSQLite']=open_sqlite(remote)
+                            backup.atomic_json(state,s)
+                        problems=clone_sqlite(job,s['activeSQLite'],s['paths'])
+                        if problems:raise ValueError(problems[0])
                 if not publish_workloads(s,src,dst,enabled,job,phase,api):return
             if s['phase']=='start':
                 if sql_units:

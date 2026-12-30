@@ -16,6 +16,79 @@ import migration as m
 
 
 class MigrationPresentation(unittest.TestCase):
+    def test_same_size_disk_accounting_is_streaming(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            job=root/'job';job.mkdir()
+            state=dict(spaceEfficient=True,diskBaseline=dict(used=30*2**30),plannedBytes=8*2**30,
+                       phase='ready',published=False)
+            with patch.object(m,'disk_snapshot',return_value=dict(total=40*2**30,used=30*2**30,free=10*2**30)), \
+                 patch.object(m,'disk_path_bytes',side_effect=lambda path: 128 if str(path).endswith('direct-rollback') else 0), \
+                 patch.object(m,'managed_swap_bytes',return_value=4*2**30):
+                disk=m.disk_accounting(job,state,dict(planned=8*2**30))
+            self.assertEqual(disk['staging'],0)
+            self.assertEqual(disk['incoming'],8*2**30)
+            self.assertGreaterEqual(disk['estimatedPeak'],38*2**30)
+            self.assertEqual(disk['managedSwap'],4*2**30)
+
+    def test_same_size_direct_capacity_uses_delta_and_rollback_overhead(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(m,'ROOT',Path(temp)):
+            root=Path(temp);job=root/('a'*32);job.mkdir();(job/'presentation.json').write_text('{}')
+            state=dict(id=job.name,spaceEfficient=True,plannedBytes=2*2**30,
+                       directRollbackEstimate=1*2**30,diskBaseline=dict(used=32*2**30),phase='ready')
+            with patch.object(m,'disk_snapshot',return_value=dict(total=40*2**30,used=34*2**30,free=6*2**30)), \
+                 patch.object(m,'disk_path_bytes',return_value=0),patch.object(m,'managed_swap_bytes',return_value=0):
+                disk=m.direct_capacity_check(job,state)
+            self.assertEqual(disk['requiredFree'],3*2**30)
+            self.assertEqual(disk['staging'],0)
+            state['directRollbackEstimate']=7*2**30
+            with patch.object(m,'disk_snapshot',return_value=dict(total=40*2**30,used=39*2**30,free=1*2**30)), \
+                 patch.object(m,'disk_path_bytes',return_value=0),patch.object(m,'managed_swap_bytes',return_value=0):
+                with self.assertRaisesRegex(ValueError,'MIGRATION_INSUFFICIENT_SPACE'):
+                    m.direct_capacity_check(job,state)
+
+    def test_disk_exclusions_are_explicit_and_scoped(self):
+        paths=['/opt/app','/var/log','/var/log/journal','/root/.cache']
+        self.assertEqual(m.apply_disk_exclusions(paths,['/var/log']),['/opt/app','/root/.cache'])
+        with self.assertRaisesRegex(ValueError,'MIGRATION_DISK_EXCLUSION'):
+            m.validate_disk_exclusions(['/'])
+        with self.assertRaisesRegex(ValueError,'NOT_ANALYZED'):
+            m.validate_disk_exclusions(['/var/log'],[dict(path='/root/.cache',bytes=1)])
+
+    def test_direct_manifest_has_no_full_root_requirement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            job=Path(temp)
+            manifest=m.direct_manifest(job,['/opt/app','/etc/systemd/system/app.service'])
+            self.assertEqual(manifest.read_text().splitlines(),['etc/systemd/system/app.service','opt/app'])
+            self.assertFalse((job/'stage').exists())
+
+    @unittest.skipUnless(sys.platform=='linux','rsync argument planner')
+    def test_direct_sync_uses_selective_rollback_not_delete(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)):
+            root=Path(temp);job=root/('a'*32);job.mkdir();(job/'presentation.json').write_text('{}')
+            captured=[]
+            result=subprocess.CompletedProcess([],0,stdout={'Total bytes received':3,'Total transferred file size':2},stderr='')
+            with patch.object(m,'api_transfer',side_effect=lambda args,*rest:captured.append(args) or result), \
+                 patch.object(m,'direct_exclusions',return_value=['/etc/ssh']),patch.object(m,'disk_path_bytes',return_value=0), \
+                 patch.object(m,'refresh_disk_accounting'):
+                m.direct_sync(['ssh'],'root@src',job,['/opt/app'],'remote')
+            self.assertTrue(captured)
+            self.assertIn('--backup',captured[0])
+            self.assertNotIn('--delete',captured[0])
+
+    def test_cleanup_action_only_after_acceptance(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)):
+            root=Path(temp);job=root/('a'*32);job.mkdir()
+            (job/'stage').mkdir();(job/'stage'/'payload').write_text('x')
+            state=dict(id=job.name,phase='done',cleanupAccepted=False)
+            m.view_update(job,accepted=True,reportReady=True)
+            with patch.object(m,'disk_snapshot',return_value=dict(total=1,used=1,free=0)), \
+                 patch.object(m,'disk_path_bytes',return_value=0),patch.object(m,'managed_swap_bytes',return_value=0):
+                removed=m.cleanup_migration_artifacts(job,state)
+            self.assertIn('stage',removed)
+            self.assertFalse((job/'stage').exists())
+            self.assertTrue(state['cleanupAccepted'])
+
     def test_provider_replacement(self):
         def command(*args):
             if args[0]=='apt-cache':return 'Provides: time-daemon\nConflicts: time-daemon\n'
