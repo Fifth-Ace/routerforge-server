@@ -165,6 +165,7 @@ channel_result=$(bash -c '
 1
 0
 INPUT
+)
 grep -Fxq 'CURRENT=main' <<< "$channel_result"
 grep -Fq 'Смена канала требует установки другой сборки' <<< "$channel_result"
 channel_result=$(bash -c '
@@ -176,6 +177,7 @@ channel_result=$(bash -c '
 2
 0
 INPUT
+)
 grep -Fxq 'CURRENT=dev' <<< "$channel_result"
 # Cancel leaves the persisted channel intact, and a fresh shell sees it.
 printf 'main\n' > "$D/channel-app/channel"
@@ -218,6 +220,7 @@ grep -Fxq 'CHANNEL=main' <<< "$failure_result"
 en_channel=$(RFS_LANG=en bash -c 'source "$1"; APP_DIR="$2"; root(){ :; }; rfs_channel_menu' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
 0
 INPUT
+)
 grep -Fq 'Update channel' <<< "$en_channel"
 printf 'MP11_RFS_CHANNEL_UX: PASS\n'
 
