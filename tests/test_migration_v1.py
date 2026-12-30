@@ -49,7 +49,7 @@ class MigrationPresentation(unittest.TestCase):
                        phase='done',published=True)
             view=dict(accepted=True,reportReady=True,planned=22*2**30)
             with patch.object(m,'disk_snapshot',return_value=dict(total=58*2**30,used=47*2**30,free=11*2**30)), \
-                 patch.object(m,'disk_path_bytes',side_effect=lambda path: 22*2**30 if str(path).endswith('stage') else 0), \
+                 patch.object(m,'disk_path_bytes',side_effect=lambda path: 22*2**30 if Path(path).name=='stage' else 0), \
                  patch.object(m,'managed_swap_bytes',return_value=int(4.1*2**30)):
                 disk=m.disk_accounting(job,state,view)
             self.assertEqual(disk['estimatedPeak'],47*2**30)
