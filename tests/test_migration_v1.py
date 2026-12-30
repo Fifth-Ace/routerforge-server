@@ -36,7 +36,7 @@ class MigrationPresentation(unittest.TestCase):
             job=Path(temp)/('a'*32);job.mkdir()
             state=dict(spaceEfficient=False,diskBaseline=dict(used=47*2**30),plannedBytes=22*2**30)
             with patch.object(m,'disk_snapshot',return_value=dict(total=58*2**30,used=47*2**30,free=11*2**30)), \
-                 patch.object(m,'disk_path_bytes',side_effect=lambda path: 22*2**30 if str(path).endswith('stage') else 0), \
+                 patch.object(m,'disk_path_bytes',side_effect=lambda path: 22*2**30 if Path(path).name=='stage' else 0), \
                  patch.object(m,'managed_swap_bytes',return_value=int(4.1*2**30)):
                 disk=m.disk_accounting(job,state,dict(planned=22*2**30))
             self.assertEqual(disk['free'],11*2**30)
