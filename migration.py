@@ -227,25 +227,65 @@ def refresh_disk_accounting(job,state):
     view_update(job,disk=disk_accounting(job,state,view))
 
 
-def cleanup_migration_artifacts(job,state):
-    """Explicit, post-acceptance cleanup; rollback is retained beforehand."""
+def cleanup_migration_artifacts(job,state,progress=None):
+    """Explicit, post-acceptance cleanup; rollback is retained beforehand.
+
+    ``progress`` is intentionally a small callback instead of a second worker
+    implementation.  The migration worker persists one snapshot before and
+    after each artifact, so a refresh/reconnect can show the last confirmed
+    boundary without running a recursive du loop.
+    """
     import shutil
     job=Path(job)
     view=api_read(job/'presentation.json')
     require(state.get('phase')=='done' and view.get('accepted') and view.get('reportReady'),
             'MIGRATION_CLEANUP_NOT_READY')
-    removed=[]
-    for name in ('stage','prior-stage','original','clone-rollback','activation-rollback','direct-rollback',
-                 'direct-manifest','direct-rollback-manifest','clone-dpkg','builds'):
+    names=('stage','prior-stage','original','clone-rollback','activation-rollback','direct-rollback',
+           'direct-manifest','direct-rollback-manifest','clone-dpkg','builds')
+    candidates=[]
+    for name in names:
         path=job/name
         if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-            removed.append(name)
+            candidates.append(dict(name=name,bytes=max(0,int(disk_path_bytes(path)))))
+    total=sum(item['bytes'] for item in candidates)
+    before=disk_snapshot(Path('/'))
+    removed=[];removed_bytes=0
+
+    def publish(stage,current='',remaining=None,error=None):
+        if not progress:return
+        left=remaining if remaining is not None else [x['name'] for x in candidates if x['name'] not in removed]
+        payload=dict(op='cleanup',stage=stage,current=current,totalBytes=total,
+                     removedBytes=removed_bytes,remainingArtifacts=left,
+                     remainingBytes=max(0,total-removed_bytes),updatedAt=time.time())
+        if error:payload['error']=str(error)
+        progress(payload)
+
+    publish('scanning')
+    for item in candidates:
+        name=item['name']; publish('removing',name)
+        try:
+            shutil.rmtree(job/name)
+        except Exception as exc:
+            publish('failed',name,error=exc)
+            raise
+        removed.append(name);removed_bytes+=item['bytes']
+        publish('removed',name)
+    publish('refreshing')
     state['cleanupAccepted']=True
     import backup
     backup.atomic_json(ROOT/'current.json',state)
     refresh_disk_accounting(job,state)
-    view_update(job,cleanup=dict(verified=True,removed=removed,at=time.time()))
+    after=disk_snapshot(Path('/'))
+    measured=max(0,int(after.get('free') or 0)-int(before.get('free') or 0))
+    cleanup=dict(verified=True,removed=removed,at=time.time(),
+                 measuredBytes=measured,removedBytes=removed_bytes,
+                 freeBefore=before.get('free'),freeAfter=after.get('free'))
+    view_update(job,cleanup=cleanup)
+    if progress:progress(dict(op='cleanup',stage='complete',current='',totalBytes=total,
+                              removedBytes=removed_bytes,measuredBytes=measured,
+                              freeBefore=before.get('free'),freeAfter=after.get('free'),
+                              remainingArtifacts=[],remainingBytes=0,updatedAt=time.time(),
+                              result='success'))
     return removed
 
 
@@ -5869,6 +5909,44 @@ def api_queue(req,op):
         raise
 
 
+def api_queue_cleanup(req,status):
+    """Queue post-acceptance cleanup on the existing migration worker.
+
+    Cleanup has no source transport and therefore must not go through the
+    migration credential/probe path.  It still uses the same durable api.json,
+    progress.json and systemd-run lifecycle as every other long operation.
+    """
+    import backup,shutil
+    state=api_read(ROOT/'current.json')
+    ident=req.get('id')
+    require(ident==status.get('id') and state.get('id')==ident,'MIGRATION_STALE')
+    request_id=req.get('requestId','')
+    require(isinstance(request_id,str) and (not request_id or API_ID.fullmatch(request_id)),'MIGRATION_INVALID')
+    previous=api_read(ROOT/'api.json')
+    if request_id and previous.get('requestId')==request_id:
+        return previous
+    require(not status.get('active'),'MIGRATION_BUSY')
+    require('cleanup' in status.get('actions',[]),'MIGRATION_STALE')
+    run=uuid.uuid4().hex;started=time.time();folder=backup.private_dir(API_RUN/run)
+    spec=dict(op='cleanup',run=run,id=ident)
+    task=dict(run=run,op='cleanup',requestId=request_id,started=started,streaming=False,
+              running=True,id=ident,mode='local',stage='queued',lastActivity=started)
+    try:
+        backup.atomic_json(folder/'request.json',spec)
+        backup.atomic_json(ROOT/'api.json',task)
+        backup.atomic_json(ROOT/'progress.json',dict(op='cleanup',run=run,stage='queued',
+                          totalBytes=0,removedBytes=0,remainingArtifacts=[],remainingBytes=0,
+                          updatedAt=started))
+        call('systemd-run','--collect','--quiet','--unit=rfs-mig-'+run,'--property=Type=exec',
+             '--property=StandardOutput=null','--property=StandardError=null','--property=UMask=0077',
+             '--property=RuntimeDirectory=routerforge-migration/'+run,'--property=RuntimeDirectoryMode=0700',
+             '/usr/bin/python3','-B',str(Path(__file__).resolve()),'--api-run',run)
+        return task
+    except Exception:
+        shutil.rmtree(folder,ignore_errors=True)
+        raise
+
+
 def clear_initial(job):
     import shutil
     resume_timer(job.name,False)
@@ -5918,6 +5996,14 @@ def api_rpc(req,engine=None):
         return {'requested':True}
     if op=='cleanup':
         status=api_status()
+        # A browser retry may arrive while the worker is still running.  The
+        # request id is the durable idempotency key; return the existing job
+        # instead of turning a lost response into a second cleanup or a
+        # misleading MIGRATION_STALE error.
+        request_id=req.get('requestId','')
+        existing=status.get('task') or {}
+        if request_id and existing.get('op')=='cleanup' and existing.get('requestId')==request_id:
+            return existing
         require(req.get('id')==status.get('id') and not status.get('active'),
                 'MIGRATION_STALE')
         with migration_lock(ROOT),recovery_target_lock(ROOT):
@@ -5930,8 +6016,7 @@ def api_rpc(req,engine=None):
                 refresh_disk_accounting(ROOT/state['id'],state)
                 return dict(cleaned=True,removed=[],disk=api_read(ROOT/state['id']/'presentation.json').get('disk',{}))
             require('cleanup' in status.get('actions',[]),'MIGRATION_STALE')
-            removed=cleanup_migration_artifacts(ROOT/state['id'],state)
-            return dict(cleaned=True,removed=removed,disk=api_read(ROOT/state['id']/'presentation.json').get('disk',{}))
+            return api_queue_cleanup(req,status)
     require(op in API_ACTIONS or op=='check','MIGRATION_ACTION')
     ident=req.get('requestId','')
     require(isinstance(ident,str) and (not ident or API_ID.fullmatch(ident)),'MIGRATION_INVALID')
@@ -6067,15 +6152,31 @@ def api_run(run):
     ssh=None;owner=None
     try:
         require(task.get('op')==op,'MIGRATION_STALE')
-        ssh,peer=api_transport(spec)
-        if spec['lease']:owner=hold_lease(ssh,peer,spec['lease'])
-        spec['transport']=ssh
+        if op=='cleanup':
+            state=api_read(ROOT/'current.json')
+            require(state.get('id')==spec.get('id'),'MIGRATION_STALE')
+            job=ROOT/spec['id']
+            activity(job,'cleanup','started')
+            def cleanup_progress(value):
+                value=dict(value,run=run,lastActivity=time.time())
+                task.update(stage=value.get('stage',''),lastActivity=value['lastActivity'])
+                backup.atomic_json(ROOT/'progress.json',value)
+                backup.atomic_json(ROOT/'api.json',task)
+            task.update(stage='starting',lastActivity=time.time())
+            backup.atomic_json(ROOT/'api.json',task)
+            cleanup_migration_artifacts(job,state,cleanup_progress)
+            task.update(stage='complete',result='success')
+            activity(job,'cleanup','complete')
+        else:
+            ssh,peer=api_transport(spec)
+            if spec['lease']:owner=hold_lease(ssh,peer,spec['lease'])
+            spec['transport']=ssh
         if op=='check':
             transport_probe(ssh,peer)
             task['connected']=True
             task['hosts']=platform_pair(lambda *args:call(*ssh,peer,shlex.join(args)),call)
             if not all(h['compatible'] for h in task['hosts'].values()):task['error']='MIGRATION_PLATFORM'
-        else:
+        elif op!='cleanup':
             main('en',choice=API_ACTIONS[op],api=spec)
             state=api_read(ROOT/'current.json')
             task['phase']=state.get('phase')
@@ -6107,7 +6208,7 @@ def api_run(run):
         raise
     finally:
         if ssh:
-            if spec['lease'] and (owner is None or not release_lease(owner)):
+            if spec.get('lease') and (owner is None or not release_lease(owner)):
                 task['cleanup']='MIGRATION_CLEANUP_FAILED'
             try:subprocess.run([*ssh,'-O','exit',peer],timeout=5)
             except subprocess.SubprocessError:pass

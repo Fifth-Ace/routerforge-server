@@ -136,14 +136,57 @@ class MigrationPresentation(unittest.TestCase):
             backup.atomic_json(root/'current.json',dict(id=ident,phase='done',source_live=True,cleanupAccepted=False))
             backup.atomic_json(root/'api.json',dict(running=False,started=0,ended=0))
             backup.atomic_json(job/'presentation.json',dict(accepted=True,reportReady=True,planned=1))
+            request=dict(action='migration-cleanup',id=ident,requestId='f'*32)
             with patch.object(m,'disk_snapshot',return_value=dict(total=10,used=5,free=5)), \
-                 patch.object(m,'disk_path_bytes',return_value=0),patch.object(m,'managed_swap_bytes',return_value=0):
-                first=m.api_rpc(dict(action='migration-cleanup',id=ident))
-                second=m.api_rpc(dict(action='migration-cleanup',id=ident))
-            self.assertTrue(first['cleaned'])
-            self.assertEqual(first['removed'],['stage'])
+                 patch.object(m,'disk_path_bytes',return_value=0),patch.object(m,'managed_swap_bytes',return_value=0), \
+                 patch.object(m,'call',return_value=''):
+                first=m.api_rpc(request)
+            self.assertEqual(first['op'],'cleanup')
+            self.assertTrue(first['running'])
+            self.assertTrue((root/'progress.json').is_file())
+            duplicate=m.api_rpc(request)
+            self.assertEqual(duplicate['run'],first['run'])
+            m.api_run(first['run'])
+            progress=json.loads((root/'progress.json').read_text())
+            self.assertEqual(progress['stage'],'complete')
+            self.assertEqual(progress['remainingArtifacts'],[])
+            events=json.loads((job/'activity.json').read_text())['events']
+            self.assertEqual([event['detail'] for event in events if event['operation']=='cleanup'],['started','complete'])
+            second=m.api_rpc(dict(action='migration-cleanup',id=ident))
+            self.assertTrue(second['cleaned'])
             self.assertEqual(second['removed'],[])
             self.assertEqual(second['disk']['reclaimable'],0)
+
+    def test_cleanup_progress_retries_only_remaining_artifacts(self):
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)):
+            root=Path(temp);job=root/('e'*32);job.mkdir()
+            for name in ('stage','prior-stage'):
+                (job/name).mkdir();(job/name/'payload').write_text(name)
+            state=dict(id=job.name,phase='done',cleanupAccepted=False)
+            m.view_update(job,accepted=True,reportReady=True)
+            progress=[]
+            import shutil as shutil_module
+            original=shutil_module.rmtree
+            calls={'count':0}
+            def fail_second(path,*args,**kwargs):
+                calls['count']+=1
+                if calls['count']==2:raise OSError('busy')
+                return original(path,*args,**kwargs)
+            with patch.object(m,'disk_snapshot',return_value=dict(total=10,used=5,free=5)), \
+                 patch.object(m,'disk_path_bytes',return_value=1),patch.object(m,'managed_swap_bytes',return_value=0), \
+                 patch.object(shutil_module,'rmtree',side_effect=fail_second):
+                with self.assertRaisesRegex(OSError,'busy'):
+                    m.cleanup_migration_artifacts(job,state,progress.append)
+            self.assertFalse(state.get('cleanupAccepted',False))
+            self.assertFalse((job/'stage').exists())
+            self.assertTrue((job/'prior-stage').exists())
+            self.assertIn('failed',[row['stage'] for row in progress])
+            with patch.object(m,'disk_snapshot',return_value=dict(total=10,used=4,free=6)), \
+                 patch.object(m,'disk_path_bytes',return_value=1),patch.object(m,'managed_swap_bytes',return_value=0):
+                m.cleanup_migration_artifacts(job,state,progress.append)
+            self.assertTrue(state['cleanupAccepted'])
+            self.assertFalse((job/'prior-stage').exists())
+            self.assertEqual(progress[-1]['stage'],'complete')
 
     def test_provider_replacement(self):
         def command(*args):
