@@ -143,6 +143,29 @@ class MigrationPresentation(unittest.TestCase):
         src=dict(kernel='6.8',dkms='vpn/1, 6.7, x86_64: installed\nvpn/2, 6.8, x86_64: installed\nother/1, 6.8, x86_64: built')
         self.assertEqual(m.working_dkms(src),{'vpn':'2'})
 
+    def test_dkms_sources_only_are_selected_without_status(self):
+        src=dict(kernel='6.8.0-155-generic',dkms='',dkms_loaded=[],dkms_modules=[
+            dict(name='amneziawg',version='63ed35de3d3f',source='/usr/src/amneziawg-63ed35de3d3f',
+                 autoinstall=True,built_modules=['amneziawg'])])
+        rows=m.dkms_requirements(src,'6.8.0-155-generic')
+        self.assertEqual([(r['name'],r['version']) for r in rows], [('amneziawg','63ed35de3d3f')])
+        self.assertTrue(rows[0]['required'])
+        self.assertEqual(rows[0]['source_kernel'],'6.8.0-155-generic')
+        self.assertEqual(rows[0]['target_kernel'],'6.8.0-155-generic')
+
+    def test_dkms_multiple_unregistered_versions_fail_explicitly(self):
+        src=dict(kernel='6.8',dkms='',dkms_loaded=[],dkms_modules=[
+            dict(name='demo',version='old',source='/usr/src/demo-old'),
+            dict(name='demo',version='new',source='/usr/src/demo-new')])
+        with self.assertRaisesRegex(ValueError,'DEPLOY_DKMS_VERSION_AMBIGUOUS demo'):
+            m.dkms_requirements(src,'6.8')
+
+    def test_dkms_status_tracks_kernel_and_state(self):
+        rows=m.parse_dkms_status('demo/1, 6.8.0, x86_64: installed\n demo/1, 6.9.0, x86_64: built')
+        self.assertEqual([(x['kernel'],x['state']) for x in rows],[('6.8.0','installed'),('6.9.0','built')])
+        source=dict(kernel='6.8.0',dkms='demo/1, 6.8.0, x86_64: installed',dkms_modules=[])
+        self.assertEqual(m.dkms_requirements(source,'6.9.0')[0]['version'],'1')
+
     def test_stream_records_and_silent_cancel(self):
         import backup
         from concurrent.futures import ThreadPoolExecutor

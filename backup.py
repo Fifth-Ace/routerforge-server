@@ -704,6 +704,34 @@ def system_inventory():
         result['recovery_runtime']=None
     result['python_abi']=sys.implementation.cache_tag
     result['libc']=os.confstr('CS_GNU_LIBC_VERSION')
+    # Keep a declarative DKMS inventory in RFF metadata.  Kernel build
+    # artifacts are intentionally not treated as portable; recovery rebuilds
+    # selected sources for the target kernel instead.
+    try:
+        import migration
+        def probe(*args):
+            return subprocess.check_output(args,text=True,stderr=subprocess.PIPE,errors='replace')
+        source_rows=migration.probe_dkms_sources(probe)
+        source=dict(kernel=result['kernel'],dkms=result['commands']['dkms'].get('output',''),
+                    dkms_modules=source_rows,dkms_loaded=migration.parse_loaded_modules(
+                        subprocess.check_output(['sh','-c','cat /proc/modules 2>/dev/null || true'],
+                                                text=True,stderr=subprocess.PIPE,errors='replace')))
+        result['dkms_sources']=source_rows
+        result['dkms_required']=migration.dkms_requirements(source)
+        result['dkms_selection_error']=''
+    except (Failure,OSError,ValueError,ImportError,RuntimeError,subprocess.SubprocessError) as exc:
+        result['dkms_sources']=[]
+        result['dkms_required']=[]
+        result['dkms_selection_error']=str(exc)[:160]
+    result['dkms_headers']=[str(p.parent.parent.relative_to('/lib/modules'))
+                            for p in Path('/lib/modules').glob('*/build/Makefile') if p.is_file()]
+    result['dkms_boot_kernel']=''
+    for link in (Path('/vmlinuz'),Path('/boot/vmlinuz')):
+        try:
+            target=link.resolve(strict=True)
+            if target.name.startswith('vmlinuz-'):
+                result['dkms_boot_kernel']=target.name[len('vmlinuz-'):];break
+        except OSError:continue
     result['docker']=docker_inventory()
     return result
 
@@ -3372,6 +3400,32 @@ def recovery_options(root,inventory,items,completed,omitted):
         items.append(dict(kind='network',id=deploy_item_id('network','vpn'),name='VPN / UFW / AntiScan / NAT',state='ready',default_select=False,network_review=True))
         items.append(dict(kind='runtime',id=deploy_item_id('runtime','server'),name='Verify server runtime / SSH',state='ready',default_select=False))
     else:omitted.append('Network: full runtime unavailable in archive')
+    # DKMS is restored as a normal recovery item.  The selected source/version
+    # comes from the immutable system inventory; old kernel artifacts are
+    # never copied to the target.
+    required=inventory.get('dkms_required',[])
+    if inventory.get('dkms_selection_error'):
+        omitted.append('DKMS: '+str(inventory['dkms_selection_error'])[:120])
+    if isinstance(required,list):
+        for row in required:
+            if not isinstance(row,dict):continue
+            name,version,source=row.get('name'),row.get('version'),row.get('source')
+            if not (isinstance(name,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}',name) and
+                    isinstance(version,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}',version) and
+                    isinstance(source,str) and re.fullmatch(r'/usr/src/[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}',source)):
+                omitted.append('DKMS: invalid source metadata');continue
+            try:source_path=deploy_inside(root,source)
+            except Failure:omitted.append('DKMS: invalid source '+source);continue
+            if not source_path.is_dir() or source_path.is_symlink():
+                omitted.append('DKMS: sources missing '+name+' '+version);continue
+            try:digest=dkms_tree_hash(source_path)
+            except (Failure,OSError):
+                omitted.append('DKMS: incomplete sources '+name+' '+version);continue
+            ident=deploy_item_id('dkms',name+'\0'+version)
+            items.append(dict(kind='dkms',id=ident,name=name,version=version,source=source,
+                              sha256=digest,built_modules=row.get('built_modules',[]),
+                              autoinstall=bool(row.get('autoinstall')),required=bool(row.get('required',True)),
+                              state='restored' if ident in completed else 'ready',default_select=True))
     for data in list(items):
         account=data.get('account')
         if not account or data['state'] not in ('ready','restored'):continue
@@ -4150,7 +4204,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
         persist();raise
     persist()
     incomplete={}
-    for kind,phase in (('data','deploy-data'),('merge','deploy-data'),('certificates','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services'),('service-start','deploy-services'),('user-services','deploy-services'),('network','deploy-services'),('runtime','deploy-services')):
+    for kind,phase in (('dkms','deploy-dependencies'),('data','deploy-data'),('merge','deploy-data'),('certificates','deploy-data'),('postgresql','deploy-databases'),('mysql','deploy-databases'),('grants','deploy-databases'),('compose','deploy-applications'),('container','deploy-applications'),('nginx','deploy-services'),('unit','deploy-services'),('unit-definition','deploy-services'),('unit-activate','deploy-services'),('schedule','deploy-services'),('service-start','deploy-services'),('user-services','deploy-services'),('network','deploy-services'),('runtime','deploy-services')):
         if progress.phase!=phase:progress.begin(phase,entries=len(report['items']),items_total=len(chosen))
         for item in (x for x in chosen if x['kind']==kind):
             row={'id':item['id'],'kind':kind,'name':item['name'],'state':'running'};report['items'].append(row);persist()
@@ -4159,7 +4213,9 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
             try:
                 blocked=next((dep for dep in item.get('depends',[]) if dep in incomplete),None)
                 if blocked:raise Failure('DEPLOY_DEPENDENCY_INCOMPLETE / '+incomplete[blocked])
-                if kind=='data':
+                if kind=='dkms':
+                    row.update(build_archived_dkms(root,item,call,target))
+                elif kind=='data':
                     row['sqlite_restored']=deploy_copy_item(root,item,target,call,account_create,inventory)
                     if native_runtime and target==Path('/') and inventory.get('_ip_review'):
                         atomic_json(prior,{'files':inventory['_ip_review'][:40]})
@@ -4208,6 +4264,7 @@ def deploy_execute(e,data,target=Path('/'),call=deploy_command,account_create=de
                         (kind=='data' and str(exc)=='DEPLOY_TARGET_CHANGED') or
                         (kind=='schedule' and str(exc).startswith(('DEPLOY_TIMER_FAILED / ','DEPLOY_COMMAND_FAILED / crontab / rc=', 'DEPLOY_CRON_TARGET_CHANGED','DEPLOY_CRON_USER_MISSING','DEPLOY_CRON_SYNTAX_INVALID'))) or
                         (kind=='unit-definition' and str(exc).startswith('DEPLOY_UNIT_ASSET_CONFLICT / ')) or
+                        (kind=='dkms' and str(exc).startswith('DEPLOY_DKMS_')) or
                         (kind=='unit-activate' and str(exc).startswith(('DEPLOY_UNIT_START_FAILED / ','DEPLOY_UNIT_NOT_ACTIVE')))):raise
                 need(set(control)<=set(deploy_control_state(call)),'DEPLOY_CONTROL_SERVICE_LOST')
                 incomplete[item['id']]=item['name']
@@ -5175,6 +5232,66 @@ def build_archived_awg(root,inventory,recipe,call,target=Path('/')):
     call(['depmod','-a',kernel],timeout=120)
     call(['modprobe','amneziawg'],timeout=45)
     need(awg_loaded(),'DEPLOY_AWG_MODULE_REQUIRED')
+
+
+def build_archived_dkms(root,item,call=deploy_command,target=Path('/')):
+    """Build one selected archived DKMS source for the live target kernel."""
+    need(target==Path('/'),'DEPLOY_DKMS_LIVE_REQUIRED')
+    name,version,source=item.get('name'),item.get('version'),item.get('source')
+    need(isinstance(name,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}',name),
+         'DEPLOY_DKMS_MODULE_INVALID')
+    need(isinstance(version,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}',version),
+         'DEPLOY_DKMS_VERSION_INVALID')
+    need(isinstance(source,str) and re.fullmatch(r'/usr/src/[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}',source),
+         'DEPLOY_DKMS_SOURCE_INVALID')
+    src=deploy_inside(root,source)
+    need(dkms_tree_hash(src)==item.get('sha256'),'DEPLOY_DKMS_SOURCE_CHANGED')
+    kernel=os.uname().release
+    target_source=deploy_inside(target,source)
+    env_safe_config_dir(target_source.parent)
+    if deploy_exists(target_source):
+        need(dkms_tree_hash(target_source)==item.get('sha256'),'DEPLOY_DKMS_SOURCE_CONFLICT')
+    else:
+        with tempfile.TemporaryDirectory(dir=target_source.parent) as tmp:
+            staged=Path(tmp)/src.name
+            shutil.copytree(src,staged,symlinks=True)
+            need(dkms_tree_hash(staged)==item.get('sha256'),'DEPLOY_DKMS_SOURCE_CHANGED')
+            deploy_rename_new(staged,target_source)
+    if not (Path('/lib/modules')/kernel/'build/Makefile').is_file():
+        headers='linux-headers-'+kernel
+        call(['apt-get','update'],timeout=600)
+        preview=call([*APT_RECOVERY_FLAGS,'-s','install',headers],capture=True,timeout=180)
+        need(not any(line.startswith(('Remv ','Purg ')) for line in preview.splitlines()),
+             'DEPLOY_DKMS_HEADERS_CONFLICT')
+        call([*APT_RECOVERY_FLAGS,'-y','install',headers],timeout=1800)
+        need((Path('/lib/modules')/kernel/'build/Makefile').is_file(),'DEPLOY_DKMS_HEADERS_MISSING')
+    if not shutil.which('dkms') or not shutil.which('make') or not shutil.which('gcc'):
+        env_apt_apply(['dkms','build-essential'],call)
+    spec=['-m',name,'-v',version]
+    link=Path('/var/lib/dkms')/name/version/'source'
+    if deploy_exists(link):
+        need(link.is_symlink() and link.resolve()==target_source,'DEPLOY_DKMS_SOURCE_CONFLICT')
+    else:
+        call(['dkms','add',*spec],timeout=120)
+    status=call(['dkms','status',*spec,'-k',kernel],capture=True,timeout=30)
+    installed=any(re.match(r'^\s*'+re.escape(name)+r'(?:/|,\s*)'+re.escape(version)+
+                           r',\s*'+re.escape(kernel)+r',.*:\s*installed',line)
+                  for line in status.splitlines())
+    if not installed:call(['dkms','install',*spec,'-k',kernel],timeout=1800)
+    call(['depmod','-a',kernel],timeout=120)
+    modules=item.get('built_modules') or [name]
+    loaded=[]
+    for module in modules:
+        need(isinstance(module,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}',module),
+             'DEPLOY_DKMS_BUILT_MODULE_INVALID')
+        need(call(['modinfo','-k',kernel,module],capture=True,timeout=30).strip(),
+             'DEPLOY_DKMS_MODULE_METADATA_MISSING / '+module)
+        if item.get('required',True):
+            call(['modprobe',module],timeout=45)
+            need(Path('/sys/module',module).is_dir(),'DEPLOY_DKMS_MODULE_LOAD_FAILED / '+module)
+            loaded.append(module)
+    return dict(kernel=kernel,registered=True,built=True,installed=True,loaded=loaded,
+                autoinstall=bool(item.get('autoinstall')))
 
 
 def awg_action(call=deploy_command):

@@ -82,13 +82,18 @@ def api_hosts(src,dst,remote,stage,platforms):
         apps=names(row.get('name') for row in software if row.get('kind')=='application')
         services=names(workloads(data.get('apps',[])))
         dbs=names(x for x in apps+services+(containers or []) if re.search('postgres|mariadb|mysql|redis|mongo|clickhouse',x,re.I))
+        module_rows=dkms_inventory(data)
         result[side]=dict(platforms[side],ipv4=data.get('public_ipv4',[])[:12],ipv6=data.get('public_ipv6',[])[:12],
             memory=sizes,applications=apps,services=services,serviceCount=len(data['apps']),
             userUnits=names(users) if users is not None else None,databases=dbs,
             containers=names(containers) if containers is not None else None,
             volumes=names(data['docker_store']['volumes']) if 'docker_store' in data else None,
             packageCount=len(data.get('packages','').splitlines()),held=names(data.get('holds','').splitlines()),
-            listenerCount=len(data.get('listeners','').splitlines()),modules=names(working_dkms(data)),
+            listenerCount=len(data.get('listeners','').splitlines()),modules=names(row.get('name') for row in module_rows),
+            dkmsModules=[dict(name=row.get('name'),version=row.get('version'),registered=bool(row.get('registered')),
+                              sourceKernel=row.get('source_kernel'),installedKernels=row.get('installed_kernels',[]),
+                              autoinstall=bool(row.get('autoinstall')),packageOwner=bool(row.get('package_owner')))
+                         for row in module_rows[:60]],
             interfaces=names(interfaces) if interfaces is not None else None,
             ufw=('Status: active' in data['ufw']) if data.get('ufw') else None,
             routeCount=len(data['routes'].splitlines()) if 'routes' in data else None,
@@ -813,6 +818,158 @@ done''')
 
 
 
+DKMS_IDENT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}$')
+DKMS_SOURCE = re.compile(r'^/usr/src/[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}$')
+
+# dkms.conf is shell syntax and must never be sourced during inventory.  This
+# reads only declarative fields needed to restore a module, and also records
+# the package owner when one exists.  It therefore works for a custom module
+# whose registration in /var/lib/dkms has disappeared.
+DKMS_SOURCE_PROBE = r'''
+import glob,json,os,re,subprocess
+ident=re.compile(r'^[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}$')
+out=[]
+for conf in sorted(glob.glob('/usr/src/*/dkms.conf')):
+    if not os.path.isfile(conf) or os.path.islink(conf):
+        continue
+    folder=os.path.dirname(conf)
+    if not re.fullmatch(r'/usr/src/[A-Za-z0-9][A-Za-z0-9._+~_-]{0,100}',folder):
+        continue
+    try: text=open(conf,encoding='utf-8',errors='replace').read(1024*1024)
+    except OSError: continue
+    def field(name):
+        m=re.search(r'(?m)^\s*'+re.escape(name)+r'\s*=\s*["\']?([^"\'\\s#]+)',text)
+        return m.group(1) if m else ''
+    name,version=field('PACKAGE_NAME'),field('PACKAGE_VERSION')
+    if not ident.fullmatch(name or '') or not ident.fullmatch(version or ''):
+        continue
+    auto=field('AUTOINSTALL').lower() in ('yes','true','1')
+    modules=[]
+    for m in re.finditer(r'(?m)^\s*BUILT_MODULE_NAME(?:\[[^]]+\])?\s*=\s*["\']?([^"\'\\s#]+)',text):
+        if ident.fullmatch(m.group(1)): modules.append(m.group(1))
+    owner=''
+    try:
+        probe=subprocess.run(['dpkg-query','-S',conf],capture_output=True,text=True,timeout=5)
+        if probe.returncode==0: owner=probe.stdout.split(':',1)[0].strip()
+    except (OSError,subprocess.SubprocessError): pass
+    out.append(dict(name=name,version=version,source=folder,config=conf,
+                    autoinstall=auto,built_modules=sorted(set(modules)),
+                    package_owner=owner))
+print(json.dumps(out,separators=(',',':')))
+'''
+
+
+def probe_dkms_sources(cmd):
+    try:
+        raw=cmd('python3','-I','-S','-c',DKMS_SOURCE_PROBE)
+        data=json.loads(raw or '[]')
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+        return []
+    if not isinstance(data,list):return []
+    result=[]
+    for row in data:
+        if not isinstance(row,dict):continue
+        name,version,source=row.get('name'),row.get('version'),row.get('source')
+        if not (isinstance(name,str) and DKMS_IDENT.fullmatch(name) and
+                isinstance(version,str) and DKMS_IDENT.fullmatch(version) and
+                isinstance(source,str) and DKMS_SOURCE.fullmatch(source)):
+            continue
+        owner=row.get('package_owner','')
+        result.append(dict(name=name,version=version,source=source,
+                           config=source+'/dkms.conf',autoinstall=bool(row.get('autoinstall')),
+                           built_modules=[x for x in row.get('built_modules',[])
+                                          if isinstance(x,str) and DKMS_IDENT.fullmatch(x)],
+                           package_owner=owner if isinstance(owner,str) else ''))
+    return result
+
+
+def parse_loaded_modules(text):
+    return sorted({row.split()[0] for row in (text or '').splitlines()
+                   if row.split() and DKMS_IDENT.fullmatch(row.split()[0])})
+
+
+def parse_dkms_status(text):
+    """Return status records without treating a directory name as evidence."""
+    result=[]
+    pattern=re.compile(r'^\s*([A-Za-z0-9][A-Za-z0-9._+~_-]*)(?:/|,\s*)'
+                       r'([A-Za-z0-9][A-Za-z0-9._+~_-]*),\s*([^,]+),\s*([^:]+):\s*([A-Za-z]+)')
+    for line in (text or '').splitlines():
+        match=pattern.match(line)
+        if not match:continue
+        name,version,kernel,arch,state=match.groups()
+        result.append(dict(name=name,version=version,kernel=kernel.strip(),
+                           arch=arch.strip(),state=state.lower()))
+    return result
+
+
+def dkms_inventory(src):
+    """Merge declarative source metadata and dkms status into safe records."""
+    records=[]
+    raw=src.get('dkms_modules',[])
+    if isinstance(raw,str):
+        try:raw=json.loads(raw)
+        except ValueError:raw=[]
+    if isinstance(raw,list):
+        for row in raw:
+            if not isinstance(row,dict):continue
+            name,version,source=row.get('name'),row.get('version'),row.get('source','')
+            if not (isinstance(name,str) and DKMS_IDENT.fullmatch(name) and
+                    isinstance(version,str) and DKMS_IDENT.fullmatch(version)):
+                continue
+            if source and (not isinstance(source,str) or not DKMS_SOURCE.fullmatch(source)):continue
+            records.append(dict(name=name,version=version,source=source,
+                                config=row.get('config') or (source+'/dkms.conf' if source else ''),
+                                autoinstall=bool(row.get('autoinstall')),
+                                built_modules=list(row.get('built_modules') or []),
+                                package_owner=row.get('package_owner','') or '',
+                                registered=bool(row.get('registered',False)),kernels={}))
+    by_key={(r['name'],r['version']):r for r in records}
+    for status in parse_dkms_status(src.get('dkms','')):
+        key=(status['name'],status['version'])
+        row=by_key.get(key)
+        if row is None:
+            row=dict(name=status['name'],version=status['version'],source='',config='',
+                     autoinstall=False,built_modules=[],package_owner='',registered=True,kernels={})
+            records.append(row);by_key[key]=row
+        row['registered']=True
+        row.setdefault('kernels',{})[status['kernel']]=status['state']
+        row.setdefault('arch',status['arch'])
+    for row in records:
+        row['installed_kernels']=sorted(k for k,v in row.get('kernels',{}).items() if v=='installed')
+        row['built_kernels']=sorted(k for k,v in row.get('kernels',{}).items() if v in ('built','installed'))
+        row['source_kernel']=src.get('kernel','')
+        row['required']=False
+    return records
+
+
+def dkms_requirements(src,kernel=None):
+    """Select module versions with evidence, never lexical ordering."""
+    records=dkms_inventory(src)
+    if not records:
+        return [dict(name=name,version=version,source='/usr/src/'+name+'-'+version,
+                     registered=True,required=True,source_kernel=src.get('kernel',''),
+                     target_kernel=kernel or '') for name,version in working_dkms(src).items()]
+    source_kernel=src.get('kernel','').strip()
+    loaded=set(src.get('dkms_loaded',[]) or [])
+    selected=[]
+    for name in sorted({r['name'] for r in records}):
+        group=[r for r in records if r['name']==name]
+        installed=[r for r in group if source_kernel and r.get('kernels',{}).get(source_kernel)=='installed']
+        installed_any=[r for r in group if any(state=='installed' for state in r.get('kernels',{}).values())]
+        package=[r for r in group if r.get('package_owner')]
+        loaded_rows=[r for r in group if name in loaded or name.replace('-','_') in loaded]
+        auto=[r for r in group if r.get('autoinstall')]
+        candidates=installed or installed_any or package or loaded_rows or auto or group
+        if len(candidates)!=1:
+            raise ValueError('DEPLOY_DKMS_VERSION_AMBIGUOUS '+name)
+        row=dict(candidates[0])
+        row['required']=bool(installed or installed_any or package or loaded_rows or auto)
+        row['source_kernel']=source_kernel
+        row['target_kernel']=kernel or ''
+        selected.append(row)
+    return selected
+
+
 def ssh_reachable(remote,addresses,ports):
     # Only the destination's locally observed sshd endpoints. No authentication.
     if not addresses or not ports:
@@ -1522,6 +1679,19 @@ def inspect_host(cmd,platform=None):
     data['storage'] = cmd('df','-lPT')
     data['memory'] = cmd('cat','/proc/meminfo')
     data['dkms'] = cmd('sh','-c','if command -v dkms >/dev/null; then dkms status; fi')
+    # Keep DKMS source metadata separate from the human-readable status.  The
+    # latter is legitimately empty for a custom module which has not yet been
+    # registered on this kernel (the incident that motivated this path).
+    data['dkms_modules'] = probe_dkms_sources(cmd)
+    data['dkms_sources'] = cmd('sh','-c',
+        "find /usr/src -mindepth 2 -maxdepth 2 -type f -name dkms.conf -printf '%h\\n' 2>/dev/null | sort -u || true").splitlines()
+    data['dkms_loaded'] = parse_loaded_modules(cmd('sh','-c','cat /proc/modules 2>/dev/null || true'))
+    data['dkms_headers'] = cmd('sh','-c',
+        "for p in /lib/modules/*/build/Makefile; do test -f \"$p\" && dirname \"$(dirname \"$p\")\" | sed 's#^/lib/modules/##'; done 2>/dev/null | sort -u || true").splitlines()
+    data['dkms_boot_kernel'] = cmd('sh','-c',
+        "for p in /vmlinuz /boot/vmlinuz; do test -L \"$p\" && readlink -f \"$p\"; done 2>/dev/null | sed -n 's#^.*/vmlinuz-##p' | head -n1")
+    data['dkms_current_kernel'] = data['kernel'].strip()
+    data['dkms_next_boot_kernel'] = data['dkms_boot_kernel'].strip() or data['dkms_current_kernel']
     data['docker'] = cmd('sh','-c','if systemctl is-active --quiet docker; then docker ps -q --no-trunc; fi').split()
     if 'docker.service' in app_units(data['active']):
         data['docker_store'] = docker_store(cmd)
@@ -1744,8 +1914,12 @@ true""").splitlines()
     files.extend(remote('sh','-c',r'''find /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly -type f 2>/dev/null |
 while IFS= read -r p; do dpkg-query -S "$p" >/dev/null 2>&1 || echo "$p"; done
 if test -f /etc/crontab; then echo /etc/crontab; fi''').splitlines())
-    for name,version in re.findall(r'(?m)^([\w.-]+)/([\w.+~-]+)',src['dkms']):
-        files.append('/usr/src/'+name+'-'+version)
+    # Copy only the source trees selected from inventory evidence.  This is
+    # important on hosts which retain several historical /usr/src trees: the
+    # destination must not silently inherit an arbitrary old module.
+    for row in dkms_requirements(src):
+        source=row.get('source') or '/usr/src/'+row['name']+'-'+row['version']
+        if DKMS_SOURCE.fullmatch(source):files.append(source)
     for i in range(0,len(missing),100):
         files.extend(remote('sh','-c',
             'dpkg-query -L "$@" | while IFS= read -r p; do if test -f "$p"; then echo "$p"; fi; done',
@@ -2671,25 +2845,104 @@ def working_dkms(src):
 
 
 def install_dkms(job,modules,release,run):
+    rows=[]
+    if isinstance(modules,dict):
+        rows=[dict(name=name,version=version,source='/usr/src/'+name+'-'+version,
+                   required=True) for name,version in modules.items()]
+    else:
+        rows=[dict(row) for row in (modules or [])]
+    current_row=None;current_source_row=None
     try:
-        for mod,version in modules.items():
+        for row in rows:
+            mod,version=row.get('name',''),row.get('version','')
+            require(DKMS_IDENT.fullmatch(mod or '') and DKMS_IDENT.fullmatch(version or ''),
+                    'Invalid DKMS module identity')
+            source=row.get('source') or '/usr/src/'+mod+'-'+version
+            require(DKMS_SOURCE.fullmatch(source),'Invalid DKMS source path')
+            record=dict(name=mod,version=version,source=source,target_kernel=release,
+                        source_kernel=row.get('source_kernel',''),registration='pending',
+                        build='pending',installation='pending',verification='pending',
+                        moduleLoad='pending',dependentService=row.get('dependentService',''))
+            current_row=record
+            current_source_row=row
             activity(job,'dkms',mod+' '+version+' / '+release)
-            view_update(job,operation='dkms',operationDetail=mod+' '+version+' / '+release)
+            view_update(job,operation='dkms',operationLabelRu='Восстановление модулей ядра',
+                        operationLabelEn='Kernel module recovery',
+                        operationDetail=mod+' '+version+' / '+release,dkmsModules=rows)
             args=['-m',mod,'-v',version]
             if not Path('/var/lib/dkms',mod,version).exists():
-                require(Path('/usr/src',mod+'-'+version,'dkms.conf').is_file(),'Missing DKMS sources: '+mod)
+                require(Path(source,'dkms.conf').is_file(),'Missing DKMS sources: '+mod+' '+version)
                 run(['dkms','add',*args],timeout=120)
-            run(['dkms','install',*args,'-k',release],timeout=1800)
+            record['registration']='pass'
+            # Do not rebuild a valid target-kernel installation.  This makes
+            # resume/retry idempotent while still repairing an unregistered or
+            # old-kernel-only source.
             status=call('dkms','status',*args,'-k',release)
-            require(working_dkms(dict(kernel=release,dkms=status)).get(mod)==version,'DKMS unavailable: '+mod)
+            installed=any(x['name']==mod and x['version']==version and
+                          x['kernel']==release and x['state']=='installed'
+                          for x in parse_dkms_status(status))
+            if not installed:
+                run(['dkms','install',*args,'-k',release],timeout=1800)
+                record['build']='pass';record['installation']='pass'
+            else:
+                record['build']='already-ready';record['installation']='already-ready'
+            run(['depmod','-a',release],timeout=120)
+            status=call('dkms','status',*args,'-k',release)
+            require(any(x['name']==mod and x['version']==version and
+                        x['kernel']==release and x['state']=='installed'
+                        for x in parse_dkms_status(status)),
+                    'DKMS unavailable: '+mod+' '+version+' / '+release)
+            modules_to_check=row.get('built_modules') or [mod]
+            for module in modules_to_check:
+                require(DKMS_IDENT.fullmatch(module),'Invalid DKMS built module')
+                require(call('modinfo','-k',release,module).strip(),'DKMS module metadata missing: '+module)
+            record['verification']='pass'
+            record['status']='ready'
+            row.update(record)
+        return rows
+    except Exception as exc:
+        # Leave the per-module stage in the presentation for retry diagnostics;
+        # the caller keeps the migration journal and staged data intact.
+        if current_row is not None:
+            current_row['status']='failed';current_row['error']=str(exc)[:240]
+            if current_source_row is not None:current_source_row.update(current_row)
+        view_update(job,dkmsModules=rows)
+        raise
     finally:
         view_update(job,operation='',operationDetail='')
+
+
+def verify_dkms_modules(job,modules,release,run):
+    """Verify the target kernel, then load only modules used by the source."""
+    status=call('sh','-c','if command -v dkms >/dev/null; then dkms status; fi')
+    records=parse_dkms_status(status)
+    loaded=[]
+    for row in modules:
+        mod,version=row['name'],row['version']
+        require(any(x['name']==mod and x['version']==version and
+                    x['kernel']==release and x['state']=='installed' for x in records),
+                'DKMS unavailable: '+mod+' '+version+' / '+release)
+        modules_to_check=row.get('built_modules') or [mod]
+        for module in modules_to_check:
+            require(DKMS_IDENT.fullmatch(module),'Invalid DKMS built module')
+            require(call('modinfo','-k',release,module).strip(),
+                    'DKMS module metadata missing: '+module)
+            if row.get('required'):
+                run(['modprobe',module],timeout=45)
+                require(Path('/sys/module',module).is_dir() or
+                        module in parse_loaded_modules(call('cat','/proc/modules')),
+                        'DKMS module load failed: '+module)
+                loaded.append(module)
+        row['verification']='pass'
+        row['moduleLoad']='pass' if row.get('required') else 'not-required'
+    view_update(job,dkmsLoaded=sorted(set(loaded)),dkmsStatus='ready')
+    return sorted(set(loaded))
 
 
 def pending_module_kernel(src,root=Path('/')):
     # Only switch to an already installed default kernel, and only if the
     # running kernel has neither headers nor an installable header candidate.
-    if not working_dkms(src) or not (root/'run/reboot-required').is_file():return ''
+    if not dkms_requirements(src) or not (root/'run/reboot-required').is_file():return ''
     current=os.uname().release
     if (root/'lib/modules'/current/'build/Makefile').is_file():return ''
     image=(root/'boot/vmlinuz').resolve()
@@ -2735,13 +2988,26 @@ def resume_kernel_preparation(state,job):
 
 def prepare_clone_modules(job,src):
     import backup
-    modules=working_dkms(src)
-    if not modules:return
     release=os.uname().release
+    modules=dkms_requirements(src,release)
+    if not modules:
+        view_update(job,dkmsModules=[],dkmsStatus='not-required',
+                    dkmsStatusLabelRu='Модули ядра не требуются',
+                    dkmsStatusLabelEn='No kernel modules required',kernelModulesVerified=True)
+        return
     current=call('sh','-c','if command -v dkms >/dev/null; then dkms status; fi')
-    present=working_dkms(dict(kernel=release,dkms=current))
-    modules={name:version for name,version in modules.items() if present.get(name)!=version}
-    if not modules:return
+    present={(x['name'],x['version']):x for x in parse_dkms_status(current)
+             if x['kernel']==release and x['state']=='installed'}
+    modules=[row for row in modules if (row['name'],row['version']) not in present]
+    if not modules:
+        ready=[dict(row,registration='already-ready',build='already-ready',
+                    installation='already-ready',verification='pending')
+               for row in dkms_requirements(src,release)]
+        verify_dkms_modules(job,ready,release,backup.deploy_command)
+        view_update(job,dkmsModules=ready,dkmsStatus='ready',
+                    dkmsStatusLabelRu='Модули ядра готовы',dkmsStatusLabelEn='Kernel modules ready',
+                    kernelModulesVerified=True)
+        return
     dependencies=['dkms','build-essential']
     if not Path('/lib/modules',release,'build/Makefile').is_file():
         dependencies.append('linux-headers-'+release)
@@ -2752,15 +3018,36 @@ def prepare_clone_modules(job,src):
     run([*flags,'-s','install',*dependencies],timeout=240)
     run([*flags,'-y','install',*dependencies],timeout=1800)
     require(Path('/lib/modules',release,'build/Makefile').is_file(),'Kernel headers unavailable')
-    for name,version in modules.items():
-        dest=Path('/usr/src',name+'-'+version)
+    for row in modules:
+        name,version=row['name'],row['version']
+        dest=Path(row.get('source') or '/usr/src/'+name+'-'+version)
+        require(DKMS_SOURCE.fullmatch(str(dest)),'Unsafe module path')
         source=job/'stage'/dest.relative_to('/')
         require(dest.resolve()==dest and source.resolve()==source,'Unsafe module path')
-        if not exists(dest):
-            require((source/'dkms.conf').is_file() and not (source/'dkms.conf').is_symlink(),'Missing source: '+name)
+        require((source/'dkms.conf').is_file() and not (source/'dkms.conf').is_symlink(),
+                'Missing source: '+name+' '+version)
+        if exists(dest):
+            require(dest.is_dir() and not dest.is_symlink(),'DKMS source conflict: '+name+' '+version)
+            import hashlib
+            def digest(folder):
+                h=hashlib.sha256()
+                for entry in sorted(folder.rglob('*')):
+                    if entry.is_symlink() or not (entry.is_dir() or entry.is_file()):
+                        raise ValueError('Unsafe DKMS source: '+str(entry))
+                    h.update(str(entry.relative_to(folder)).encode()+b'\0')
+                    if entry.is_file():
+                        with entry.open('rb') as stream:
+                            for chunk in iter(lambda:stream.read(1024*1024),b''):h.update(chunk)
+                return h.digest()
+            if digest(source)!=digest(dest):
+                checkpoint(job,dest);copy_tree(source,dest,exact=True)
+        else:
             checkpoint(job,dest)
             copy_tree(source,dest)
     install_dkms(job,modules,release,run)
+    verify_dkms_modules(job,modules,release,run)
+    view_update(job,dkmsStatusLabelRu='Модули ядра готовы',dkmsStatusLabelEn='Kernel modules ready',
+                kernelModulesVerified=True)
 
 
 def install_packages(job,src,dst,report=None,activate=None):
@@ -2769,7 +3056,7 @@ def install_packages(job,src,dst,report=None,activate=None):
     activity(job,'dependencies')
     if not preflight:report=api_read(job/'presentation.json').get('apt',dict(warnings=[]))
     versions=packages(src['packages'])
-    modules=working_dkms(src)
+    modules=dkms_requirements(src,os.uname().release)
     dkms=bool(modules or any(x.endswith('-dkms') for x in versions))
     release=os.uname().release
     def run(argv,**kwargs):
@@ -2880,7 +3167,7 @@ def install_packages(job,src,dst,report=None,activate=None):
     if dkms:
         require(Path('/lib/modules',release,'build/Makefile').is_file(),'Kernel headers unavailable')
         install_dkms(job,modules,release,run)
-        if 'amneziawg' in src['dkms'].lower() or 'amneziawg-dkms' in versions:
+        if 'amneziawg' in src.get('dkms','').lower() or 'amneziawg-dkms' in versions:
             backup.prepare_awg(backup.awg_action(),run)
 
 
@@ -3674,7 +3961,9 @@ def rows_tab(text):
 def clone_plan(stage,target,job,changed=None):
     # Build a NUL-delimited plan before touching the destination. Do not copy
     # a directory recursively from this plan: every child must pass separately.
-    protect=set(CLONE_RUNTIME+CLONE_HOST+CLONE_CONTROL+('/etc/ufw','/usr/lib/modules','/var/lib/dkms',
+    # DKMS source trees are restored selectively by prepare_clone_modules;
+    # copying all historical /usr/src entries would mask the version choice.
+    protect=set(CLONE_RUNTIME+CLONE_HOST+CLONE_CONTROL+('/etc/ufw','/usr/src','/usr/lib/modules','/var/lib/dkms',
         '/var/lib/dpkg','/etc/default/nginx','/etc/passwd','/etc/shadow','/etc/group','/etc/gshadow',
         '/etc/passwd-','/etc/shadow-','/etc/group-','/etc/gshadow-')) | clone_preserved(job,target)
     protected_packages=set(api_read(job/'clone-keep.json'))
@@ -5608,7 +5897,7 @@ def main(lang,automatic=None,choice=None,api=None):
         if full and s['phase']=='prepare':
             import shutil
             clone_validate(stage)
-            if api and not s.get('kernelAttempted') and not s.get('fenced') and working_dkms(src):
+            if api and not s.get('kernelAttempted') and not s.get('fenced') and dkms_requirements(src):
                 call('apt-get','update')
                 kernel=pending_module_kernel(src)
                 if kernel:

@@ -604,6 +604,22 @@ class Networks(unittest.TestCase):
             inv['kernel']='other'
             with self.assertRaisesRegex(b.Failure,'AMBIGUOUS'):b.archived_awg(root,inv)
 
+    def test_rff_recovery_plan_contains_selected_dkms_source(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();source=root/'usr/src/demo-1';source.mkdir(parents=True)
+            (source/'Makefile').write_text('fixture');(source/'dkms.conf').write_text('fixture')
+            inventory={'dkms_required':[dict(name='demo',version='1',source='/usr/src/demo-1',
+                                              built_modules=['demo'],autoinstall=True,required=True)]}
+            items=[];omitted=[]
+            with patch.object(b,'dkms_tree_hash',return_value='digest'):
+                b.recovery_options(root,inventory,items,set(),omitted)
+            row=next(x for x in items if x['kind']=='dkms')
+            self.assertEqual((row['name'],row['version'],row['source'],row['sha256']),
+                             ('demo','1','/usr/src/demo-1','digest'))
+            self.assertTrue(row['default_select'])
+
     def test_capture_diagnostics(self):
         import io
         for a,bcode,msg,expected in [(2,0,b'tar: gone: Cannot stat: No such file or directory\n','Cannot stat'),(1,0,b'tar: file shrank\n','shrank'),(1,0,b'','tar rc=1'),(-13,1,b'','zstd rc=1'),(1,0,b'tar: a: file changed as we read it\ntar: unknown\n','unknown')]:
