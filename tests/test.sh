@@ -139,6 +139,87 @@ grep -q 'chmod 0755 "$stage"' install.sh
 grep -q 'uninstall)' manager.sh
 printf 'MP11_CHANNEL_ATOMIC_UNINSTALL_STATIC: PASS\n'
 
+# MP11.RFS.H4: the selected channel is a first-class menu action. Self-update
+# and check-update must consume the persisted channel without asking again.
+grep -Fq '30|$channel_label' ui.sh
+grep -q '30) rfs_channel_menu' ui.sh
+grep -q 'STABLE — main' manager.sh
+grep -q 'DEV — dev' manager.sh
+! grep -q 'Канал обновления \[main/dev' manager.sh
+mkdir -p "$D/channel-app"
+printf 'dev\n' > "$D/channel-app/channel"
+cat > "$D/channel-app/bootstrap.sh" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "${RFS_CHANNEL_ARGS:?}"
+exit "${RFS_CHANNEL_RC:-0}"
+MOCK
+chmod +x "$D/channel-app/bootstrap.sh"
+head -n -1 manager.sh > "$D/manager-lib-channel.sh"
+channel_result=$(bash -c '
+  source "$1"
+  APP_DIR="$2"; root(){ :; }; confirm(){ return 0; }
+  export RFS_CHANNEL_ARGS="$APP_DIR/args"
+  rfs_channel_menu
+  printf "CURRENT=%s\n" "$(cat "$APP_DIR/channel")"
+' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
+1
+0
+INPUT
+grep -Fxq 'CURRENT=main' <<< "$channel_result"
+grep -Fq 'Смена канала требует установки другой сборки' <<< "$channel_result"
+channel_result=$(bash -c '
+  source "$1"
+  APP_DIR="$2"; root(){ :; }; confirm(){ return 0; }
+  rfs_channel_menu
+  printf "CURRENT=%s\n" "$(cat "$APP_DIR/channel")"
+' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
+2
+0
+INPUT
+grep -Fxq 'CURRENT=dev' <<< "$channel_result"
+# Cancel leaves the persisted channel intact, and a fresh shell sees it.
+printf 'main\n' > "$D/channel-app/channel"
+cancel_result=$(bash -c 'source "$1"; APP_DIR="$2"; root(){ :; }; rfs_channel_menu; printf "CURRENT=%s\n" "$(cat "$APP_DIR/channel")"' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
+0
+INPUT
+grep -Fxq 'CURRENT=main' <<< "$cancel_result"
+# No channel prompt is allowed during ordinary self-update; the persisted
+# channel is passed directly to bootstrap, including when that update fails.
+update_result=$(bash -c '
+  source "$1"
+  APP_DIR="$2"; root(){ :; }; confirm(){ return 0; }
+  export RFS_CHANNEL_ARGS="$APP_DIR/args" RFS_CHANNEL_RC=0
+  self_update
+  printf "ARGS=%s\n" "$(cat "$APP_DIR/args")"
+' _ "$D/manager-lib-channel.sh" "$D/channel-app" 2>&1)
+! grep -q 'Канал обновления \[main/dev' <<< "$update_result"
+grep -Fxq 'ARGS=--update --channel=main' <<< "$update_result"
+# check-update resolves the same persisted channel, and an update failure does
+# not overwrite the selected channel or trigger another channel prompt.
+check_result=$(bash -c '
+  source "$1"
+  APP_DIR="$2"
+  printf "main\n" > "$APP_DIR/channel"
+  curl(){ printf "%s\n" "$*" >> "$APP_DIR/curl.log"; case "$*" in *api.github.com*) printf "{\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}";; *raw.githubusercontent.com*) printf "VERSION=1.2.0\n";; esac; }
+  rfs_update_probe
+  cat "$APP_DIR/curl.log"
+' _ "$D/manager-lib-channel.sh" "$D/channel-app")
+grep -Fq '/commits/main' <<< "$check_result"
+failure_result=$(bash -c '
+  source "$1"
+  APP_DIR="$2"; root(){ :; }; confirm(){ return 0; }
+  export RFS_CHANNEL_ARGS="$APP_DIR/args" RFS_CHANNEL_RC=1
+  if self_update; then printf "RC=0\n"; else printf "RC=%s\n" "$?"; fi
+  printf "CHANNEL=%s\n" "$(cat "$APP_DIR/channel")"
+' _ "$D/manager-lib-channel.sh" "$D/channel-app" 2>&1)
+grep -Fxq 'RC=1' <<< "$failure_result"
+grep -Fxq 'CHANNEL=main' <<< "$failure_result"
+en_channel=$(RFS_LANG=en bash -c 'source "$1"; APP_DIR="$2"; root(){ :; }; rfs_channel_menu' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
+0
+INPUT
+grep -Fq 'Update channel' <<< "$en_channel"
+printf 'MP11_RFS_CHANNEL_UX: PASS\n'
+
 # P8: progress countdown and log tail invariants (read-only mock).
 grep -q 'rfs_scan_render' manager.sh
 grep -q 'Успешных TLS-подключений' manager.sh

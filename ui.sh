@@ -50,6 +50,12 @@ rfs_banner(){
  [[ ! -r "$APP_DIR/channel" ]] || read -r channel < "$APP_DIR/channel"
  printf '  %s%s: %s  |  %s: %s%s\n' "$RFS_DIM" "$(rfs_t 'Сборка')" "${revision:0:12}" "$(rfs_t 'Канал')" "$channel" "$RFS_RESET"
 }
+rfs_current_channel(){
+ local channel=dev
+ [[ ! -r "$APP_DIR/channel" ]] || read -r channel < "$APP_DIR/channel"
+ [[ "$channel" == main || "$channel" == dev ]] || channel=dev
+ printf '%s' "$channel"
+}
 # W4.11: terminal geometry is read from the attached PTY, not cached COLUMNS.
 rfs_geometry(){
  local size
@@ -71,7 +77,11 @@ rfs_menu_entries(){
      if [[ ${RFS_MENU_FULL_STATE:-off} == on ]]; then printf '%s\n' '25|Отключить полный доступ'
      else printf '%s\n' '25|Включить полный доступ'; fi;;
  4) printf '%s\n' '26|Службы systemd' '27|Контейнеры Docker' '19|Reverse Proxy Manager|конфигурация Nginx' '11|Классический 3x-ui (MHSanaei)|установка панели' '12|LucX-UI (AlexeyLCP)|установка панели' '13|RKN Guard (Flecksis)|установка сервиса' '14|MTProxyL (Liafanx)|установка сервиса';;
- 7) printf '%s\n' '17|Язык / Language|русский или английский' '15|Проверить обновления RFS|запрос версии из GitHub' '10|Обновить RFS|канал MAIN или DEV выбирается перед применением';;
+ 7)
+   local channel channel_label
+   channel=$(rfs_current_channel)
+   if [[ "$channel" == main ]]; then channel_label='Канал обновлений: STABLE — main'; else channel_label='Канал обновлений: DEV — dev'; fi
+   printf '%s\n' '17|Язык / Language|русский или английский' '15|Проверить обновления RFS|запрос версии из GitHub' '10|Обновить RFS|используется текущий канал' "30|$channel_label";;
  esac
 }
 rfs_page_title(){
@@ -455,6 +465,7 @@ rfs_menu(){
     27) rfs_action docker ps -a;;
     28) rfs_action rfs_network_overview;;
     29) rfs_action rfs_reboot_dialog;;
+    30) rfs_channel_menu || info "STATE: FAIL / RC=$?";;
     21) rfs_action apt_refresh;;
     11) rfs_action rfs_install_third_party 3x-ui;;
     12) rfs_action rfs_install_third_party lucx-ui;;
@@ -462,7 +473,7 @@ rfs_menu(){
     14) rfs_action rfs_install_third_party mtproxyl;;
     *) info 'Неизвестный пункт';;
    esac
-   case "$choice" in 9|17|18|19|20|22|23|24) ;; *) rfs_pause;; esac
+   case "$choice" in 9|17|18|19|20|22|23|24|30) ;; *) rfs_pause;; esac
   done
   # Return a distinct status after alternate-screen EXIT cleanup.
   # Parent shell execs fresh code instead of reusing previously sourced functions.

@@ -741,30 +741,39 @@ rfs_channel_status(){
 }
 rfs_channel_set(){
  root || return 1
- local target=${1:-}
+ local target=${1:-} current=dev
  [[ "$target" == dev || "$target" == main ]] || { die 'CHANNEL must be main or dev'; return 2; }
+ [[ -r "$APP_DIR/channel" ]] && read -r current < "$APP_DIR/channel"
+ [[ "$current" == dev || "$current" == main ]] || current=dev
+ if [[ "$current" == "$target" ]]; then
+  info "$(rfs_t 'Канал уже выбран:') $target"
+  return 0
+ fi
  local tmp
  tmp=$(mktemp "$APP_DIR/.channel.XXXXXX") || return 1
  if printf '%s\n' "$target" > "$tmp" && chmod 0644 "$tmp" && mv -f -- "$tmp" "$APP_DIR/channel"; then
-  info "CHANNEL_SELECTED: $target"
+  info "$(rfs_t 'Канал сохранён:') $target"
+  info 'Смена канала требует установки другой сборки через пункт «Обновить RFS».'
  else rm -f -- "$tmp"; die 'Cannot save update channel'; return 1; fi
 }
 rfs_channel_menu(){
- local selected target
+ local selected
  while :; do
   selected=dev; [[ -r "$APP_DIR/channel" ]] && read -r selected < "$APP_DIR/channel"
+  [[ "$selected" == dev || "$selected" == main ]] || selected=dev
   rfs_submenu_start 'Канал обновлений'
-  rfs_submenu_option "1|Текущий канал: $selected|MAIN или DEV"
-  rfs_submenu_option '2|Выбрать MAIN'
-  rfs_submenu_option '3|Выбрать DEV'
-  rfs_submenu_option '4|Проверить и применить выбранный канал'
+  if [[ "$selected" == main ]]; then
+   rfs_submenu_option '1|STABLE — main' on
+   rfs_submenu_option '2|DEV — dev' off
+  else
+   rfs_submenu_option '1|STABLE — main' off
+   rfs_submenu_option '2|DEV — dev' on
+  fi
   rfs_submenu_option '0|Назад'
   rfs_submenu_read || return 0
   case "${RFS_SUBMENU_CHOICE:-0}" in
-   1) rfs_submenu_action rfs_channel_status;;
-   2) rfs_submenu_action rfs_channel_set main;;
-   3) rfs_submenu_action rfs_channel_set dev;;
-   4) rfs_submenu_action self_update;;
+   1) rfs_submenu_action rfs_channel_set main;;
+   2) rfs_submenu_action rfs_channel_set dev;;
    0|'') return 0;; *) rfs_submenu_action info 'Неизвестный пункт';;
   esac
  done
@@ -783,19 +792,11 @@ self_update(){
  channel=dev
  if [[ -f "$APP_DIR/channel" ]]; then channel=$(cat "$APP_DIR/channel"); fi
  [[ "$channel" == dev || "$channel" == main ]] || { die 'Unknown installed channel. Reinstall from GitHub first'; return 1; }
- if [[ -t 0 ]]; then
-  local requested
-  read -r -p "$(rfs_t 'Канал обновления [main/dev, Enter — текущий]: ')" requested || return 1
-  if [[ -n "$requested" ]]; then
-   [[ "$requested" == main || "$requested" == dev ]] || { die 'CHANNEL must be main or dev'; return 2; }
-   if [[ "$requested" != "$channel" ]]; then rfs_channel_set "$requested" || return 1; channel=$requested; fi
-  fi
- fi
  [[ -f "$APP_DIR/bootstrap.sh" ]] || { die 'Bootstrap not installed'; return 1; }
  rfs_heading 'UPDATE / ROUTERFORGE SERVER'
- info "CHANNEL: $channel"
+ info "$(rfs_t 'Канал обновления:') $channel"
  info 'Program files and existing RFS-managed API settings are updated. SSH and UFW are untouched.'
- confirm "Обновить RouterForge Server из $channel?" || { info CANCELLED; return 0; }
+ confirm "$(rfs_t 'Обновить RouterForge Server из') $channel?" || { info CANCELLED; return 0; }
  if ! bash "$APP_DIR/bootstrap.sh" --update "--channel=$channel"; then
   die 'RFS_UPDATE_FAILED / previous release remains active'; return 1
  fi
