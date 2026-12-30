@@ -182,6 +182,7 @@ printf 'main\n' > "$D/channel-app/channel"
 cancel_result=$(bash -c 'source "$1"; APP_DIR="$2"; root(){ :; }; rfs_channel_menu; printf "CURRENT=%s\n" "$(cat "$APP_DIR/channel")"' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
 0
 INPUT
+)
 grep -Fxq 'CURRENT=main' <<< "$cancel_result"
 # No channel prompt is allowed during ordinary self-update; the persisted
 # channel is passed directly to bootstrap, including when that update fails.
