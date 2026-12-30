@@ -156,6 +156,7 @@ MOCK
 chmod +x "$D/channel-app/bootstrap.sh"
 head -n -1 manager.sh > "$D/manager-lib-channel.sh"
 channel_result=$(bash -c '
+  source ./ui.sh
   source "$1"
   APP_DIR="$2"; root(){ :; }; confirm(){ return 0; }
   export RFS_CHANNEL_ARGS="$APP_DIR/args"
@@ -169,6 +170,7 @@ INPUT
 grep -Fxq 'CURRENT=main' <<< "$channel_result"
 grep -Fq 'Смена канала требует установки другой сборки' <<< "$channel_result"
 channel_result=$(bash -c '
+  source ./ui.sh
   source "$1"
   APP_DIR="$2"; root(){ :; }; confirm(){ return 0; }
   rfs_channel_menu
@@ -181,7 +183,7 @@ INPUT
 grep -Fxq 'CURRENT=dev' <<< "$channel_result"
 # Cancel leaves the persisted channel intact, and a fresh shell sees it.
 printf 'main\n' > "$D/channel-app/channel"
-cancel_result=$(bash -c 'source "$1"; APP_DIR="$2"; root(){ :; }; rfs_channel_menu; printf "CURRENT=%s\n" "$(cat "$APP_DIR/channel")"' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
+cancel_result=$(bash -c 'source ./ui.sh; source "$1"; APP_DIR="$2"; root(){ :; }; rfs_channel_menu; printf "CURRENT=%s\n" "$(cat "$APP_DIR/channel")"' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
 0
 INPUT
 )
@@ -217,7 +219,7 @@ failure_result=$(bash -c '
 ' _ "$D/manager-lib-channel.sh" "$D/channel-app" 2>&1)
 grep -Fxq 'RC=1' <<< "$failure_result"
 grep -Fxq 'CHANNEL=main' <<< "$failure_result"
-en_channel=$(RFS_LANG=en bash -c 'source "$1"; APP_DIR="$2"; root(){ :; }; rfs_channel_menu' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
+en_channel=$(RFS_LANG=en bash -c 'source ./ui.sh; source "$1"; APP_DIR="$2"; root(){ :; }; rfs_channel_menu' _ "$D/manager-lib-channel.sh" "$D/channel-app" <<'INPUT'
 0
 INPUT
 )
