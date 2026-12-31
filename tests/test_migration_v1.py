@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -16,6 +17,41 @@ import migration as m
 
 
 class MigrationPresentation(unittest.TestCase):
+    def test_finalized_state_exposes_only_new_operation_actions(self):
+        self.assertEqual(m.api_actions(dict(id='a'*32,phase='cancelled',finalized=True)),['check','prepare'])
+
+    def test_finalize_records_report_history_and_is_idempotent(self):
+        import backup
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)), \
+             patch.object(m,'migration_lock',return_value=nullcontext()), \
+             patch.object(m,'recovery_target_lock',return_value=nullcontext()):
+            root=Path(temp);ident='a'*32;job=root/ident;job.mkdir()
+            backup.atomic_json(root/'current.json',dict(id=ident,phase='done',host='source.example',jobStarted=10,jobEnded=30,source_live=True))
+            backup.atomic_json(root/'api.json',{})
+            backup.atomic_json(job/'presentation.json',dict(accepted=True,reportReady=True,planned=2048,transferred=1024,verification='passed'))
+            (job/'report.txt').write_text('final report fixture')
+            request=dict(id=ident,requestId='b'*32,applicationsConfirmed=True,sshConfirmed=True,dnsState='deferred',cleanupChoice='keep')
+            first=m.finalize_migration(request,dict(id=ident,active=False))
+            self.assertTrue(first['finalized'])
+            self.assertEqual(json.loads((root/'current.json').read_text())['phase'],'cancelled')
+            self.assertTrue(json.loads((root/'current.json').read_text())['finalized'])
+            history=m.migration_history();self.assertEqual(len(history),1)
+            self.assertEqual(history[0]['report'],'final report fixture')
+            second=m.finalize_migration(request,dict(id=ident,active=False))
+            self.assertEqual(second['history']['id'],ident)
+
+    def test_finalize_requires_cleanup_when_selected(self):
+        import backup
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)), \
+             patch.object(m,'migration_lock',return_value=nullcontext()), \
+             patch.object(m,'recovery_target_lock',return_value=nullcontext()):
+            root=Path(temp);ident='c'*32;job=root/ident;job.mkdir()
+            backup.atomic_json(root/'current.json',dict(id=ident,phase='done',host='source.example'))
+            backup.atomic_json(job/'presentation.json',dict(accepted=True,reportReady=True))
+            with self.assertRaisesRegex(ValueError,'MIGRATION_CLEANUP_NOT_READY'):
+                m.finalize_migration(dict(id=ident,requestId='d'*32,applicationsConfirmed=True,sshConfirmed=True,
+                                         dnsState='switched',cleanupChoice='cleaned'),dict(id=ident,active=False))
+
     def test_same_size_disk_accounting_is_streaming(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)

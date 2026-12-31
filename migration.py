@@ -5,6 +5,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -287,6 +288,83 @@ def cleanup_migration_artifacts(job,state,progress=None):
                               remainingArtifacts=[],remainingBytes=0,updatedAt=time.time(),
                               result='success'))
     return removed
+
+
+def migration_history():
+    """Return durable, user-visible migration history entries.
+
+    Entries live beside the existing job directories.  Keeping the report and
+    the presentation snapshot in the job directory means finalization never
+    copies or mutates migration data just to build the history view.
+    """
+    value=api_read(ROOT/'history.json')
+    rows=value.get('items',[]) if isinstance(value,dict) else []
+    return rows if isinstance(rows,list) else []
+
+
+def record_migration_history(job,state,view,finalization,ended):
+    import backup
+    job=Path(job)
+    report=(job/'report.txt').read_text(errors='replace') if (job/'report.txt').is_file() else ''
+    started=state.get('jobStarted')
+    entry=dict(id=job.name,source=state.get('host',''),destination=state.get('destinationName') or state.get('destination') or socket.gethostname(),
+               startedAt=started,endedAt=ended,duration=round(max(0,ended-(started or ended)),1),
+               dataBytes=view.get('transferred',view.get('planned',0)),plannedBytes=view.get('planned',0),
+               result='accepted',reportReady=bool(view.get('reportReady')),report=report,
+               summary=dict(accepted=bool(view.get('accepted')),verification=view.get('verification'),
+                            restoredCount=view.get('restoredCount',0),reviewCount=view.get('reviewCount',0),
+                            cleanup=view.get('cleanup',{}),disk=view.get('disk',{})),
+               finalization=finalization)
+    rows=[entry]+[row for row in migration_history() if row.get('id')!=entry['id']]
+    backup.atomic_json(ROOT/'history.json',dict(items=rows[:50]))
+    return entry
+
+
+def finalize_migration(req,status):
+    """Close an accepted migration without performing another server action."""
+    import backup
+    ident=req.get('id')
+    request_id=req.get('requestId','')
+    require(isinstance(request_id,str) and (not request_id or API_ID.fullmatch(request_id)),'MIGRATION_INVALID')
+    state=api_read(ROOT/'current.json')
+    if state.get('finalized'):
+        rows=migration_history()
+        return dict(finalized=True,history=next((row for row in rows if row.get('id')==ident),rows[0] if rows else {}))
+    require(ident and ident==status.get('id') and not status.get('active'),'MIGRATION_STALE')
+    require(state.get('id')==ident and state.get('phase')=='done','MIGRATION_NOT_READY')
+    job=ROOT/ident
+    view=api_read(job/'presentation.json')
+    require(view.get('accepted') and view.get('reportReady'),'MIGRATION_NOT_READY')
+    applications=req.get('applicationsConfirmed') is True
+    ssh=req.get('sshConfirmed') is True
+    dns=req.get('dnsState','')
+    cleanup=req.get('cleanupChoice','keep')
+    require(applications and ssh,'MIGRATION_ACCEPTANCE_REQUIRED')
+    require(dns in ('switched','not-required','deferred','manual'),'MIGRATION_DNS_CONFIRMATION_REQUIRED')
+    require(cleanup in ('cleaned','keep'),'MIGRATION_CLEANUP_CHOICE_INVALID')
+    cleanup_done=bool(state.get('cleanupAccepted') or view.get('cleanup',{}).get('verified') or view.get('cleanupState')=='complete')
+    if cleanup=='cleaned':require(cleanup_done,'MIGRATION_CLEANUP_NOT_READY')
+    finalization=dict(applicationsConfirmed=applications,sshConfirmed=ssh,dnsState=dns,
+                      cleanupChoice='cleaned' if cleanup_done else 'keep',at=time.time(),requestId=request_id)
+    ended=finalization['at']
+    with migration_lock(ROOT),recovery_target_lock(ROOT):
+        # Re-read under both locks so a retried browser request cannot close a
+        # different operation or race the existing cleanup worker.
+        state=api_read(ROOT/'current.json')
+        view=api_read(job/'presentation.json')
+        if state.get('finalized'):
+            rows=migration_history()
+            return dict(finalized=True,history=next((row for row in rows if row.get('id')==ident),rows[0] if rows else {}))
+        require(state.get('id')==ident and state.get('phase')=='done' and view.get('accepted') and view.get('reportReady'),'MIGRATION_STALE')
+        entry=record_migration_history(job,state,view,finalization,ended)
+        view_update(job,finalized=True,finalizedAt=ended,finalization=finalization)
+        state.update(finalized=True,finalizedAt=ended,phase='cancelled',jobEnded=state.get('jobEnded',ended))
+        backup.atomic_json(ROOT/'current.json',state)
+        # The operation slot is now free.  Keep the old job directory and the
+        # report; a new prepare/check will reuse the normal state machine.
+        backup.atomic_json(ROOT/'api.json',{})
+        backup.atomic_json(ROOT/'progress.json',{})
+    return dict(finalized=True,history=entry)
 
 
 def activity(job,operation,detail=''):
@@ -5476,6 +5554,7 @@ def api_read(path):
 def api_actions(state):
     phase=state.get('phase')
     if state.get('kernelResume'):return []
+    if state.get('finalized'):return ['check','prepare']
     if phase in (None,'cancelled'):return ['check','prepare']
     if phase=='inventory':return ['check','resume','cancel']
     if phase=='deferred':
@@ -5489,6 +5568,8 @@ def api_actions(state):
         view=api_read(ROOT/state.get('id','')/'presentation.json') if state.get('id') else {}
         if view.get('accepted') and view.get('reportReady') and not state.get('cleanupAccepted'):
             actions.append('cleanup')
+        if view.get('accepted') and view.get('reportReady'):
+            actions.append('finalize')
         return actions
     if phase=='returned':return ['retry','cancel']
     if phase=='ready':return ['start','cancel']
@@ -5589,6 +5670,18 @@ def api_status():
     destination='staging' if before and phase!='inventory' else 'unchanged' if before else 'unverified'
     view['kernelResume']=bool(state.get('kernelResume'))
     view['cutover']=bool(state.get('cutover') and state.get('sourceStopped'))
+    history=migration_history()
+    if state.get('finalized'):
+        # A finalized job is history, not an active migration.  Keep the
+        # internal state (and its host fields) for the next prepare/check, but
+        # expose an empty operation slot to the UI.
+        finalized_outcome='running' if active else 'connected' if task.get('connected') else 'idle'
+        finalized_actions=['stop'] if active else ['prepare','check'] if task.get('connected') else ['check','prepare']
+        return dict(id=None,phase='idle',active=active,actions=finalized_actions,requested=request,events=events,
+                outcome=finalized_outcome,supported=SUPPORTED,adaptive=True,speed=state.get('speed','auto'),defer=state.get('defer',True),summary={},steps=[],
+                host='',user='root',port=22,source='',mode='ssh',spaceEfficient=True,directDeployment=False,fullStaging=False,
+                sourceState='unchanged',destinationState='unchanged',reboot=False,log=[],elapsed=0,task=task,transfer=transfer,
+                finalized=True,history=history)
     return dict(id=ident,phase=phase or 'idle',active=active,actions=actions,requested=request,events=events,
                 outcome=outcome,supported=SUPPORTED,adaptive=True,speed=state.get('speed','auto'),defer=state.get('defer',True),summary=view,steps=rows,
                 workSeconds=round(sum(x['seconds'] or 0 for x in rows),1),
@@ -5601,7 +5694,7 @@ def api_status():
                 destinationState='deferred' if phase=='deferred' else 'verified' if phase=='done' and view.get('accepted') else ('stopped' if phase in ('returned','retry') else destination),
                 reboot=reboot,log=log[-60:],
                 elapsed=max(0,int(task.get('ended',time.time())-task.get('started',time.time()))),
-                task=task,transfer=transfer)
+                task=task,transfer=transfer,history=history)
 
 
 def api_issue():
@@ -5845,7 +5938,10 @@ def api_queue(req,op):
     view=api_read(ROOT/state['id']/'presentation.json') if state.get('id') else {}
     if old.get('op')=='check' and old.get('hosts'):view['hosts']=old['hosts']
     _,available=view_result(state,old,view,False,False)
-    require(op in available and req.get('id')==state.get('id'),'MIGRATION_STALE')
+    if state.get('finalized'):
+        require(op in ('check','prepare') and req.get('id') in (None,state.get('id')),'MIGRATION_STALE')
+    else:
+        require(op in available and req.get('id')==state.get('id'),'MIGRATION_STALE')
     host=req.get('host','')
     port=req.get('port',22)
     user=req.get('user','root')
@@ -5962,8 +6058,9 @@ def api_rpc(req,engine=None):
     backup.private_dir(API_RUN)
     op=req['action'].removeprefix('migration-')
     if op=='capabilities':return dict(lifecycle=1,scopedTransport=True,version=1,ssh=True,token=True,deferred=True,adaptive=True,requiresRoot=True,
-                                      directDeployment=True,fullStaging=True,diskAccounting=1,cleanup=1)
+                                      directDeployment=True,fullStaging=True,diskAccounting=1,cleanup=1,finalization=1,history=1)
     if op in ('status','log'):return api_status()
+    if op=='finalize':return finalize_migration(req,api_status())
     if op=='grant':return api_grant(req['public'],req.get('destination'))
     if op=='revoke':
         require(API_ID.fullmatch(req['lease']),'MIGRATION_TICKET')
@@ -6420,7 +6517,7 @@ def main(lang,automatic=None,choice=None,api=None):
         s = json.loads(state.read_text()) if state.exists() else {}
         if api:require(s.get('id')==api['id'] and api['op'] in api_actions(s),'MIGRATION_STALE')
         if choice == '1':
-            require(not s or s['phase']=='cancelled', 'Existing operation')
+            require(not s or s['phase']=='cancelled' or s.get('finalized'), 'Existing operation')
             print(styled(tr('Подключение к источнику','Source connection')))
             host = prompt('Адрес исходного сервера (SSH, root)','Source server address (SSH, root)')
             require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*',host), 'Host')
