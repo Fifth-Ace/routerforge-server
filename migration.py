@@ -299,7 +299,21 @@ def migration_history():
     """
     value=api_read(ROOT/'history.json')
     rows=value.get('items',[]) if isinstance(value,dict) else []
-    return rows if isinstance(rows,list) else []
+    if not isinstance(rows,list):return []
+    # H4F history entries were written before the technical/acceptance split.
+    # When the finalized job is still the current checkpoint, its durable
+    # jobEnded value lets us correct the displayed duration without touching
+    # the job or deleting any report data.
+    state=api_read(ROOT/'current.json')
+    if state.get('finalized') and state.get('id') and state.get('jobEnded'):
+        for index,row in enumerate(rows):
+            if not isinstance(row,dict) or row.get('id')!=state['id'] or row.get('technicalDuration') is not None:continue
+            started=row.get('startedAt') or state.get('jobStarted') or state['jobEnded']
+            technical=max(0,state['jobEnded']-started)
+            closed=row.get('endedAt') or state.get('finalizedAt') or state['jobEnded']
+            rows[index]=dict(row,technicalEndedAt=state['jobEnded'],duration=round(technical,1),
+                             technicalDuration=round(technical,1),acceptanceWaitSeconds=round(max(0,closed-state['jobEnded']),1))
+    return rows
 
 
 def record_migration_history(job,state,view,finalization,ended):
@@ -307,11 +321,16 @@ def record_migration_history(job,state,view,finalization,ended):
     job=Path(job)
     report=(job/'report.txt').read_text(errors='replace') if (job/'report.txt').is_file() else ''
     started=state.get('jobStarted')
-    entry=dict(id=job.name,source=state.get('host',''),destination=state.get('destinationName') or state.get('destination') or socket.gethostname(),
-               startedAt=started,endedAt=ended,duration=round(max(0,ended-(started or ended)),1),
-               dataBytes=view.get('transferred',view.get('planned',0)),plannedBytes=view.get('planned',0),
+    technical_ended=state.get('jobEnded') or ended
+    technical_duration=round(max(0,technical_ended-(started or technical_ended)),1)
+    entry=dict(id=job.name,source=state.get('sourceName') or state.get('host',''),destination=state.get('destinationName') or state.get('destination') or socket.gethostname(),
+               startedAt=started,technicalEndedAt=technical_ended,endedAt=ended,
+               duration=technical_duration,technicalDuration=technical_duration,
+               acceptanceWaitSeconds=round(max(0,ended-technical_ended),1),
+               dataBytes=int(view.get('transferred',0) or 0),plannedBytes=int(view.get('planned',0) or 0),
                result='accepted',reportReady=bool(view.get('reportReady')),report=report,
                summary=dict(accepted=bool(view.get('accepted')),verification=view.get('verification'),
+                            plannedBytes=int(view.get('planned',0) or 0),transferredBytes=int(view.get('transferred',0) or 0),
                             restoredCount=view.get('restoredCount',0),reviewCount=view.get('reviewCount',0),
                             cleanup=view.get('cleanup',{}),disk=view.get('disk',{})),
                finalization=finalization)
@@ -342,6 +361,9 @@ def finalize_migration(req,status):
     require(applications and ssh,'MIGRATION_ACCEPTANCE_REQUIRED')
     require(dns in ('switched','not-required','deferred','manual'),'MIGRATION_DNS_CONFIRMATION_REQUIRED')
     require(cleanup in ('cleaned','keep'),'MIGRATION_CLEANUP_CHOICE_INVALID')
+    for key in ('sourceName','destinationName'):
+        value=req.get(key)
+        require(value is None or isinstance(value,str) and len(value)<=256,'MIGRATION_INVALID')
     cleanup_done=bool(state.get('cleanupAccepted') or view.get('cleanup',{}).get('verified') or view.get('cleanupState')=='complete')
     if cleanup=='cleaned':require(cleanup_done,'MIGRATION_CLEANUP_NOT_READY')
     finalization=dict(applicationsConfirmed=applications,sshConfirmed=ssh,dnsState=dns,
@@ -356,6 +378,8 @@ def finalize_migration(req,status):
             rows=migration_history()
             return dict(finalized=True,history=next((row for row in rows if row.get('id')==ident),rows[0] if rows else {}))
         require(state.get('id')==ident and state.get('phase')=='done' and view.get('accepted') and view.get('reportReady'),'MIGRATION_STALE')
+        if req.get('sourceName'):state['sourceName']=req['sourceName']
+        if req.get('destinationName'):state['destinationName']=req['destinationName']
         entry=record_migration_history(job,state,view,finalization,ended)
         view_update(job,finalized=True,finalizedAt=ended,finalization=finalization)
         state.update(finalized=True,finalizedAt=ended,phase='cancelled',jobEnded=state.get('jobEnded',ended))
@@ -5949,6 +5973,10 @@ def api_queue(req,op):
     require(type(port)==int and 0<port<65536 and re.fullmatch('[a-z_][a-z0-9_-]{0,31}',user),'MIGRATION_LOGIN')
     ticket=req.get('ticket','')
     source=req.get('source','')
+    source_name=req.get('sourceName','')
+    destination_name=req.get('destinationName','')
+    require((isinstance(source_name,str) and len(source_name)<=256) and
+            (isinstance(destination_name,str) and len(destination_name)<=256),'MIGRATION_INVALID')
     if ticket:
         require(API_ID.fullmatch(ticket) and API_ID.fullmatch(req['lease']) and API_KEY.fullmatch(req['hostKey'])
                 and user=='root' and re.fullmatch('[a-zA-Z0-9_-]{1,128}',source),'MIGRATION_TICKET')
@@ -5976,7 +6004,7 @@ def api_queue(req,op):
             if key:(folder/'identity').write_text(key.strip()+'\n')
         spec=dict(op=op,run=run,speed=speed,defer=defer,spaceEfficient=space_efficient,
                   diskExclusions=disk_exclusions,
-                  host=host,user=user,port=port,source=source,lease=req.get('lease',''),
+                  host=host,user=user,port=port,source=source,sourceName=source_name,destinationName=destination_name,lease=req.get('lease',''),
                   id=state.get('id'),mode='token' if ticket else 'ssh')
         if ticket:
             # Synchronous probe from the destination. A rejected request is
@@ -5991,7 +6019,8 @@ def api_queue(req,op):
         backup.atomic_json(folder/'request.json',spec)
         task=dict(run=run,op=op,speed=speed,defer=defer,spaceEfficient=space_efficient,
                   diskExclusions=disk_exclusions,
-                  started=started,streaming=True,running=True,host=host,mode=spec['mode'],source=source,port=port,user=user)
+                   started=started,streaming=True,running=True,host=host,mode=spec['mode'],source=source,
+                   sourceName=source_name,destinationName=destination_name,port=port,user=user)
         if req.get('requestId'):task['requestId']=req['requestId']
         backup.atomic_json(ROOT/'api.json',task)
         backup.atomic_json(ROOT/'progress.json',{})
@@ -6542,7 +6571,7 @@ def main(lang,automatic=None,choice=None,api=None):
                 s.update(speed=api.get('speed','auto'),defer=api.get('defer',True),
                          spaceEfficient=api.get('spaceEfficient',s.get('spaceEfficient',not s.get('fullRoot',False))),
                          diskExclusions=api.get('diskExclusions',s.get('diskExclusions',[])))
-            s.update(action=api['op'],api_mode=api['mode'],api_source=api['source'],user=api['user'],port=api['port'],apiRun=api['run'])
+            s.update(action=api['op'],api_mode=api['mode'],api_source=api['source'],sourceName=api.get('sourceName') or s.get('sourceName',''),destinationName=api.get('destinationName') or s.get('destinationName',''),user=api['user'],port=api['port'],apiRun=api['run'])
         if not automatic:
             s['resume_count']=0
         job = backup.private_dir(root / s['id'])

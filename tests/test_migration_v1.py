@@ -30,15 +30,45 @@ class MigrationPresentation(unittest.TestCase):
             backup.atomic_json(root/'api.json',{})
             backup.atomic_json(job/'presentation.json',dict(accepted=True,reportReady=True,planned=2048,transferred=1024,verification='passed'))
             (job/'report.txt').write_text('final report fixture')
-            request=dict(id=ident,requestId='b'*32,applicationsConfirmed=True,sshConfirmed=True,dnsState='deferred',cleanupChoice='keep')
-            first=m.finalize_migration(request,dict(id=ident,active=False))
+            request=dict(id=ident,requestId='b'*32,applicationsConfirmed=True,sshConfirmed=True,dnsState='deferred',cleanupChoice='keep',sourceName='Source VPS',destinationName='Target VPS')
+            with patch.object(m.time,'time',return_value=30):
+                first=m.finalize_migration(request,dict(id=ident,active=False))
             self.assertTrue(first['finalized'])
             self.assertEqual(json.loads((root/'current.json').read_text())['phase'],'cancelled')
             self.assertTrue(json.loads((root/'current.json').read_text())['finalized'])
             history=m.migration_history();self.assertEqual(len(history),1)
             self.assertEqual(history[0]['report'],'final report fixture')
+            self.assertEqual(history[0]['source'],'Source VPS')
+            self.assertEqual(history[0]['destination'],'Target VPS')
+            self.assertEqual(history[0]['technicalDuration'],20)
+            self.assertEqual(history[0]['acceptanceWaitSeconds'],0)
+            self.assertEqual(history[0]['plannedBytes'],2048)
+            self.assertEqual(history[0]['dataBytes'],1024)
             second=m.finalize_migration(request,dict(id=ident,active=False))
             self.assertEqual(second['history']['id'],ident)
+
+    def test_history_separates_technical_transfer_from_acceptance_wait(self):
+        import backup
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)):
+            root=Path(temp);ident='e'*32;job=root/ident;job.mkdir()
+            state=dict(id=ident,host='source.example',sourceName='Source VPS',destinationName='Target VPS',jobStarted=100,jobEnded=200)
+            view=dict(accepted=True,reportReady=True,planned=4096,transferred=2048,verification='passed')
+            entry=m.record_migration_history(job,state,view,dict(applicationsConfirmed=True),500)
+            self.assertEqual(entry['duration'],100)
+            self.assertEqual(entry['technicalDuration'],100)
+            self.assertEqual(entry['acceptanceWaitSeconds'],300)
+            self.assertEqual(entry['plannedBytes'],4096)
+            self.assertEqual(entry['dataBytes'],2048)
+
+    def test_legacy_current_history_uses_durable_job_end(self):
+        import backup
+        with tempfile.TemporaryDirectory() as temp,patch.object(m,'ROOT',Path(temp)):
+            root=Path(temp);ident='f'*32
+            backup.atomic_json(root/'history.json',dict(items=[dict(id=ident,startedAt=100,endedAt=500,duration=400)]))
+            backup.atomic_json(root/'current.json',dict(id=ident,finalized=True,jobStarted=100,jobEnded=200,finalizedAt=500))
+            row=m.migration_history()[0]
+            self.assertEqual(row['technicalDuration'],100)
+            self.assertEqual(row['acceptanceWaitSeconds'],300)
 
     def test_finalize_requires_cleanup_when_selected(self):
         import backup
